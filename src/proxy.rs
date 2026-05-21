@@ -114,10 +114,10 @@ pub fn router(config: Config) -> Router {
     };
 
     Router::new()
-        .route("/", get(health_check))
-        .route("/health", get(health_check))
-        .route("/ready", get(ready_check))
-        .route("/live", get(live_check))
+        .route("/", get(|| async { health_response("ok") }))
+        .route("/health", get(|| async { health_response("ok") }))
+        .route("/ready", get(|| async { health_response("ready") }))
+        .route("/live", get(|| async { health_response("alive") }))
         .route("/_hf/download", get(handle_hf_download))
         .route("/_hf/files", get(list_hf_files))
         .route("/{*path}", any(handle_proxy_request))
@@ -158,31 +158,14 @@ fn extract_repo_from_path(path: &str, query: &str) -> Option<String> {
             .find_map(|(key, value)| (key == "repo").then(|| value.into_owned()));
     }
 
-    if path.starts_with("/api/models/") {
-        let rest = &path[12..];
-        let mut segments = rest.split('/');
-        if let (Some(owner), Some(name)) = (segments.next(), segments.next()) {
-            return Some(format!("{owner}/{name}"));
+    for prefix in ["/api/models/", "/api/datasets/", "/api/spaces/"] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            let mut segments = rest.split('/');
+            if let (Some(owner), Some(name)) = (segments.next(), segments.next()) {
+                return Some(format!("{owner}/{name}"));
+            }
+            return (!rest.is_empty()).then(|| rest.to_string());
         }
-        return (!rest.is_empty()).then(|| rest.to_string());
-    }
-
-    if path.starts_with("/api/datasets/") {
-        let rest = &path[14..];
-        let mut segments = rest.split('/');
-        if let (Some(owner), Some(name)) = (segments.next(), segments.next()) {
-            return Some(format!("{owner}/{name}"));
-        }
-        return (!rest.is_empty()).then(|| rest.to_string());
-    }
-
-    if path.starts_with("/api/spaces/") {
-        let rest = &path[12..];
-        let mut segments = rest.split('/');
-        if let (Some(owner), Some(name)) = (segments.next(), segments.next()) {
-            return Some(format!("{owner}/{name}"));
-        }
-        return (!rest.is_empty()).then(|| rest.to_string());
     }
 
     if let Some(download) = parse_hub_download_path(path) {
@@ -238,23 +221,9 @@ fn percent_decode_path_segment(segment: &str) -> String {
         .into_owned()
 }
 
-async fn health_check() -> impl IntoResponse {
+fn health_response(status: &str) -> impl IntoResponse {
     Json(serde_json::json!({
-        "status": "ok",
-        "service": "hf-mirror"
-    }))
-}
-
-async fn ready_check() -> impl IntoResponse {
-    Json(serde_json::json!({
-        "status": "ready",
-        "service": "hf-mirror"
-    }))
-}
-
-async fn live_check() -> impl IntoResponse {
-    Json(serde_json::json!({
-        "status": "alive",
+        "status": status,
         "service": "hf-mirror"
     }))
 }
@@ -302,7 +271,11 @@ async fn list_hf_files(
 
     let mut files = Vec::new();
     let repo = hf_hub::Repo::with_revision(params.repo.clone(), repo_type, revision.to_string());
-    let repo_type_name = repo_type_name(repo_type).to_string();
+    let repo_type_name = match repo_type {
+        hf_hub::RepoType::Model => "model",
+        hf_hub::RepoType::Dataset => "dataset",
+        hf_hub::RepoType::Space => "space",
+    };
     let repo_cache_path = state.config.cache_dir.join(repo.folder_name());
 
     if let Some(snapshot_path) = snapshot_path_for_revision(&repo_cache_path, revision) {
@@ -494,14 +467,6 @@ fn parse_repo_type(repo_type: Option<&str>) -> Result<hf_hub::RepoType, String> 
     }
 }
 
-fn repo_type_name(repo_type: hf_hub::RepoType) -> &'static str {
-    match repo_type {
-        hf_hub::RepoType::Model => "model",
-        hf_hub::RepoType::Dataset => "dataset",
-        hf_hub::RepoType::Space => "space",
-    }
-}
-
 fn snapshot_path_for_revision(repo_cache_path: &Path, revision: &str) -> Option<PathBuf> {
     let ref_path = repo_cache_path.join("refs").join(revision);
     let commit = std::fs::read_to_string(ref_path)
@@ -602,7 +567,11 @@ mod tests {
     fn parses_hub_download_paths() {
         let model = parse_hub_download_path("/microsoft/phi-4/resolve/main/config.json").unwrap();
         assert_eq!(model.repo, "microsoft/phi-4");
-        assert_eq!(repo_type_name(model.repo_type), "model");
+        assert_eq!(match model.repo_type {
+            hf_hub::RepoType::Model => "model",
+            hf_hub::RepoType::Dataset => "dataset",
+            hf_hub::RepoType::Space => "space",
+        }, "model");
         assert_eq!(model.revision, "main");
         assert_eq!(model.file, "config.json");
 
@@ -610,7 +579,11 @@ mod tests {
             parse_hub_download_path("/datasets/HuggingFaceFW/fineweb/resolve/main/data/train.json")
                 .unwrap();
         assert_eq!(dataset.repo, "HuggingFaceFW/fineweb");
-        assert_eq!(repo_type_name(dataset.repo_type), "dataset");
+        assert_eq!(match dataset.repo_type {
+            hf_hub::RepoType::Model => "model",
+            hf_hub::RepoType::Dataset => "dataset",
+            hf_hub::RepoType::Space => "space",
+        }, "dataset");
         assert_eq!(dataset.file, "data/train.json");
 
         let encoded =
