@@ -3,7 +3,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use tracing::{info, error};
 
+mod access;
 mod config;
+mod download;
 mod proxy;
 
 use config::Config;

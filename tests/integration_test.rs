@@ -27,7 +27,7 @@ async fn test_whitelist_blocking() {
 
 #[test]
 fn test_access_control_patterns() {
-    use hf_mirror::proxy::compile_patterns;
+    use hf_mirror::access::compile_patterns;
     
     let patterns = vec![
         "microsoft/*".to_string(),
