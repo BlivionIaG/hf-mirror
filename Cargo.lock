@@ -754,6 +754,7 @@ dependencies = [
  "hf-hub",
  "jsonwebtoken",
  "mockall",
+ "percent-encoding",
  "regex",
  "reqwest 0.13.3",
  "serde",
@@ -762,11 +763,13 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-test",
+ "tokio-util",
  "toml",
  "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

@@ -11,6 +11,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 use tracing::{debug, error, info, warn};
 
@@ -73,7 +74,9 @@ pub fn compile_patterns(patterns: &[String]) -> Vec<Regex> {
 fn glob_pattern_to_regex(pattern: &str) -> String {
     let mut regex = String::from("^");
     for part in pattern.split('*') {
-        regex.push_str(&regex::escape(part));
+        if !part.is_empty() {
+            regex.push_str(&regex::escape(part));
+        }
         regex.push_str(".*");
     }
     if !pattern.ends_with('*') {
@@ -133,13 +136,17 @@ async fn access_control_middleware(
     let path = req.uri().path();
     let query = req.uri().query().unwrap_or("");
 
-    let repo = extract_repo_from_path(path, query);
-
-    if let Some(repo) = repo {
-        if !state.is_allowed(&repo) {
-            warn!("Access denied for repo: {}", repo);
-            return (StatusCode::FORBIDDEN, "Repository access denied").into_response();
+    let repo = match extract_repo_from_path(path, query) {
+        Some(repo) => repo,
+        None => {
+            warn!("Access denied for unrecognized path: {}", path);
+            return (StatusCode::FORBIDDEN, "Access denied").into_response();
         }
+    };
+
+    if !state.is_allowed(&repo) {
+        warn!("Access denied for repo: {}", repo);
+        return (StatusCode::FORBIDDEN, "Repository access denied").into_response();
     }
 
     next.run(req).await
@@ -162,6 +169,15 @@ fn extract_repo_from_path(path: &str, query: &str) -> Option<String> {
 
     if path.starts_with("/api/datasets/") {
         let rest = &path[14..];
+        let mut segments = rest.split('/');
+        if let (Some(owner), Some(name)) = (segments.next(), segments.next()) {
+            return Some(format!("{owner}/{name}"));
+        }
+        return (!rest.is_empty()).then(|| rest.to_string());
+    }
+
+    if path.starts_with("/api/spaces/") {
+        let rest = &path[12..];
         let mut segments = rest.split('/');
         if let (Some(owner), Some(name)) = (segments.next(), segments.next()) {
             return Some(format!("{owner}/{name}"));
@@ -325,6 +341,7 @@ async fn handle_hf_download(
         revision,
         &state,
         true,
+        None,
     )
     .await
 }
@@ -336,20 +353,63 @@ async fn stream_hf_download(
     revision: &str,
     state: &ProxyState,
     include_body: bool,
+    range: Option<(u64, u64)>,
 ) -> Response {
     match download_via_hf_hub(repo, repo_type, file, revision, state).await {
         Ok(local_path) => match tokio::fs::File::open(&local_path).await {
-            Ok(file) => {
-                let size = file.metadata().await.ok().map(|metadata| metadata.len());
+            Ok(mut file) => {
+                let metadata = match file.metadata().await {
+                    Ok(m) => m,
+                    Err(e) => {
+                        error!("Failed to read metadata for {:?}: {}", local_path, e);
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Failed to read file metadata",
+                        )
+                            .into_response();
+                    }
+                };
+                let total_size = metadata.len();
+
+                let (start, end, content_length) = match range {
+                    Some((start, end)) => {
+                        let end = end.min(total_size - 1);
+                        (start, end, end - start + 1)
+                    }
+                    None => (0, total_size - 1, total_size),
+                };
+
                 let mut response_builder = Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "application/octet-stream");
-                if let Some(size) = size {
-                    response_builder = response_builder.header(header::CONTENT_LENGTH, size);
+                    .status(if range.is_some() {
+                        StatusCode::PARTIAL_CONTENT
+                    } else {
+                        StatusCode::OK
+                    })
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::CONTENT_LENGTH, content_length);
+
+                if let Some((start, end)) = range {
+                    response_builder = response_builder.header(
+                        header::CONTENT_RANGE,
+                        format!("bytes {}-{}/{}", start, end, total_size),
+                    );
                 }
 
                 let body = if include_body {
-                    Body::from_stream(ReaderStream::new(file))
+                    match file.seek(std::io::SeekFrom::Start(start)).await {
+                        Ok(_) => {
+                            let stream = ReaderStream::new(file.take(content_length));
+                            Body::from_stream(stream)
+                        }
+                        Err(e) => {
+                            error!("Failed to seek file: {}", e);
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "Failed to seek file",
+                            )
+                                .into_response();
+                        }
+                    }
                 } else {
                     Body::empty()
                 };
@@ -380,6 +440,26 @@ async fn stream_hf_download(
             (StatusCode::BAD_GATEWAY, format!("Download failed: {}", e)).into_response()
         }
     }
+}
+
+async fn check_cache_exists(
+    repo: &str,
+    repo_type: hf_hub::RepoType,
+    file: &str,
+    revision: &str,
+    state: &ProxyState,
+) -> Option<PathBuf> {
+    let repo_obj = hf_hub::Repo::with_revision(repo.to_string(), repo_type, revision.to_string());
+    let cache_repo = state.hub_cache.repo(repo_obj);
+    cache_repo.get(file)
+}
+
+fn parse_range_header(range: &str) -> Option<(u64, u64)> {
+    let range = range.strip_prefix("bytes=")?;
+    let (start, end) = range.split_once('-')?;
+    let start: u64 = start.parse().ok()?;
+    let end: u64 = end.parse().ok()?;
+    Some((start, end))
 }
 
 async fn download_via_hf_hub(
@@ -653,6 +733,31 @@ async fn handle_proxy_request(
                 "Cached Hub resolve request: {}/{} @ {}",
                 download.repo, download.file, download.revision
             );
+            if req.method() == Method::HEAD {
+                if let Some(cached_path) = check_cache_exists(
+                    &download.repo,
+                    download.repo_type,
+                    &download.file,
+                    &download.revision,
+                    &state,
+                )
+                .await
+                {
+                    let size = tokio::fs::metadata(&cached_path).await.ok().map(|m| m.len());
+                    let mut builder = Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/octet-stream");
+                    if let Some(size) = size {
+                        builder = builder.header(header::CONTENT_LENGTH, size);
+                    }
+                    return builder.body(Body::empty()).unwrap().into_response();
+                }
+            }
+            let range = req
+                .headers()
+                .get(header::RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_range_header);
             return stream_hf_download(
                 &download.repo,
                 download.repo_type,
@@ -660,6 +765,7 @@ async fn handle_proxy_request(
                 &download.revision,
                 &state,
                 req.method() == Method::GET,
+                range,
             )
             .await;
         }
