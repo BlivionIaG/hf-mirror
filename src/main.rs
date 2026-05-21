@@ -1,0 +1,72 @@
+use clap::{Parser, Subcommand};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use tracing::{info, error};
+
+mod config;
+mod proxy;
+
+use config::Config;
+
+#[derive(Parser)]
+#[command(name = "hf-mirror")]
+#[command(about = "A simple transparent proxy/cache for Hugging Face")]
+#[command(version = "0.1.0")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    Serve {
+        #[arg(long, default_value = "0.0.0.0:8080")]
+        listen: SocketAddr,
+        #[arg(long, default_value = "/var/lib/hf-mirror")]
+        cache_dir: PathBuf,
+        #[arg(long, default_value = "https://huggingface.co")]
+        upstream: String,
+        #[arg(long, default_value = "/etc/hf-mirror/config.toml")]
+        config: PathBuf,
+    },
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Serve { listen, cache_dir, upstream, config: config_path } => {
+            info!("Starting hf-mirror server on {}", listen);
+            
+            let mut config = Config::load(&config_path).unwrap_or_default();
+            config.listen = listen;
+            config.cache_dir = cache_dir;
+            config.upstream = upstream;
+
+            info!("Whitelist: {:?}", config.access.whitelist);
+            info!("Blacklist: {:?}", config.access.blacklist);
+
+            if let Err(e) = run_server(config).await {
+                error!("Server error: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+async fn run_server(config: Config) -> anyhow::Result<()> {
+    let app = proxy::router(config.clone());
+
+    let listener = tokio::net::TcpListener::bind(config.listen).await?;
+    info!("Server listening on {}", config.listen);
+    info!("Upstream: {}", config.upstream);
+    info!("Cache dir: {:?}", config.cache_dir);
+
+    axum::serve(listener, app).await?;
+    Ok(())
+}

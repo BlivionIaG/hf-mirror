@@ -1,0 +1,13 @@
+version: "3.8"
+
+services:
+  hf-mirror:
+    build: .
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./hf-cache:/var/lib/hf-mirror
+      - ./config.toml:/etc/hf-mirror/config.toml:ro
+    environment:
+      - RUST_LOG=info
+    restart: unless-stopped

@@ -1,0 +1,14 @@
+listen = "0.0.0.0:8080"
+cache_dir = "/var/lib/hf-mirror"
+upstream = "https://huggingface.co"
+
+[access]
+whitelist = [
+    "meta-llama/*",
+    "microsoft/*",
+    "google/*",
+]
+blacklist = [
+    "*/private-*",
+    "banned-org/*",
+]
