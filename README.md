@@ -41,6 +41,13 @@ blacklist = [
 ]
 ```
 
+### Pattern Matching
+
+- `*` wildcard matches any characters (converted to `.*` regex)
+- Patterns are anchored: `microsoft/*` matches `microsoft/phi-4` but not `not-microsoft/phi-4`
+- Blacklist is checked first, then whitelist
+- Empty whitelist = allow all repos
+
 ## Docker
 
 The cache directory is mounted as a volume at `/var/lib/hf-mirror`.
@@ -60,9 +67,41 @@ Cache files are stored in `./hf-cache/` on the host.
 
 ## API
 
+### Health & Readiness
+
+- `GET /` - Health check (returns `{"status": "ok", "service": "hf-mirror"}`)
+- `GET /health` - Health check (same as `/`)
+- `GET /ready` - Readiness probe
+- `GET /live` - Liveness probe
+
+### Download Endpoints
+
 - `GET /_hf/download?repo=org/name&file=file.bin` - Download file
+  - Optional: `&repo_type=model|dataset|space` (default: model)
+  - Optional: `&revision=main` (default: main)
 - `GET /_hf/files?repo=org/name` - List cached files
+  - Optional: `&repo_type=model|dataset|space` (default: model)
+  - Optional: `&revision=main` (default: main)
+
+### Proxy Endpoints
+
 - `GET /{*path}` - Proxy to Hugging Face Hub
+- `HEAD /{*path}` - Check cache without downloading (returns `Content-Length` if cached)
+
+Supports Hugging Face Hub URL formats:
+- Models: `/org/name/resolve/main/file.bin`
+- Datasets: `/datasets/org/name/resolve/main/file.bin`
+- Spaces: `/spaces/org/name/resolve/main/file.bin`
+
+### Range Requests
+
+`GET` requests support HTTP range requests for partial content:
+
+```bash
+curl -H "Range: bytes=0-1023" http://localhost:8080/org/name/resolve/main/file.bin
+```
+
+Returns `206 Partial Content` with `Content-Range` header.
 
 ## Architecture
 
@@ -103,3 +142,36 @@ aws s3 sync /var/lib/hf-mirror s3://my-hf-cache/
 # Restore from S3
 aws s3 sync s3://my-hf-cache/ /var/lib/hf-mirror
 ```
+
+## Metrics (TODO)
+
+Planned metrics endpoints:
+- `GET /metrics` - Prometheus metrics
+- Cache hit/miss rates
+- Download throughput
+- Access control denials
+
+## Module Structure
+
+```
+src/
+├── main.rs      # CLI entry point
+├── config.rs    # Configuration parsing
+├── access.rs    # Access control (whitelist/blacklist)
+├── download.rs  # Download streaming and cache operations
+└── proxy.rs     # HTTP routing and middleware
+```
+
+## Testing
+
+```bash
+# Run all tests
+cargo test
+
+# Run with logging
+RUST_LOG=debug cargo test
+```
+
+## License
+
+MIT
