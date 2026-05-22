@@ -164,7 +164,13 @@ pub async fn stream_hf_download(
 
                 let (start, end, content_length) = match range {
                     Some((start, end)) => {
-                        // Reject invalid ranges
+                        if start > end {
+                            return (
+                                StatusCode::RANGE_NOT_SATISFIABLE,
+                                format!("Invalid range: start {} > end {}", start, end),
+                            )
+                                .into_response();
+                        }
                         if start >= total_size {
                             return (
                                 StatusCode::RANGE_NOT_SATISFIABLE,
@@ -276,21 +282,26 @@ async fn download_with_dedup(
         return Ok(path);
     }
 
-    // Slow path: acquire dedup lock and download
-    let mutex = Arc::new(tokio::sync::Mutex::new(()));
-    let existing = state.in_progress.insert(key.clone(), mutex.clone());
+    let our_mutex = Arc::new(tokio::sync::Mutex::new(()));
+    
+    let their_mutex = match state.in_progress.entry(key.clone()) {
+        dashmap::mapref::entry::Entry::Occupied(entry) => {
+            Some(entry.get().clone())
+        }
+        dashmap::mapref::entry::Entry::Vacant(entry) => {
+            entry.insert(our_mutex.clone());
+            None
+        }
+    };
 
-    // If another request is already downloading, wait for it
-    if existing.is_some() {
-        let guard = mutex.lock().await;
-        drop(guard);
+    if let Some(mutex) = their_mutex {
+        let _guard = mutex.lock().await;
         return check_cache_exists(repo, repo_type, file, revision, state)
             .await
             .ok_or_else(|| anyhow::anyhow!("Cache missing after concurrent download"));
     }
 
-    // We are the first request for this file
-    let guard = mutex.lock().await;
+    let guard = our_mutex.lock().await;
 
     let _permit = state.download_semaphore.acquire().await?;
 

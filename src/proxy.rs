@@ -82,6 +82,9 @@ async fn access_control_middleware(
     let query = req.uri().query().unwrap_or("");
 
     if let Some(repo) = extract_repo_from_path(path, query) {
+        if repo == "__health__" {
+            return next.run(req).await;
+        }
         if !state.access.is_allowed(&repo) {
             warn!("Access denied for repo: {}", repo);
             return (StatusCode::FORBIDDEN, "Repository access denied").into_response();

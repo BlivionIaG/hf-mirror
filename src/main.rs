@@ -31,7 +31,7 @@ enum Commands {
         #[arg(long, default_value = "/etc/hf-mirror/config.toml")]
         config: PathBuf,
         #[arg(long, help = "Proxy mode: don't store files locally, stream directly from upstream")]
-        passthrough: bool,
+        passthrough: Option<bool>,
     },
 }
 
@@ -45,7 +45,13 @@ async fn main() {
 
     match cli.command {
         Commands::Serve { listen, cache_dir, upstream, config: config_path, passthrough } => {
-            let mut config = Config::load(&config_path).unwrap_or_default();
+            let mut config = match Config::load(&config_path) {
+                Ok(config) => config,
+                Err(e) => {
+                    error!("Failed to load config from {:?}: {}", config_path, e);
+                    std::process::exit(1);
+                }
+            };
             
             // CLI flags override config file values
             if let Some(listen) = listen {
@@ -57,11 +63,13 @@ async fn main() {
             if let Some(upstream) = upstream {
                 config.upstream = upstream;
             }
-            config.passthrough = passthrough;
+            if let Some(passthrough) = passthrough {
+                config.passthrough = passthrough;
+            }
 
             info!("Starting hf-mirror server on {}", config.listen);
 
-            if passthrough {
+            if config.passthrough {
                 info!("Running in PASSTHROUGH mode (no local caching)");
             }
 
