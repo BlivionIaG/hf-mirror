@@ -11,6 +11,7 @@ hf-cache/
 *.log
 *.tmp
 *.partial
+tarpaulin-report.html
 *.pem
 *.key
 *.p12
