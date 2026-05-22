@@ -92,6 +92,10 @@ async fn access_control_middleware(
 }
 
 fn extract_repo_from_path(path: &str, query: &str) -> Option<String> {
+    if path == "/" || path == "/health" || path == "/ready" || path == "/live" {
+        return Some("__health__".to_string());
+    }
+
     if path.starts_with("/_hf/") {
         return url::form_urlencoded::parse(query.as_bytes())
             .find_map(|(key, value)| (key == "repo").then(|| value.into_owned()));
