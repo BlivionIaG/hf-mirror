@@ -18,26 +18,20 @@ use crate::download::{
     check_cache_exists, handle_hf_download, list_hf_files, stream_hf_download, ProxyState,
 };
 
-pub fn router(config: Config) -> Router {
+pub fn router(config: Config) -> anyhow::Result<Router> {
     let cache = hf_hub::Cache::new(config.cache_dir.clone());
     let whitelist = compile_patterns(&config.access.whitelist)
-        .unwrap_or_else(|e| panic!("Failed to compile whitelist patterns: {}", e));
+        .map_err(|e| anyhow::anyhow!("Failed to compile whitelist patterns: {}", e))?;
     let blacklist = compile_patterns(&config.access.blacklist)
-        .unwrap_or_else(|e| panic!("Failed to compile blacklist patterns: {}", e));
+        .map_err(|e| anyhow::anyhow!("Failed to compile blacklist patterns: {}", e))?;
 
     info!("Compiled {} whitelist patterns", whitelist.len());
     info!("Compiled {} blacklist patterns", blacklist.len());
 
-    let client = match reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(300))
         .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            error!("Failed to build HTTP client: {}", e);
-            panic!("Failed to build HTTP client: {}", e);
-        }
-    };
+        .map_err(|e| anyhow::anyhow!("Failed to build HTTP client: {}", e))?;
 
     let state = ProxyState {
         config: Arc::new(config),
@@ -51,7 +45,7 @@ pub fn router(config: Config) -> Router {
         in_progress: Arc::new(DashMap::new()),
     };
 
-    Router::new()
+    Ok(Router::new()
         .route("/", get(|| async { health_response("ok") }))
         .route("/health", get(|| async { health_response("ok") }))
         .route("/ready", get(|| async { health_response("ready") }))
@@ -63,7 +57,7 @@ pub fn router(config: Config) -> Router {
             state.clone(),
             access_control_middleware,
         ))
-        .with_state(state)
+        .with_state(state))
 }
 
 fn health_response(status: &str) -> impl IntoResponse {
@@ -154,7 +148,13 @@ async fn handle_proxy_request(
                     if let Some(size) = size {
                         builder = builder.header(header::CONTENT_LENGTH, size);
                     }
-                    return builder.body(Body::empty()).unwrap().into_response();
+                    match builder.body(Body::empty()) {
+                        Ok(response) => return response.into_response(),
+                        Err(e) => {
+                            error!("Failed to build HEAD response: {}", e);
+                            return (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response();
+                        }
+                    }
                 }
                 return (StatusCode::NOT_FOUND, "Not cached").into_response();
             }
@@ -215,16 +215,7 @@ async fn handle_proxy_request(
             let stream = resp.bytes_stream();
             let body = Body::from_stream(stream);
 
-            let mut response_builder = axum::response::Response::builder().status(status);
-            for (key, value) in resp_headers {
-                if let Some(key) = key {
-                    if key != header::TRANSFER_ENCODING {
-                        response_builder = response_builder.header(key, value);
-                    }
-                }
-            }
-
-            match response_builder.body(body) {
+            match crate::download::build_response(status, &resp_headers, body) {
                 Ok(response) => response.into_response(),
                 Err(e) => {
                     error!("Failed to build response: {}", e);

@@ -153,13 +153,17 @@ pub async fn stream_hf_download(
 
                 // Handle empty files
                 if total_size == 0 {
-                    return Response::builder()
+                    match Response::builder()
                         .status(StatusCode::OK)
                         .header(header::CONTENT_TYPE, "application/octet-stream")
                         .header(header::CONTENT_LENGTH, 0)
-                        .body(Body::empty())
-                        .unwrap()
-                        .into_response();
+                        .body(Body::empty()) {
+                        Ok(response) => return response.into_response(),
+                        Err(e) => {
+                            error!("Failed to build empty file response: {}", e);
+                            return (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response();
+                        }
+                    }
                 }
 
                 let (start, end, content_length) = match range {
@@ -367,27 +371,14 @@ async fn stream_passthrough(
             let status = resp.status();
             let headers = resp.headers().clone();
 
-            if !include_body {
-                let mut builder = Response::builder().status(status);
-                for (key, value) in headers {
-                    if let Some(key) = key {
-                        builder = builder.header(key, value);
-                    }
-                }
-                return builder.body(Body::empty()).unwrap().into_response();
-            }
+            let body = if include_body {
+                let stream = resp.bytes_stream();
+                Body::from_stream(stream)
+            } else {
+                Body::empty()
+            };
 
-            let stream = resp.bytes_stream();
-            let body = Body::from_stream(stream);
-
-            let mut builder = Response::builder().status(status);
-            for (key, value) in headers {
-                if let Some(key) = key {
-                    builder = builder.header(key, value);
-                }
-            }
-
-            match builder.body(body) {
+            match build_response(status, &headers, body) {
                 Ok(response) => response.into_response(),
                 Err(e) => {
                     error!("Failed to build passthrough response: {}", e);
@@ -412,6 +403,18 @@ pub fn parse_repo_type(repo_type: Option<&str>) -> Result<hf_hub::RepoType, Stri
             other
         )),
     }
+}
+
+pub fn build_response(
+    status: StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: Body,
+) -> Result<Response, axum::http::Error> {
+    let mut builder = Response::builder().status(status);
+    for (key, value) in headers.iter() {
+        builder = builder.header(key, value);
+    }
+    builder.body(body)
 }
 
 fn snapshot_path_for_revision(repo_cache_path: &Path, revision: &str) -> Option<PathBuf> {

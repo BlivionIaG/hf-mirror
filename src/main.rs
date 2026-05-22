@@ -85,7 +85,7 @@ async fn main() {
 }
 
 async fn run_server(config: Config) -> anyhow::Result<()> {
-    let app = proxy::router(config.clone());
+    let app = proxy::router(config.clone())?;
 
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     info!("Server listening on {}", config.listen);
