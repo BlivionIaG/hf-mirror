@@ -19,13 +19,7 @@ Client → hf-mirror → Local Cache (SSD)
           Hugging Face Hub (on miss)
 ```
 
-For horizontal scaling, run multiple instances behind HAProxy:
-
-```
-                       ┌─→ hf-mirror-1 → Local Cache
-Client → HAProxy ──────┼─→ hf-mirror-2 → Local Cache
-                       └─→ hf-mirror-N → Local Cache
-```
+For horizontal scaling and distributed deployments, see [docs/advanced.md](docs/advanced.md).
 
 ## Domain Language
 

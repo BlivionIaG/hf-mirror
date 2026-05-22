@@ -116,15 +116,7 @@ Client → hf-mirror → Local Cache (SSD)
           Hugging Face Hub (on miss)
 ```
 
-For horizontal scaling, run multiple instances behind HAProxy:
-
-```
-                       ┌─→ hf-mirror-1 → Local Cache
-Client → HAProxy ──────┼─→ hf-mirror-2 → Local Cache
-                       └─→ hf-mirror-N → Local Cache
-```
-
-Each instance has independent local cache on fast SSD. Cache is bind-mounted to host directory for persistence.
+For horizontal scaling and distributed deployments, see [docs/advanced.md](docs/advanced.md).
 
 ## Passthrough Mode
 
@@ -147,27 +139,15 @@ In passthrough mode:
 - Access control still enforced
 - Concurrent request limiting still applies
 
-## Advanced: S3 Backend (Optional)
+## Advanced Deployment
 
-For cross-instance cache sharing or persistence across node failures:
+For advanced deployment options including:
+- Distributed cache with JuiceFS
+- S3 backend for persistence
+- Passthrough mode
+- Kubernetes deployment
 
-```
-Client → hf-mirror → Local Cache (hot)
-                ↓
-          S3 Bucket (cold/persistent)
-                ↓
-          Hugging Face Hub (on miss)
-```
-
-Sync local cache to S3 periodically:
-
-```bash
-# Backup to S3
-aws s3 sync /var/lib/hf-mirror s3://my-hf-cache/
-
-# Restore from S3
-aws s3 sync s3://my-hf-cache/ /var/lib/hf-mirror
-```
+See [docs/advanced.md](docs/advanced.md).
 
 ## Metrics (TODO)
 
