@@ -131,6 +131,12 @@ async fn handle_proxy_request(
                 "Cached Hub resolve request: {}/{} @ {}",
                 download.repo, download.file, download.revision
             );
+            let range = req
+                .headers()
+                .get(header::RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(crate::download::parse_range_header);
+
             if req.method() == Method::HEAD {
                 if let Some(cached_path) = check_cache_exists(
                     &download.repo,
@@ -150,19 +156,16 @@ async fn handle_proxy_request(
                     }
                     return builder.body(Body::empty()).unwrap().into_response();
                 }
+                return (StatusCode::NOT_FOUND, "Not cached").into_response();
             }
-            let range = req
-                .headers()
-                .get(header::RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(crate::download::parse_range_header);
+
             return stream_hf_download(
                 &download.repo,
                 download.repo_type,
                 &download.file,
                 &download.revision,
                 &state,
-                req.method() == Method::GET,
+                true,
                 range,
             )
             .await;

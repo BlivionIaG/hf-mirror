@@ -30,8 +30,8 @@ enum Commands {
         upstream: Option<String>,
         #[arg(long, default_value = "/etc/hf-mirror/config.toml")]
         config: PathBuf,
-        #[arg(long, help = "Proxy mode: don't store files locally, stream directly from upstream")]
-        passthrough: Option<bool>,
+        #[arg(long, help = "Proxy mode: don't store files locally, stream directly from upstream", action = clap::ArgAction::SetTrue)]
+        passthrough: bool,
     },
 }
 
@@ -63,8 +63,8 @@ async fn main() {
             if let Some(upstream) = upstream {
                 config.upstream = upstream;
             }
-            if let Some(passthrough) = passthrough {
-                config.passthrough = passthrough;
+            if passthrough {
+                config.passthrough = true;
             }
 
             info!("Starting hf-mirror server on {}", config.listen);

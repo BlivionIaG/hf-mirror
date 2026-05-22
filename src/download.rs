@@ -12,7 +12,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::Semaphore;
 use tokio_util::io::ReaderStream;
-use tracing::{debug, error, info};
+use tracing::{error, info};
 
 use crate::access::AccessControl;
 use crate::config::Config;
@@ -283,7 +283,8 @@ async fn download_with_dedup(
     }
 
     let our_mutex = Arc::new(tokio::sync::Mutex::new(()));
-    
+    let guard = our_mutex.lock().await;
+
     let their_mutex = match state.in_progress.entry(key.clone()) {
         dashmap::mapref::entry::Entry::Occupied(entry) => {
             Some(entry.get().clone())
@@ -295,13 +296,12 @@ async fn download_with_dedup(
     };
 
     if let Some(mutex) = their_mutex {
+        drop(guard);
         let _guard = mutex.lock().await;
         return check_cache_exists(repo, repo_type, file, revision, state)
             .await
             .ok_or_else(|| anyhow::anyhow!("Cache missing after concurrent download"));
     }
-
-    let guard = our_mutex.lock().await;
 
     let _permit = state.download_semaphore.acquire().await?;
 
