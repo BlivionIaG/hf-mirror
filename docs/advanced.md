@@ -61,6 +61,9 @@ docker network create --driver overlay --attachable hf-mirror-net
 # Create HAProxy config as Docker config
 docker config create haproxy_cfg docker/haproxy-juicefs.cfg
 
+# Build and publish/load the hf-mirror image for every Swarm node
+docker build -t hf-mirror:latest .
+
 # Label nodes for JuiceFS placement
 docker node update --label-add juicefs=true $(docker info -f '{{.Swarm.NodeID}}')
 

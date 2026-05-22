@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 mod common;
 
@@ -30,8 +30,7 @@ async fn test_throughput_local_file() {
         let bytes = resp.bytes().await.unwrap();
         let elapsed = start.elapsed();
 
-        let throughput_mbps =
-            (bytes.len() as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64();
+        let throughput_mbps = (bytes.len() as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64();
 
         println!(
             "Throughput test [{}]: {} bytes in {:?} = {:.2} MB/s",
@@ -71,15 +70,20 @@ async fn test_throughput_repeated_cache_reads() {
         let bytes = resp.bytes().await.unwrap();
         let elapsed = start.elapsed();
 
-        let throughput_mbps =
-            (bytes.len() as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64();
+        let throughput_mbps = (bytes.len() as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64();
         throughputs.push(throughput_mbps);
 
-        println!("Cache test run {}: {:?} = {:.2} MB/s", i, elapsed, throughput_mbps);
+        println!(
+            "Cache test run {}: {:?} = {:.2} MB/s",
+            i, elapsed, throughput_mbps
+        );
     }
 
     let avg_throughput = throughputs.iter().sum::<f64>() / throughputs.len() as f64;
     println!("Average cache throughput: {:.2} MB/s", avg_throughput);
 
-    assert!(avg_throughput > 0.0, "Average throughput should be positive");
+    assert!(
+        avg_throughput > 0.0,
+        "Average throughput should be positive"
+    );
 }

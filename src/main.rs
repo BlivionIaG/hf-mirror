@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use tracing::{info, error};
+use tracing::{error, info};
 
 mod access;
 mod config;
@@ -44,7 +44,13 @@ async fn main() {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Serve { listen, cache_dir, upstream, config: config_path, passthrough } => {
+        Commands::Serve {
+            listen,
+            cache_dir,
+            upstream,
+            config: config_path,
+            passthrough,
+        } => {
             let mut config = match Config::load(&config_path) {
                 Ok(config) => config,
                 Err(e) => {
@@ -52,7 +58,7 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
-            
+
             // CLI flags override config file values
             if let Some(listen) = listen {
                 config.listen = listen;

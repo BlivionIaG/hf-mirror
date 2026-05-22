@@ -150,7 +150,7 @@ services:
 
   # HF-Mirror instances (sharing JuiceFS mount)
   hf-mirror:
-    build: ..
+    image: hf-mirror:latest
     volumes:
       - type: bind
         source: /tmp/juicefs-hf-mirror

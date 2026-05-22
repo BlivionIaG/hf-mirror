@@ -3,10 +3,7 @@ use hf_mirror::config::Config;
 
 #[test]
 fn test_access_control_patterns() {
-    let patterns = vec![
-        "microsoft/*".to_string(),
-        "org2/model-*".to_string(),
-    ];
+    let patterns = vec!["microsoft/*".to_string(), "org2/model-*".to_string()];
 
     let regexes = compile_patterns(&patterns).unwrap();
     assert_eq!(regexes.len(), 2);

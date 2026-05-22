@@ -29,6 +29,7 @@ pub async fn spawn_test_server(cache_dir: std::path::PathBuf) -> SocketAddr {
     addr
 }
 
+#[allow(dead_code)]
 pub fn setup_cached_file(cache_dir: &std::path::Path, repo: &str, file: &str, data: &[u8]) {
     let repo_dir = cache_dir.join(format!("models--{}", repo.replace('/', "--")));
     let snapshot_dir = repo_dir.join("snapshots").join("main");

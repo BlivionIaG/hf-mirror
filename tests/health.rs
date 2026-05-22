@@ -58,7 +58,11 @@ async fn test_health_endpoint() {
         "Average latency too high: {:?}",
         avg_latency
     );
-    assert!(throughput > 5.0, "Throughput too low: {:.2} req/s", throughput);
+    assert!(
+        throughput > 5.0,
+        "Throughput too low: {:.2} req/s",
+        throughput
+    );
 }
 
 #[tokio::test]
@@ -70,7 +74,11 @@ async fn test_root_endpoint() {
     let addr = common::spawn_test_server(cache_dir).await;
     let client = reqwest::Client::new();
 
-    let response = client.get(format!("http://{}/", addr)).send().await.unwrap();
+    let response = client
+        .get(format!("http://{}/", addr))
+        .send()
+        .await
+        .unwrap();
     assert!(response.status().is_success());
 
     let body = response.bytes().await.unwrap();
@@ -87,7 +95,11 @@ async fn test_ready_endpoint() {
     let addr = common::spawn_test_server(cache_dir).await;
     let client = reqwest::Client::new();
 
-    let response = client.get(format!("http://{}/ready", addr)).send().await.unwrap();
+    let response = client
+        .get(format!("http://{}/ready", addr))
+        .send()
+        .await
+        .unwrap();
     assert!(response.status().is_success());
 
     let body = response.bytes().await.unwrap();
@@ -104,7 +116,11 @@ async fn test_live_endpoint() {
     let addr = common::spawn_test_server(cache_dir).await;
     let client = reqwest::Client::new();
 
-    let response = client.get(format!("http://{}/live", addr)).send().await.unwrap();
+    let response = client
+        .get(format!("http://{}/live", addr))
+        .send()
+        .await
+        .unwrap();
     assert!(response.status().is_success());
 
     let body = response.bytes().await.unwrap();

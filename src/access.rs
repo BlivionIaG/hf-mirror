@@ -39,7 +39,11 @@ impl AccessControl {
         if !self.blacklist.is_empty() {
             for pattern in &self.blacklist {
                 if pattern.is_match(repo) {
-                    warn!("Repo {} matches blacklist pattern {}", repo, pattern.as_str());
+                    warn!(
+                        "Repo {} matches blacklist pattern {}",
+                        repo,
+                        pattern.as_str()
+                    );
                     return false;
                 }
             }
@@ -65,7 +69,8 @@ mod tests {
 
     #[test]
     fn glob_patterns_are_anchored_and_escaped() {
-        let regexes = compile_patterns(&["org/model.v1".to_string(), "microsoft/*".to_string()]).unwrap();
+        let regexes =
+            compile_patterns(&["org/model.v1".to_string(), "microsoft/*".to_string()]).unwrap();
 
         assert!(regexes[0].is_match("org/model.v1"));
         assert!(!regexes[0].is_match("org/modelXv1"));

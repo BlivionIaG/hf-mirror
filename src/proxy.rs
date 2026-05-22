@@ -132,6 +132,19 @@ async fn handle_proxy_request(
                 .and_then(crate::download::parse_range_header);
 
             if req.method() == Method::HEAD {
+                if state.config.passthrough {
+                    return stream_hf_download(
+                        &download.repo,
+                        download.repo_type,
+                        &download.file,
+                        &download.revision,
+                        &state,
+                        false,
+                        range,
+                    )
+                    .await;
+                }
+
                 if let Some(cached_path) = check_cache_exists(
                     &download.repo,
                     download.repo_type,
@@ -141,7 +154,10 @@ async fn handle_proxy_request(
                 )
                 .await
                 {
-                    let size = tokio::fs::metadata(&cached_path).await.ok().map(|m| m.len());
+                    let size = tokio::fs::metadata(&cached_path)
+                        .await
+                        .ok()
+                        .map(|m| m.len());
                     let mut builder = axum::response::Response::builder()
                         .status(StatusCode::OK)
                         .header(header::CONTENT_TYPE, "application/octet-stream");
@@ -152,7 +168,8 @@ async fn handle_proxy_request(
                         Ok(response) => return response.into_response(),
                         Err(e) => {
                             error!("Failed to build HEAD response: {}", e);
-                            return (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response();
+                            return (StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+                                .into_response();
                         }
                     }
                 }
@@ -291,7 +308,8 @@ mod tests {
 
     #[test]
     fn test_parse_hub_download_path_dataset() {
-        let result = parse_hub_download_path("/datasets/org/name/resolve/main/data.parquet").unwrap();
+        let result =
+            parse_hub_download_path("/datasets/org/name/resolve/main/data.parquet").unwrap();
         assert_eq!(result.repo, "org/name");
         assert!(matches!(result.repo_type, hf_hub::RepoType::Dataset));
         assert_eq!(result.revision, "main");
@@ -315,7 +333,8 @@ mod tests {
 
     #[test]
     fn test_parse_hub_download_path_url_encoded() {
-        let result = parse_hub_download_path("/org/name/resolve/main/file%20with%20spaces.bin").unwrap();
+        let result =
+            parse_hub_download_path("/org/name/resolve/main/file%20with%20spaces.bin").unwrap();
         assert_eq!(result.file, "file with spaces.bin");
     }
 
@@ -328,8 +347,14 @@ mod tests {
 
     #[test]
     fn test_extract_repo_from_path_health() {
-        assert_eq!(extract_repo_from_path("/", ""), Some("__health__".to_string()));
-        assert_eq!(extract_repo_from_path("/health", ""), Some("__health__".to_string()));
+        assert_eq!(
+            extract_repo_from_path("/", ""),
+            Some("__health__".to_string())
+        );
+        assert_eq!(
+            extract_repo_from_path("/health", ""),
+            Some("__health__".to_string())
+        );
     }
 
     #[test]

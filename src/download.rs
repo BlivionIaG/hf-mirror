@@ -132,7 +132,8 @@ pub async fn stream_hf_download(
     range: Option<(u64, u64)>,
 ) -> Response {
     if state.config.passthrough {
-        return stream_passthrough(repo, repo_type, file, revision, state, include_body, range).await;
+        return stream_passthrough(repo, repo_type, file, revision, state, include_body, range)
+            .await;
     }
 
     match download_with_dedup(repo, repo_type, file, revision, state).await {
@@ -157,11 +158,13 @@ pub async fn stream_hf_download(
                         .status(StatusCode::OK)
                         .header(header::CONTENT_TYPE, "application/octet-stream")
                         .header(header::CONTENT_LENGTH, 0)
-                        .body(Body::empty()) {
+                        .body(Body::empty())
+                    {
                         Ok(response) => return response.into_response(),
                         Err(e) => {
                             error!("Failed to build empty file response: {}", e);
-                            return (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response();
+                            return (StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+                                .into_response();
                         }
                     }
                 }
@@ -212,10 +215,7 @@ pub async fn stream_hf_download(
                         }
                         Err(e) => {
                             error!("Failed to seek file: {}", e);
-                            return (
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "Failed to seek file",
-                            )
+                            return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to seek file")
                                 .into_response();
                         }
                     }
@@ -290,9 +290,7 @@ async fn download_with_dedup(
     let guard = our_mutex.lock().await;
 
     let their_mutex = match state.in_progress.entry(key.clone()) {
-        dashmap::mapref::entry::Entry::Occupied(entry) => {
-            Some(entry.get().clone())
-        }
+        dashmap::mapref::entry::Entry::Occupied(entry) => Some(entry.get().clone()),
         dashmap::mapref::entry::Entry::Vacant(entry) => {
             entry.insert(our_mutex.clone());
             None
@@ -312,7 +310,10 @@ async fn download_with_dedup(
     let result = async {
         // Double-check cache after acquiring lock
         if let Some(path) = check_cache_exists(repo, repo_type, file, revision, state).await {
-            info!("Cache hit for {}/{} @ {} (after lock)", repo, file, revision);
+            info!(
+                "Cache hit for {}/{} @ {} (after lock)",
+                repo, file, revision
+            );
             return Ok(path);
         }
 
@@ -327,7 +328,10 @@ async fn download_with_dedup(
 
         let local_path = api.repo(repo_obj).get(file).await?;
 
-        info!("Downloaded {}/{} @ {} to {:?}", repo, file, revision, local_path);
+        info!(
+            "Downloaded {}/{} @ {} to {:?}",
+            repo, file, revision, local_path
+        );
 
         Ok(local_path)
     }
@@ -354,14 +358,24 @@ async fn stream_passthrough(
         hf_hub::RepoType::Model => "",
     };
     let url = if prefix.is_empty() {
-        format!("{}/{}/resolve/{}/{}", state.config.upstream, repo, revision, file)
+        format!(
+            "{}/{}/resolve/{}/{}",
+            state.config.upstream, repo, revision, file
+        )
     } else {
-        format!("{}/{}/{}/resolve/{}/{}", state.config.upstream, prefix, repo, revision, file)
+        format!(
+            "{}/{}/{}/resolve/{}/{}",
+            state.config.upstream, prefix, repo, revision, file
+        )
     };
 
     let _permit = state.download_semaphore.acquire().await;
 
-    let mut request = state.client.get(&url);
+    let mut request = if include_body {
+        state.client.get(&url)
+    } else {
+        state.client.head(&url)
+    };
     if let Some((start, end)) = range {
         request = request.header(header::RANGE, format!("bytes={}-{}", start, end));
     }
@@ -412,9 +426,25 @@ pub fn build_response(
 ) -> Result<Response, axum::http::Error> {
     let mut builder = Response::builder().status(status);
     for (key, value) in headers.iter() {
-        builder = builder.header(key, value);
+        if !is_hop_by_hop_header(key.as_str()) {
+            builder = builder.header(key, value);
+        }
     }
     builder.body(body)
+}
+
+fn is_hop_by_hop_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    )
 }
 
 fn snapshot_path_for_revision(repo_cache_path: &Path, revision: &str) -> Option<PathBuf> {
