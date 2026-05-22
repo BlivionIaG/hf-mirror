@@ -22,12 +22,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     Serve {
-        #[arg(long, default_value = "0.0.0.0:8080")]
-        listen: SocketAddr,
-        #[arg(long, default_value = "/var/lib/hf-mirror")]
-        cache_dir: PathBuf,
-        #[arg(long, default_value = "https://huggingface.co")]
-        upstream: String,
+        #[arg(long)]
+        listen: Option<SocketAddr>,
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        #[arg(long)]
+        upstream: Option<String>,
         #[arg(long, default_value = "/etc/hf-mirror/config.toml")]
         config: PathBuf,
         #[arg(long, help = "Proxy mode: don't store files locally, stream directly from upstream")]
@@ -45,13 +45,21 @@ async fn main() {
 
     match cli.command {
         Commands::Serve { listen, cache_dir, upstream, config: config_path, passthrough } => {
-            info!("Starting hf-mirror server on {}", listen);
-            
             let mut config = Config::load(&config_path).unwrap_or_default();
-            config.listen = listen;
-            config.cache_dir = cache_dir;
-            config.upstream = upstream;
+            
+            // CLI flags override config file values
+            if let Some(listen) = listen {
+                config.listen = listen;
+            }
+            if let Some(cache_dir) = cache_dir {
+                config.cache_dir = cache_dir;
+            }
+            if let Some(upstream) = upstream {
+                config.upstream = upstream;
+            }
             config.passthrough = passthrough;
+
+            info!("Starting hf-mirror server on {}", config.listen);
 
             if passthrough {
                 info!("Running in PASSTHROUGH mode (no local caching)");

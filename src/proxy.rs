@@ -20,8 +20,10 @@ use crate::download::{
 
 pub fn router(config: Config) -> Router {
     let cache = hf_hub::Cache::new(config.cache_dir.clone());
-    let whitelist = compile_patterns(&config.access.whitelist);
-    let blacklist = compile_patterns(&config.access.blacklist);
+    let whitelist = compile_patterns(&config.access.whitelist)
+        .unwrap_or_else(|e| panic!("Failed to compile whitelist patterns: {}", e));
+    let blacklist = compile_patterns(&config.access.blacklist)
+        .unwrap_or_else(|e| panic!("Failed to compile blacklist patterns: {}", e));
 
     info!("Compiled {} whitelist patterns", whitelist.len());
     info!("Compiled {} blacklist patterns", blacklist.len());
@@ -79,17 +81,11 @@ async fn access_control_middleware(
     let path = req.uri().path();
     let query = req.uri().query().unwrap_or("");
 
-    let repo = match extract_repo_from_path(path, query) {
-        Some(repo) => repo,
-        None => {
-            warn!("Access denied for unrecognized path: {}", path);
-            return (StatusCode::FORBIDDEN, "Access denied").into_response();
+    if let Some(repo) = extract_repo_from_path(path, query) {
+        if !state.access.is_allowed(&repo) {
+            warn!("Access denied for repo: {}", repo);
+            return (StatusCode::FORBIDDEN, "Repository access denied").into_response();
         }
-    };
-
-    if !state.access.is_allowed(&repo) {
-        warn!("Access denied for repo: {}", repo);
-        return (StatusCode::FORBIDDEN, "Repository access denied").into_response();
     }
 
     next.run(req).await
@@ -281,4 +277,86 @@ fn percent_decode_path_segment(segment: &str) -> String {
     percent_encoding::percent_decode_str(segment)
         .decode_utf8_lossy()
         .into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_hub_download_path_model() {
+        let result = parse_hub_download_path("/org/name/resolve/main/file.bin").unwrap();
+        assert_eq!(result.repo, "org/name");
+        assert!(matches!(result.repo_type, hf_hub::RepoType::Model));
+        assert_eq!(result.revision, "main");
+        assert_eq!(result.file, "file.bin");
+    }
+
+    #[test]
+    fn test_parse_hub_download_path_dataset() {
+        let result = parse_hub_download_path("/datasets/org/name/resolve/main/data.parquet").unwrap();
+        assert_eq!(result.repo, "org/name");
+        assert!(matches!(result.repo_type, hf_hub::RepoType::Dataset));
+        assert_eq!(result.revision, "main");
+        assert_eq!(result.file, "data.parquet");
+    }
+
+    #[test]
+    fn test_parse_hub_download_path_space() {
+        let result = parse_hub_download_path("/spaces/org/name/resolve/main/app.py").unwrap();
+        assert_eq!(result.repo, "org/name");
+        assert!(matches!(result.repo_type, hf_hub::RepoType::Space));
+        assert_eq!(result.revision, "main");
+        assert_eq!(result.file, "app.py");
+    }
+
+    #[test]
+    fn test_parse_hub_download_path_nested_file() {
+        let result = parse_hub_download_path("/org/name/resolve/main/subdir/model.bin").unwrap();
+        assert_eq!(result.file, "subdir/model.bin");
+    }
+
+    #[test]
+    fn test_parse_hub_download_path_url_encoded() {
+        let result = parse_hub_download_path("/org/name/resolve/main/file%20with%20spaces.bin").unwrap();
+        assert_eq!(result.file, "file with spaces.bin");
+    }
+
+    #[test]
+    fn test_parse_hub_download_path_invalid() {
+        assert!(parse_hub_download_path("/resolve/main/file.bin").is_none());
+        assert!(parse_hub_download_path("/org/name/file.bin").is_none());
+        assert!(parse_hub_download_path("/").is_none());
+    }
+
+    #[test]
+    fn test_extract_repo_from_path_health() {
+        assert_eq!(extract_repo_from_path("/", ""), Some("__health__".to_string()));
+        assert_eq!(extract_repo_from_path("/health", ""), Some("__health__".to_string()));
+    }
+
+    #[test]
+    fn test_extract_repo_from_path_api() {
+        assert_eq!(
+            extract_repo_from_path("/api/models/org/name", ""),
+            Some("org/name".to_string())
+        );
+        assert_eq!(
+            extract_repo_from_path("/api/datasets/org/name", ""),
+            Some("org/name".to_string())
+        );
+    }
+
+    #[test]
+    fn test_extract_repo_from_path_hf_download() {
+        assert_eq!(
+            extract_repo_from_path("/_hf/download", "repo=org/name"),
+            Some("org/name".to_string())
+        );
+    }
+
+    #[test]
+    fn test_extract_repo_from_path_unknown() {
+        assert_eq!(extract_repo_from_path("/api/unknown", ""), None);
+    }
 }

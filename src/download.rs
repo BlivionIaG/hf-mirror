@@ -151,8 +151,27 @@ pub async fn stream_hf_download(
                 };
                 let total_size = metadata.len();
 
+                // Handle empty files
+                if total_size == 0 {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .header(header::CONTENT_LENGTH, 0)
+                        .body(Body::empty())
+                        .unwrap()
+                        .into_response();
+                }
+
                 let (start, end, content_length) = match range {
                     Some((start, end)) => {
+                        // Reject invalid ranges
+                        if start >= total_size {
+                            return (
+                                StatusCode::RANGE_NOT_SATISFIABLE,
+                                format!("Range start {} exceeds file size {}", start, total_size),
+                            )
+                                .into_response();
+                        }
                         let end = end.min(total_size - 1);
                         (start, end, end - start + 1)
                     }
@@ -168,7 +187,7 @@ pub async fn stream_hf_download(
                     .header(header::CONTENT_TYPE, "application/octet-stream")
                     .header(header::CONTENT_LENGTH, content_length);
 
-                if let Some((start, end)) = range {
+                if range.is_some() {
                     response_builder = response_builder.header(
                         header::CONTENT_RANGE,
                         format!("bytes {}-{}/{}", start, end, total_size),
@@ -251,22 +270,34 @@ async fn download_with_dedup(
 ) -> anyhow::Result<PathBuf> {
     let key = format!("{}:{:?}:{}:{}", repo, repo_type, file, revision);
 
-    if let Some(entry) = state.in_progress.get(&key) {
-        let guard = entry.value().clone();
-        let _ = guard.lock().await;
-        return check_cache_exists(repo, repo_type, file, revision, state)
-            .await
-            .ok_or_else(|| anyhow::anyhow!("Cache missing"));
+    // Fast path: check cache without locking
+    if let Some(path) = check_cache_exists(repo, repo_type, file, revision, state).await {
+        info!("Cache hit for {}/{} @ {}", repo, file, revision);
+        return Ok(path);
     }
 
+    // Slow path: acquire dedup lock and download
     let mutex = Arc::new(tokio::sync::Mutex::new(()));
-    state.in_progress.insert(key.clone(), mutex.clone());
+    let existing = state.in_progress.insert(key.clone(), mutex.clone());
+
+    // If another request is already downloading, wait for it
+    if existing.is_some() {
+        let guard = mutex.lock().await;
+        drop(guard);
+        return check_cache_exists(repo, repo_type, file, revision, state)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("Cache missing after concurrent download"));
+    }
+
+    // We are the first request for this file
+    let guard = mutex.lock().await;
 
     let _permit = state.download_semaphore.acquire().await?;
 
     let result = async {
+        // Double-check cache after acquiring lock
         if let Some(path) = check_cache_exists(repo, repo_type, file, revision, state).await {
-            info!("Cache hit for {}/{} @ {}", repo, file, revision);
+            info!("Cache hit for {}/{} @ {} (after lock)", repo, file, revision);
             return Ok(path);
         }
 
@@ -287,6 +318,7 @@ async fn download_with_dedup(
     }
     .await;
 
+    drop(guard);
     state.in_progress.remove(&key);
 
     result
@@ -301,17 +333,25 @@ async fn stream_passthrough(
     include_body: bool,
     range: Option<(u64, u64)>,
 ) -> Response {
-    let url = format!(
-        "{}/{}/resolve/{}/{}",
-        state.config.upstream,
-        repo,
-        revision,
-        file
-    );
+    let prefix = match repo_type {
+        hf_hub::RepoType::Dataset => "datasets",
+        hf_hub::RepoType::Space => "spaces",
+        hf_hub::RepoType::Model => "",
+    };
+    let url = if prefix.is_empty() {
+        format!("{}/{}/resolve/{}/{}", state.config.upstream, repo, revision, file)
+    } else {
+        format!("{}/{}/{}/resolve/{}/{}", state.config.upstream, prefix, repo, revision, file)
+    };
 
     let _permit = state.download_semaphore.acquire().await;
 
-    match state.client.get(&url).send().await {
+    let mut request = state.client.get(&url);
+    if let Some((start, end)) = range {
+        request = request.header(header::RANGE, format!("bytes={}-{}", start, end));
+    }
+
+    match request.send().await {
         Ok(resp) => {
             let status = resp.status();
             let headers = resp.headers().clone();

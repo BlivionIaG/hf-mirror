@@ -1,20 +1,16 @@
 use regex::Regex;
-use tracing::{error, warn};
+use tracing::warn;
 
-pub fn compile_patterns(patterns: &[String]) -> Vec<Regex> {
-    patterns
-        .iter()
-        .filter_map(|p| {
-            let regex_str = glob_pattern_to_regex(p);
-            match Regex::new(&regex_str) {
-                Ok(re) => Some(re),
-                Err(e) => {
-                    error!("Invalid regex pattern '{}': {}", p, e);
-                    None
-                }
-            }
-        })
-        .collect()
+pub fn compile_patterns(patterns: &[String]) -> Result<Vec<Regex>, String> {
+    let mut regexes = Vec::new();
+    for p in patterns {
+        let regex_str = glob_pattern_to_regex(p);
+        match Regex::new(&regex_str) {
+            Ok(re) => regexes.push(re),
+            Err(e) => return Err(format!("Invalid access pattern '{}': {}", p, e)),
+        }
+    }
+    Ok(regexes)
 }
 
 fn glob_pattern_to_regex(pattern: &str) -> String {
@@ -69,7 +65,7 @@ mod tests {
 
     #[test]
     fn glob_patterns_are_anchored_and_escaped() {
-        let regexes = compile_patterns(&["org/model.v1".to_string(), "microsoft/*".to_string()]);
+        let regexes = compile_patterns(&["org/model.v1".to_string(), "microsoft/*".to_string()]).unwrap();
 
         assert!(regexes[0].is_match("org/model.v1"));
         assert!(!regexes[0].is_match("org/modelXv1"));
