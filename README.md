@@ -11,7 +11,7 @@ cp config.example.toml config.toml
 # Edit config.toml to set your whitelist/blacklist
 
 # Run with Docker
-docker compose up -d
+docker compose -f docker/docker-compose.yml up -d
 
 # Or run directly
 cargo run -- serve --config config.toml
@@ -57,13 +57,13 @@ The cache directory is mounted as a volume at `/var/lib/hf-mirror`.
 
 ```bash
 # Start
-docker compose up -d
+docker compose -f docker/docker-compose.yml up -d
 
 # View logs
-docker compose logs -f
+docker compose -f docker/docker-compose.yml logs -f
 
 # Stop
-docker compose down
+docker compose -f docker/docker-compose.yml down
 ```
 
 Cache files are stored in `./hf-cache/` on the host.
@@ -71,6 +71,8 @@ Cache files are stored in `./hf-cache/` on the host.
 ## API
 
 ### Health & Readiness
+
+Health endpoints are always accessible regardless of whitelist/blacklist settings.
 
 - `GET /` - Health check (returns `{"status": "ok", "service": "hf-mirror"}`)
 - `GET /health` - Health check (same as `/`)
@@ -132,11 +134,11 @@ Run as a pure proxy without local caching. Useful for:
 - Testing before enabling cache
 
 ```bash
-# CLI flag
-cargo run -- serve --config config.toml --passthrough
-
-# Or set in config.toml
+# Set in config.toml (recommended)
 passthrough = true
+
+# Or use CLI flag to override config
+cargo run -- serve --config config.toml --passthrough
 ```
 
 In passthrough mode:

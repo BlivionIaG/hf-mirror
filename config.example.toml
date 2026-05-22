@@ -2,6 +2,10 @@ listen = "0.0.0.0:8080"
 cache_dir = "/var/lib/hf-mirror"
 upstream = "https://huggingface.co"
 
+# Run in passthrough mode (no local caching)
+# Can be overridden with --passthrough CLI flag
+passthrough = false
+
 [access]
 whitelist = [
     "meta-llama/*",
