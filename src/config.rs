@@ -8,6 +8,8 @@ pub struct Config {
     pub cache_dir: PathBuf,
     pub upstream: String,
     pub access: AccessConfig,
+    #[serde(default)]
+    pub passthrough: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -28,6 +30,7 @@ impl Default for Config {
                 whitelist: vec![],
                 blacklist: vec![],
             },
+            passthrough: false,
         }
     }
 }

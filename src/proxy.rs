@@ -1,13 +1,15 @@
 use axum::{
     body::Body,
-    extract::{Query, Request, State},
+    extract::{Request, State},
     http::{header, Method, StatusCode},
     middleware,
     response::IntoResponse,
     routing::{any, get},
     Json, Router,
 };
+use dashmap::DashMap;
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
 
 use crate::access::{compile_patterns, AccessControl};
@@ -43,6 +45,8 @@ pub fn router(config: Config) -> Router {
             whitelist,
             blacklist,
         },
+        download_semaphore: Arc::new(Semaphore::new(8)),
+        in_progress: Arc::new(DashMap::new()),
     };
 
     Router::new()

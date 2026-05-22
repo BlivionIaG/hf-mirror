@@ -1,13 +1,16 @@
 use axum::{
     body::Body,
-    extract::{Query, Request, State},
-    http::{header, Method, StatusCode},
+    extract::{Query, State},
+    http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
+use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::Semaphore;
 use tokio_util::io::ReaderStream;
 use tracing::{debug, error, info};
 
@@ -20,6 +23,8 @@ pub struct ProxyState {
     pub client: reqwest::Client,
     pub hub_cache: hf_hub::Cache,
     pub access: AccessControl,
+    pub download_semaphore: Arc<Semaphore>,
+    pub in_progress: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(Deserialize)]
@@ -55,6 +60,10 @@ pub async fn list_hf_files(
     State(state): State<ProxyState>,
     Query(params): Query<ListFilesQuery>,
 ) -> impl IntoResponse {
+    if state.config.passthrough {
+        return Json(Vec::<FileInfo>::new()).into_response();
+    }
+
     let revision = params.revision.as_deref().unwrap_or("main");
     let repo_type = match parse_repo_type(params.repo_type.as_deref()) {
         Ok(repo_type) => repo_type,
@@ -122,7 +131,11 @@ pub async fn stream_hf_download(
     include_body: bool,
     range: Option<(u64, u64)>,
 ) -> Response {
-    match download_via_hf_hub(repo, repo_type, file, revision, state).await {
+    if state.config.passthrough {
+        return stream_passthrough(repo, repo_type, file, revision, state, include_body, range).await;
+    }
+
+    match download_with_dedup(repo, repo_type, file, revision, state).await {
         Ok(local_path) => match tokio::fs::File::open(&local_path).await {
             Ok(mut file) => {
                 let metadata = match file.metadata().await {
@@ -229,24 +242,113 @@ pub fn parse_range_header(range: &str) -> Option<(u64, u64)> {
     Some((start, end))
 }
 
-async fn download_via_hf_hub(
+async fn download_with_dedup(
     repo: &str,
     repo_type: hf_hub::RepoType,
     file: &str,
     revision: &str,
     state: &ProxyState,
 ) -> anyhow::Result<PathBuf> {
-    let api = hf_hub::api::tokio::ApiBuilder::from_cache(state.hub_cache.clone())
-        .with_endpoint(state.config.upstream.clone())
-        .build()?;
+    let key = format!("{}:{:?}:{}:{}", repo, repo_type, file, revision);
 
-    debug!("Downloading {}/{} @ {} via hf-hub", repo, file, revision);
+    if let Some(entry) = state.in_progress.get(&key) {
+        let guard = entry.value().clone();
+        let _ = guard.lock().await;
+        return check_cache_exists(repo, repo_type, file, revision, state)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("Cache missing"));
+    }
 
-    let repo_obj = hf_hub::Repo::with_revision(repo.to_string(), repo_type, revision.to_string());
+    let mutex = Arc::new(tokio::sync::Mutex::new(()));
+    state.in_progress.insert(key.clone(), mutex.clone());
 
-    let local_path = api.repo(repo_obj).get(file).await?;
+    let _permit = state.download_semaphore.acquire().await?;
 
-    Ok(local_path)
+    let result = async {
+        if let Some(path) = check_cache_exists(repo, repo_type, file, revision, state).await {
+            info!("Cache hit for {}/{} @ {}", repo, file, revision);
+            return Ok(path);
+        }
+
+        let api = hf_hub::api::tokio::ApiBuilder::from_cache(state.hub_cache.clone())
+            .with_endpoint(state.config.upstream.clone())
+            .build()?;
+
+        info!("Downloading {}/{} @ {} via hf-hub", repo, file, revision);
+
+        let repo_obj =
+            hf_hub::Repo::with_revision(repo.to_string(), repo_type, revision.to_string());
+
+        let local_path = api.repo(repo_obj).get(file).await?;
+
+        info!("Downloaded {}/{} @ {} to {:?}", repo, file, revision, local_path);
+
+        Ok(local_path)
+    }
+    .await;
+
+    state.in_progress.remove(&key);
+
+    result
+}
+
+async fn stream_passthrough(
+    repo: &str,
+    repo_type: hf_hub::RepoType,
+    file: &str,
+    revision: &str,
+    state: &ProxyState,
+    include_body: bool,
+    range: Option<(u64, u64)>,
+) -> Response {
+    let url = format!(
+        "{}/{}/resolve/{}/{}",
+        state.config.upstream,
+        repo,
+        revision,
+        file
+    );
+
+    let _permit = state.download_semaphore.acquire().await;
+
+    match state.client.get(&url).send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let headers = resp.headers().clone();
+
+            if !include_body {
+                let mut builder = Response::builder().status(status);
+                for (key, value) in headers {
+                    if let Some(key) = key {
+                        builder = builder.header(key, value);
+                    }
+                }
+                return builder.body(Body::empty()).unwrap().into_response();
+            }
+
+            let stream = resp.bytes_stream();
+            let body = Body::from_stream(stream);
+
+            let mut builder = Response::builder().status(status);
+            for (key, value) in headers {
+                if let Some(key) = key {
+                    builder = builder.header(key, value);
+                }
+            }
+
+            match builder.body(body) {
+                Ok(response) => response.into_response(),
+                Err(e) => {
+                    error!("Failed to build passthrough response: {}", e);
+                    (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
+                }
+            }
+        }
+        Err(e) => {
+            error!("Passthrough request failed: {}", e);
+            (StatusCode::BAD_GATEWAY, format!("Upstream error: {}", e)).into_response()
+        }
+    }
 }
 
 pub fn parse_repo_type(repo_type: Option<&str>) -> Result<hf_hub::RepoType, String> {

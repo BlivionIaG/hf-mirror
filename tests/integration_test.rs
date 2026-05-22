@@ -19,6 +19,7 @@ async fn test_whitelist_blocking() {
             whitelist: vec!["microsoft/*".to_string()],
             blacklist: vec!["banned-org/*".to_string()],
         },
+        passthrough: false,
     };
     
     assert_eq!(config.access.whitelist.len(), 1);
@@ -108,6 +109,7 @@ fn test_health_endpoints_structure() {
             whitelist: vec![],
             blacklist: vec![],
         },
+        passthrough: false,
     };
     
     let _app = hf_mirror::proxy::router(config);

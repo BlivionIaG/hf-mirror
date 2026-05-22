@@ -15,6 +15,9 @@ docker compose up -d
 
 # Or run directly
 cargo run -- serve --config config.toml
+
+# Run in passthrough mode (no local caching)
+cargo run -- serve --config config.toml --passthrough
 ```
 
 ## Configuration
@@ -120,6 +123,27 @@ Client → HAProxy ──────┼─→ hf-mirror-2 → Local Cache
 ```
 
 Each instance has independent local cache on fast SSD. Cache is bind-mounted to host directory for persistence.
+
+## Passthrough Mode
+
+Run as a pure proxy without local caching. Useful for:
+- Low-disk environments
+- Temporary access without persistence
+- Testing before enabling cache
+
+```bash
+# CLI flag
+cargo run -- serve --config config.toml --passthrough
+
+# Or set in config.toml
+passthrough = true
+```
+
+In passthrough mode:
+- Files are streamed directly from upstream to client
+- No local disk usage for cache
+- Access control still enforced
+- Concurrent request limiting still applies
 
 ## Advanced: S3 Backend (Optional)
 
