@@ -2,21 +2,60 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::time::sleep;
 
+use axum::{
+    body::Body,
+    extract::State,
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::any,
+    Router,
+};
+
 use hf_mirror::config::{AccessConfig, Config};
 use hf_mirror::proxy::router;
 
+#[allow(dead_code)]
 pub async fn spawn_test_server(cache_dir: std::path::PathBuf) -> SocketAddr {
+    spawn_test_server_with_access(cache_dir, vec![], vec![]).await
+}
+
+#[allow(dead_code)]
+pub async fn spawn_test_server_with_access(
+    cache_dir: std::path::PathBuf,
+    whitelist: Vec<String>,
+    blacklist: Vec<String>,
+) -> SocketAddr {
     let config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
         cache_dir,
         upstream: "https://huggingface.co".to_string(),
         access: AccessConfig {
-            whitelist: vec![],
-            blacklist: vec![],
+            whitelist,
+            blacklist,
         },
         passthrough: false,
     };
 
+    spawn_with_config(config).await
+}
+
+#[allow(dead_code)]
+pub async fn spawn_passthrough_server(upstream: String) -> SocketAddr {
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        cache_dir: std::path::PathBuf::from("/tmp/hf-mirror-passthrough-unused"),
+        upstream,
+        access: AccessConfig {
+            whitelist: vec![],
+            blacklist: vec![],
+        },
+        passthrough: true,
+    };
+
+    spawn_with_config(config).await
+}
+
+async fn spawn_with_config(config: Config) -> SocketAddr {
     let app = router(config).expect("Failed to create router");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -27,6 +66,69 @@ pub async fn spawn_test_server(cache_dir: std::path::PathBuf) -> SocketAddr {
 
     sleep(Duration::from_millis(50)).await;
     addr
+}
+
+/// Spawn a minimal in-process "upstream" that serves `body` for any path and
+/// honors single `bytes=start-end` range requests. Used to test passthrough
+/// mode without reaching the real Hugging Face Hub.
+#[allow(dead_code)]
+pub async fn spawn_mock_upstream(body: Vec<u8>) -> SocketAddr {
+    let app = Router::new()
+        .route("/{*path}", any(mock_upstream_handler))
+        .with_state(std::sync::Arc::new(body));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    sleep(Duration::from_millis(50)).await;
+    addr
+}
+
+async fn mock_upstream_handler(
+    State(body): State<std::sync::Arc<Vec<u8>>>,
+    headers: HeaderMap,
+) -> Response {
+    let total = body.len() as u64;
+
+    if let Some(range) = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_bytes_range)
+    {
+        let (start, end) = range;
+        let end = end.min(total.saturating_sub(1));
+        if start > end {
+            return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+        }
+        let slice = body[start as usize..=end as usize].to_vec();
+        return Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CONTENT_LENGTH, slice.len())
+            .header(
+                header::CONTENT_RANGE,
+                format!("bytes {}-{}/{}", start, end, total),
+            )
+            .body(Body::from(slice))
+            .unwrap();
+    }
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, total)
+        .body(Body::from((*body).clone()))
+        .unwrap()
+}
+
+fn parse_bytes_range(range: &str) -> Option<(u64, u64)> {
+    let range = range.strip_prefix("bytes=")?;
+    let (start, end) = range.split_once('-')?;
+    Some((start.parse().ok()?, end.parse().ok()?))
 }
 
 #[allow(dead_code)]
