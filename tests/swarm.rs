@@ -1,11 +1,31 @@
 mod common;
 
 use hf_mirror::chunk::Manifest;
-use hf_mirror::client::{swarm_get, FileParams, SwarmGetOptions};
+use hf_mirror::client::{announce_local, seed_object, swarm_get, FileParams, SwarmGetOptions};
 use hf_mirror::swarm::PeerInfo;
 
 fn patterned(size: usize) -> Vec<u8> {
     (0..size).map(|i| (i % 251) as u8).collect()
+}
+
+fn chunk_bytes(data: &[u8], m: &Manifest, index: u32) -> Vec<u8> {
+    let c = &m.chunks[index as usize];
+    data[c.offset as usize..c.offset as usize + c.size as usize].to_vec()
+}
+
+async fn fetch_manifest_for(master: std::net::SocketAddr, repo: &str, file: &str) -> Manifest {
+    reqwest::Client::new()
+        .get(manifest_url(master, repo, file))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+fn model_params(repo: &str, file: &str) -> FileParams {
+    FileParams::new(repo.to_string(), file.to_string(), None, None)
 }
 
 fn manifest_url(master: std::net::SocketAddr, repo: &str, file: &str) -> String {
@@ -138,9 +158,10 @@ async fn catalog_lists_cached_files() {
     assert!(repos.contains(&"org/other"));
 }
 
-// End-to-end: a downloader pulls shards from BOTH a peer and the master seed.
+// End-to-end: when a peer holds the whole file, the downloader offloads the
+// master entirely and pulls every chunk from the peer.
 #[tokio::test]
-async fn swarm_get_distributes_across_peer_and_master() {
+async fn swarm_get_prefers_peers_over_master() {
     let temp = tempfile::tempdir().unwrap();
     let cache = temp.path().join("cache");
     std::fs::create_dir_all(&cache).unwrap();
@@ -205,22 +226,212 @@ async fn swarm_get_distributes_across_peer_and_master() {
     .unwrap();
 
     assert_eq!(stats_b.total_chunks, 4);
-    // Multi-source: peer A contributed at least one chunk, and so did the master.
-    let from_peer = stats_b.per_source.get(&peer_a_url).copied().unwrap_or(0);
-    let from_master = stats_b.per_source.get("master").copied().unwrap_or(0);
-    assert!(
-        from_peer > 0,
-        "expected some chunks from peer A, stats: {:?}",
-        stats_b.per_source
-    );
-    assert!(
-        from_master > 0,
-        "expected some chunks from master, stats: {:?}",
-        stats_b.per_source
-    );
-    assert_eq!(from_peer + from_master, 4);
+    // Peer A holds everything, so it serves all 4 chunks and the master is offloaded.
+    assert_eq!(stats_b.per_source.get(&peer_a_url).copied().unwrap_or(0), 4);
+    assert_eq!(stats_b.per_source.get("master").copied().unwrap_or(0), 0);
 
     // The reassembled file must match the original byte-for-byte.
     let assembled = std::fs::read(&out_b).unwrap();
     assert_eq!(assembled, data);
+}
+
+// End-to-end: the master seed fills chunks that no peer holds (fallback).
+#[tokio::test]
+async fn swarm_get_falls_back_to_master_for_missing_chunks() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let data = patterned(1000);
+    common::setup_cached_file(&cache, "org/model", "weights.bin", &data);
+    let master = common::spawn_master_with_swarm(cache, 256).await;
+    let master_url = format!("http://{}", master);
+    let manifest = fetch_manifest_for(master, "org/model", "weights.bin").await;
+
+    // Peer A holds only the first two chunks; nobody holds the last two.
+    let store_a = temp.path().join("store_a");
+    seed_object(
+        &store_a,
+        &manifest,
+        &[
+            (0, chunk_bytes(&data, &manifest, 0)),
+            (1, chunk_bytes(&data, &manifest, 1)),
+        ],
+    )
+    .await
+    .unwrap();
+    let peer_a = common::spawn_peer_daemon(store_a.clone()).await;
+    let peer_a_url = format!("http://{}", peer_a);
+    announce_local(&reqwest::Client::new(), &store_a, &master_url, &peer_a_url).await;
+
+    let out_b = temp.path().join("out_b.bin");
+    let stats = swarm_get(SwarmGetOptions {
+        master: master_url.clone(),
+        params: model_params("org/model", "weights.bin"),
+        store: temp.path().join("store_b"),
+        out: Some(out_b.clone()),
+        concurrency: 4,
+        self_id: Some("peerB".to_string()),
+        self_addr: None,
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(stats.per_source.get(&peer_a_url).copied().unwrap_or(0), 2);
+    assert_eq!(stats.per_source.get("master").copied().unwrap_or(0), 2);
+    assert_eq!(std::fs::read(&out_b).unwrap(), data);
+}
+
+// Partial peers: peer A holds chunks [0,1], peer C holds [2,3]; the downloader
+// assembles the whole file from both, without touching the master seed.
+#[tokio::test]
+async fn swarm_get_assembles_from_two_partial_peers() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let data = patterned(1000); // 4 chunks @ 256
+    common::setup_cached_file(&cache, "org/model", "weights.bin", &data);
+    let master = common::spawn_master_with_swarm(cache, 256).await;
+    let master_url = format!("http://{}", master);
+    let manifest = fetch_manifest_for(master, "org/model", "weights.bin").await;
+
+    // Seed two partial peers directly.
+    let store_a = temp.path().join("store_a");
+    let store_c = temp.path().join("store_c");
+    seed_object(
+        &store_a,
+        &manifest,
+        &[
+            (0, chunk_bytes(&data, &manifest, 0)),
+            (1, chunk_bytes(&data, &manifest, 1)),
+        ],
+    )
+    .await
+    .unwrap();
+    seed_object(
+        &store_c,
+        &manifest,
+        &[
+            (2, chunk_bytes(&data, &manifest, 2)),
+            (3, chunk_bytes(&data, &manifest, 3)),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let peer_a = common::spawn_peer_daemon(store_a.clone()).await;
+    let peer_c = common::spawn_peer_daemon(store_c.clone()).await;
+    let peer_a_url = format!("http://{}", peer_a);
+    let peer_c_url = format!("http://{}", peer_c);
+
+    // Announce their partial holdings via the keepalive path.
+    let client = reqwest::Client::new();
+    announce_local(&client, &store_a, &master_url, &peer_a_url).await;
+    announce_local(&client, &store_c, &master_url, &peer_c_url).await;
+
+    let out_b = temp.path().join("out_b.bin");
+    let stats = swarm_get(SwarmGetOptions {
+        master: master_url.clone(),
+        params: model_params("org/model", "weights.bin"),
+        store: temp.path().join("store_b"),
+        out: Some(out_b.clone()),
+        concurrency: 4,
+        self_id: Some("peerB".to_string()),
+        self_addr: None,
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(stats.total_chunks, 4);
+    assert_eq!(stats.per_source.get(&peer_a_url).copied().unwrap_or(0), 2);
+    assert_eq!(stats.per_source.get(&peer_c_url).copied().unwrap_or(0), 2);
+    // Peers covered everything; the master seed was not needed.
+    assert_eq!(stats.per_source.get("master").copied().unwrap_or(0), 0);
+    assert_eq!(std::fs::read(&out_b).unwrap(), data);
+}
+
+// Resume: a store that already holds some chunks only fetches the rest.
+#[tokio::test]
+async fn swarm_get_resumes_existing_chunks() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let data = patterned(1000);
+    common::setup_cached_file(&cache, "org/model", "weights.bin", &data);
+    let master = common::spawn_master_with_swarm(cache, 256).await;
+    let master_url = format!("http://{}", master);
+    let manifest = fetch_manifest_for(master, "org/model", "weights.bin").await;
+
+    // Pre-seed the downloader's store with the first two chunks.
+    let store_b = temp.path().join("store_b");
+    seed_object(
+        &store_b,
+        &manifest,
+        &[
+            (0, chunk_bytes(&data, &manifest, 0)),
+            (1, chunk_bytes(&data, &manifest, 1)),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let out_b = temp.path().join("out_b.bin");
+    let stats = swarm_get(SwarmGetOptions {
+        master: master_url.clone(),
+        params: model_params("org/model", "weights.bin"),
+        store: store_b,
+        out: Some(out_b.clone()),
+        concurrency: 4,
+        self_id: None,
+        self_addr: None,
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(stats.already_present, 2);
+    // Only the two missing chunks were fetched (from the master, the only source).
+    assert_eq!(stats.per_source.get("master").copied().unwrap_or(0), 2);
+    assert_eq!(std::fs::read(&out_b).unwrap(), data);
+}
+
+// The keepalive announce path registers a peer's partial have-set on the tracker.
+#[tokio::test]
+async fn announce_local_registers_partial_holdings() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let data = patterned(1000);
+    common::setup_cached_file(&cache, "org/model", "weights.bin", &data);
+    let master = common::spawn_master_with_swarm(cache, 256).await;
+    let master_url = format!("http://{}", master);
+    let manifest = fetch_manifest_for(master, "org/model", "weights.bin").await;
+
+    let store = temp.path().join("store");
+    seed_object(
+        &store,
+        &manifest,
+        &[
+            (0, chunk_bytes(&data, &manifest, 0)),
+            (2, chunk_bytes(&data, &manifest, 2)),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let announced = announce_local(&client, &store, &master_url, "http://peer:9000").await;
+    assert_eq!(announced, 1);
+
+    let peers: Vec<PeerInfo> = client
+        .get(format!(
+            "http://{}/_swarm/peers?repo=org/model&file=weights.bin",
+            master
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].have, vec![0, 2]);
 }
