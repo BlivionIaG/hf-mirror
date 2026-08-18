@@ -16,3 +16,11 @@ blacklist = [
     "*/private-*",
     "banned-org/*",
 ]
+
+# P2P swarm (optional). When enabled, the mirror also acts as a tracker + seed
+# so client nodes can fetch a file as verified chunks from each other.
+# See docs/p2p-swarm.md.
+[swarm]
+enabled = false
+chunk_size = 4194304        # 4 MiB shards; must match across the cluster
+regen_from_upstream = true  # download from HF on a manifest miss, then seed

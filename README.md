@@ -87,6 +87,7 @@ Health endpoints are always accessible regardless of whitelist/blacklist setting
 - `GET /_hf/files?repo=org/name` - List cached files
   - Optional: `&repo_type=model|dataset|space` (default: model)
   - Optional: `&revision=main` (default: main)
+- `GET /_hf/catalog` - Global cache inventory: everything this node has cached (access-filtered)
 
 ### Proxy Endpoints
 
@@ -138,6 +139,34 @@ In passthrough mode:
 - No local disk usage for cache
 - Access control still enforced
 - Concurrent request limiting still applies
+
+## P2P Swarm (optional)
+
+Run the same binary as a master mirror *and* as a client on end nodes. A client
+asks the master for a model; the master returns a chunk manifest and a peer list,
+and the client pulls verified chunks in parallel from other clients (falling back
+to the master seed). The master can also "regen from outside" by downloading from
+Hugging Face on a miss and seeding the swarm.
+
+```bash
+# Master: set swarm.enabled = true in config.toml, then serve as usual
+cargo run -- serve --config config.toml
+
+# Client: fetch a file from the swarm into a local store
+cargo run -- client get --master http://master:8080 \
+  --repo hf-internal-testing/tiny-random-gpt2 --file config.json \
+  --store ./hf-swarm --out ./config.json
+
+# Peer daemon: serve + announce what this node holds
+cargo run -- client daemon --listen 0.0.0.0:8091 \
+  --advertise http://this-node:8091 --master http://master:8080 --store ./hf-swarm
+
+# Ask the mirror what it already has cached
+cargo run -- client catalog --master http://master:8080
+```
+
+Chunks are content-verified with BLAKE3, so a faulty/malicious peer cannot corrupt
+the assembled file. See [docs/p2p-swarm.md](docs/p2p-swarm.md) for the design.
 
 ## Advanced Deployment
 
