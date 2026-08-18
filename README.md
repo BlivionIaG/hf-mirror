@@ -163,10 +163,14 @@ cargo run -- client daemon --listen 0.0.0.0:8091 \
 
 # Ask the mirror what it already has cached
 cargo run -- client catalog --master http://master:8080
+
+# Search models (local cache matches first, blended with Hugging Face)
+cargo run -- client search --master http://master:8080 --query llama
 ```
 
-Chunks are content-verified with BLAKE3, so a faulty/malicious peer cannot corrupt
-the assembled file. See [docs/p2p-swarm.md](docs/p2p-swarm.md) for the design.
+Peers can hold and serve partial files, downloads are resumable and rarest-first,
+and chunks are content-verified with BLAKE3 so a faulty/malicious peer cannot
+corrupt the assembled file. See [docs/p2p-swarm.md](docs/p2p-swarm.md) for the design.
 
 ## Advanced Deployment
 
