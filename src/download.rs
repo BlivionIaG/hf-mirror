@@ -86,7 +86,7 @@ pub async fn list_hf_files(
             &snapshot_path,
             &snapshot_path,
             &params.repo,
-            &repo_type_name,
+            repo_type_name,
             revision,
             &mut files,
         );
