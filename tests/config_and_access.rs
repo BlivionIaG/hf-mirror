@@ -26,6 +26,7 @@ fn test_whitelist_blocking() {
             blacklist: vec!["banned-org/*".to_string()],
         },
         passthrough: false,
+        swarm: hf_mirror::config::SwarmConfig::default(),
     };
 
     assert_eq!(config.access.whitelist.len(), 1);
@@ -92,6 +93,7 @@ fn test_health_endpoints_structure() {
             blacklist: vec![],
         },
         passthrough: false,
+        swarm: hf_mirror::config::SwarmConfig::default(),
     };
 
     let _app = hf_mirror::proxy::router(config);
