@@ -46,6 +46,7 @@ fn test_router_builds_successfully() {
             blacklist: vec!["banned-org/*".to_string()],
         },
         passthrough: false,
+        swarm: hf_mirror::config::SwarmConfig::default(),
     };
 
     assert!(

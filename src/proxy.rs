@@ -4,7 +4,7 @@ use axum::{
     http::{header, Method, StatusCode},
     middleware,
     response::IntoResponse,
-    routing::{any, get},
+    routing::{any, get, post},
     Json, Router,
 };
 use dashmap::DashMap;
@@ -33,6 +33,8 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         .build()
         .map_err(|e| anyhow::anyhow!("Failed to build HTTP client: {}", e))?;
 
+    let swarm_enabled = config.swarm.enabled;
+
     let state = ProxyState {
         config: Arc::new(config),
         client,
@@ -43,15 +45,28 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         },
         download_semaphore: Arc::new(Semaphore::new(8)),
         in_progress: Arc::new(DashMap::new()),
+        tracker: Arc::new(crate::swarm::Tracker::new()),
     };
 
-    Ok(Router::new()
+    let mut router = Router::new()
         .route("/", get(|| async { health_response("ok") }))
         .route("/health", get(|| async { health_response("ok") }))
         .route("/ready", get(|| async { health_response("ready") }))
         .route("/live", get(|| async { health_response("alive") }))
         .route("/_hf/download", get(handle_hf_download))
         .route("/_hf/files", get(list_hf_files))
+        .route("/_hf/catalog", get(crate::swarm::catalog_handler));
+
+    if swarm_enabled {
+        info!("Swarm (P2P) endpoints enabled under /_swarm/*");
+        router = router
+            .route("/_swarm/manifest", get(crate::swarm::manifest_handler))
+            .route("/_swarm/announce", post(crate::swarm::announce_handler))
+            .route("/_swarm/peers", get(crate::swarm::peers_handler))
+            .route("/_swarm/chunk", get(crate::swarm::chunk_handler));
+    }
+
+    Ok(router
         .route("/{*path}", any(handle_proxy_request))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -106,7 +121,9 @@ fn extract_repo_from_path(path: &str, query: &str) -> Option<String> {
         return Some("__health__".to_string());
     }
 
-    if path.starts_with("/_hf/") {
+    // `/_hf/*` (except catalog) and all `/_swarm/*` endpoints carry the repo in
+    // the `repo` query parameter, so access control applies to them too.
+    if path.starts_with("/_hf/") || path.starts_with("/_swarm/") {
         return url::form_urlencoded::parse(query.as_bytes())
             .find_map(|(key, value)| (key == "repo").then(|| value.into_owned()));
     }

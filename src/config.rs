@@ -10,6 +10,8 @@ pub struct Config {
     pub access: AccessConfig,
     #[serde(default)]
     pub passthrough: bool,
+    #[serde(default)]
+    pub swarm: SwarmConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -18,6 +20,40 @@ pub struct AccessConfig {
     pub whitelist: Vec<String>,
     #[serde(default)]
     pub blacklist: Vec<String>,
+}
+
+/// Configuration for the P2P swarm layer. When `enabled`, the mirror exposes
+/// tracker + seed endpoints under `/_swarm/*` so client nodes can fetch a file
+/// as chunks from each other (and from the master as a fallback seed).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SwarmConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Fixed shard size in bytes. Must be identical across a cluster.
+    #[serde(default = "default_chunk_size")]
+    pub chunk_size: u32,
+    /// When a manifest is requested for a file the master does not yet have,
+    /// download it from upstream first (the "regen from outside" mode).
+    #[serde(default = "default_true")]
+    pub regen_from_upstream: bool,
+}
+
+fn default_chunk_size() -> u32 {
+    4 * 1024 * 1024
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for SwarmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            chunk_size: default_chunk_size(),
+            regen_from_upstream: true,
+        }
+    }
 }
 
 impl Default for Config {
@@ -31,6 +67,7 @@ impl Default for Config {
                 blacklist: vec![],
             },
             passthrough: false,
+            swarm: SwarmConfig::default(),
         }
     }
 }

@@ -137,3 +137,14 @@ ls -la /var/lib/hf-mirror/models--org--repo/
 
 - Full documentation: [README.md](README.md)
 - Hugging Face Hub: https://github.com/huggingface/hf-hub
+
+## Cursor Cloud specific instructions
+
+Standard workflows (build/lint/test/run) are documented in [README.md](README.md). Notes below cover only non-obvious environment caveats; the startup update script already installs the toolchain, system libs, and fetches crates.
+
+- **Rust 1.86 required.** `Cargo.toml` sets `rust-version = "1.86"` and several transitive deps need `edition2024`. The base image ships Rust 1.83, so the update script installs `1.86.0` (with `clippy`/`rustfmt`) and runs `rustup default 1.86.0`. If a build fails with `feature edition2024 is required`, the active toolchain reverted — re-run `rustup default 1.86.0`.
+- **System libs.** An OpenSSL `-sys` crate is pulled in transitively, so `pkg-config` + `libssl-dev` must be present (installed by the update script). A build error mentioning "Could not find directory of OpenSSL installation" means `libssl-dev` is missing.
+- **Config file.** `serve` defaults to `--config /etc/hf-mirror/config.toml`. For local dev, always pass `--config config.toml`. `config.toml` is gitignored; create it from `config.example.toml`. CLI flags (`--listen`, `--cache-dir`, `--upstream`, `--passthrough`) override config values.
+- **Running the server (dev):** `RUST_LOG=info cargo run -- serve --config config.toml` (listens on `0.0.0.0:8080`). Health/probe endpoints (`/`, `/health`, `/ready`, `/live`) ignore access rules; repo endpoints enforce blacklist-then-whitelist.
+- **Network.** Actual downloads (`/_hf/download`, proxy `resolve` paths) hit the real upstream (`https://huggingface.co`) and need egress. Use a tiny repo like `hf-internal-testing/tiny-random-gpt2` for smoke tests. `cargo test` runs fully offline (no network needed).
+- **Lint.** `cargo fmt --check` passes; `cargo clippy` currently emits one pre-existing `needless_borrow` warning in `src/download.rs` (not treated as an error).

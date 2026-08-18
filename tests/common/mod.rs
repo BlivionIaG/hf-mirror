@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -11,7 +12,7 @@ use axum::{
     Router,
 };
 
-use hf_mirror::config::{AccessConfig, Config};
+use hf_mirror::config::{AccessConfig, Config, SwarmConfig};
 use hf_mirror::proxy::router;
 
 #[allow(dead_code)]
@@ -34,6 +35,7 @@ pub async fn spawn_test_server_with_access(
             blacklist,
         },
         passthrough: false,
+        swarm: SwarmConfig::default(),
     };
 
     spawn_with_config(config).await
@@ -50,6 +52,7 @@ pub async fn spawn_passthrough_server(upstream: String) -> SocketAddr {
             blacklist: vec![],
         },
         passthrough: true,
+        swarm: SwarmConfig::default(),
     };
 
     spawn_with_config(config).await
@@ -64,6 +67,42 @@ async fn spawn_with_config(config: Config) -> SocketAddr {
         axum::serve(listener, app).await.unwrap();
     });
 
+    sleep(Duration::from_millis(50)).await;
+    addr
+}
+
+/// Spawn a master with the swarm tracker/seed enabled. `regen_from_upstream` is
+/// off so tests never touch the network; seed files with `setup_cached_file`.
+#[allow(dead_code)]
+pub async fn spawn_master_with_swarm(cache_dir: PathBuf, chunk_size: u32) -> SocketAddr {
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        cache_dir,
+        upstream: "https://huggingface.co".to_string(),
+        access: AccessConfig {
+            whitelist: vec![],
+            blacklist: vec![],
+        },
+        passthrough: false,
+        swarm: SwarmConfig {
+            enabled: true,
+            chunk_size,
+            regen_from_upstream: false,
+        },
+    };
+
+    spawn_with_config(config).await
+}
+
+/// Spawn a client peer daemon serving whatever is in `store`.
+#[allow(dead_code)]
+pub async fn spawn_peer_daemon(store: PathBuf) -> SocketAddr {
+    let app = hf_mirror::client::daemon_router(store);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
     sleep(Duration::from_millis(50)).await;
     addr
 }

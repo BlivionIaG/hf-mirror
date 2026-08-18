@@ -25,6 +25,7 @@ pub struct ProxyState {
     pub access: AccessControl,
     pub download_semaphore: Arc<Semaphore>,
     pub in_progress: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub tracker: Arc<crate::swarm::Tracker>,
 }
 
 #[derive(Deserialize)]
@@ -261,6 +262,19 @@ pub async fn check_cache_exists(
     let repo_obj = hf_hub::Repo::with_revision(repo.to_string(), repo_type, revision.to_string());
     let cache_repo = state.hub_cache.repo(repo_obj);
     cache_repo.get(file)
+}
+
+/// Ensure a file is present in the local cache, downloading it from upstream if
+/// necessary, and return its local path. Used by the swarm master to
+/// "regen from outside" before building a manifest / seeding chunks.
+pub async fn ensure_cached(
+    repo: &str,
+    repo_type: hf_hub::RepoType,
+    file: &str,
+    revision: &str,
+    state: &ProxyState,
+) -> anyhow::Result<PathBuf> {
+    download_with_dedup(repo, repo_type, file, revision, state).await
 }
 
 pub fn parse_range_header(range: &str) -> Option<(u64, u64)> {
