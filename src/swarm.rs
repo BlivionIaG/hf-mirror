@@ -131,6 +131,7 @@ pub async fn manifest_handler(
     };
 
     if let Some(manifest) = state.tracker.get_manifest(&key) {
+        state.metrics.inc_swarm_manifests();
         return Json(manifest.as_ref().clone()).into_response();
     }
 
@@ -182,6 +183,7 @@ pub async fn manifest_handler(
         manifest.chunks.len(),
         manifest.size
     );
+    state.metrics.inc_swarm_manifests();
     let arc = state.tracker.put_manifest(manifest);
     Json(arc.as_ref().clone()).into_response()
 }
@@ -204,6 +206,7 @@ pub async fn announce_handler(
     };
 
     let have_count = body.have.len();
+    state.metrics.inc_swarm_announces();
     state.tracker.announce(
         &key,
         PeerInfo {
@@ -304,6 +307,7 @@ pub async fn chunk_handler(
     };
 
     let hash = blake3::hash(&bytes).to_hex().to_string();
+    state.metrics.inc_swarm_chunks_served();
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream")

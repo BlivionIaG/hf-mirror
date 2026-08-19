@@ -146,6 +146,8 @@ hf-mirror client search --master http://master:8080 --query llama --local-only
 
 ## Roadmap
 
+Feature status and per-feature verification are tracked in [roadmap.md](roadmap.md).
+
 - Peer-to-peer NAT traversal / relay for cross-internet swarms.
 - Signed manifests and peer identity (currently the master is the manifest
   source of truth; integrity is via BLAKE3).

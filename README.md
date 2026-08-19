@@ -78,6 +78,7 @@ Health endpoints are always accessible regardless of whitelist/blacklist setting
 - `GET /health` - Health check (same as `/`)
 - `GET /ready` - Readiness probe
 - `GET /live` - Liveness probe
+- `GET /metrics` - Prometheus metrics (see [Metrics](#metrics))
 
 ### Download Endpoints
 
@@ -170,7 +171,8 @@ cargo run -- client search --master http://master:8080 --query llama
 
 Peers can hold and serve partial files, downloads are resumable and rarest-first,
 and chunks are content-verified with BLAKE3 so a faulty/malicious peer cannot
-corrupt the assembled file. See [docs/p2p-swarm.md](docs/p2p-swarm.md) for the design.
+corrupt the assembled file. See [docs/p2p-swarm.md](docs/p2p-swarm.md) for the design
+and [docs/roadmap.md](docs/roadmap.md) for feature status and how each is verified.
 
 ## Advanced Deployment
 
@@ -182,13 +184,20 @@ For advanced deployment options including:
 
 See [docs/advanced.md](docs/advanced.md).
 
-## Metrics (TODO)
+## Metrics
 
-Planned metrics endpoints:
-- `GET /metrics` - Prometheus metrics
-- Cache hit/miss rates
-- Download throughput
-- Access control denials
+`GET /metrics` exposes Prometheus-format counters (always accessible, like the
+health endpoints):
+
+- `hfmirror_cache_hits_total` / `hfmirror_cache_misses_total` - cache hit rate
+- `hfmirror_access_denied_total` - access-control denials
+- `hfmirror_swarm_manifests_total` - swarm manifests built/served
+- `hfmirror_swarm_chunks_served_total` - chunks served by the master seed
+- `hfmirror_swarm_announces_total` - peer announcements received
+
+```bash
+curl http://localhost:8080/metrics
+```
 
 ## Module Structure
 
