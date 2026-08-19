@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 use tracing::{error, info};
 
 mod access;
@@ -68,6 +69,12 @@ enum ClientCommands {
         self_id: Option<String>,
         #[arg(long, help = "This node's reachable base URL, e.g. http://host:8091")]
         self_addr: Option<String>,
+        #[arg(
+            long,
+            default_value_t = 60,
+            help = "Per-chunk fetch timeout in seconds (slow/hung sources fail over)"
+        )]
+        chunk_timeout_secs: u64,
     },
     /// Run a peer daemon that serves the shards this node holds.
     Daemon {
@@ -97,6 +104,17 @@ enum ClientCommands {
         #[arg(long, default_value_t = 20)]
         limit: u32,
         #[arg(long, help = "Only search the mirror's local catalog (offline)")]
+        local_only: bool,
+    },
+    /// Typeahead autocomplete for repo ids (ranked: exact, prefix, substring).
+    Autocomplete {
+        #[arg(long)]
+        master: String,
+        #[arg(long)]
+        query: String,
+        #[arg(long, default_value_t = 10)]
+        limit: u32,
+        #[arg(long, help = "Only use the mirror's local catalog (offline)")]
         local_only: bool,
     },
 }
@@ -175,6 +193,7 @@ async fn run_client(cmd: ClientCommands) -> anyhow::Result<()> {
             concurrency,
             self_id,
             self_addr,
+            chunk_timeout_secs,
         } => {
             let params = client::FileParams::new(repo, file, repo_type, revision);
             let stats = client::swarm_get(client::SwarmGetOptions {
@@ -185,6 +204,7 @@ async fn run_client(cmd: ClientCommands) -> anyhow::Result<()> {
                 concurrency,
                 self_id,
                 self_addr,
+                chunk_timeout: Duration::from_secs(chunk_timeout_secs),
             })
             .await?;
             info!(
@@ -229,6 +249,18 @@ async fn run_client(cmd: ClientCommands) -> anyhow::Result<()> {
                 println!("{id}");
             }
             println!("({} results)", ids.len());
+        }
+        ClientCommands::Autocomplete {
+            master,
+            query,
+            limit,
+            local_only,
+        } => {
+            let ids = client::autocomplete(&master, &query, limit, local_only).await?;
+            for id in &ids {
+                println!("{id}");
+            }
+            println!("({} suggestions)", ids.len());
         }
     }
     Ok(())

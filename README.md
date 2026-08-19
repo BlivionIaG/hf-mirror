@@ -167,6 +167,9 @@ cargo run -- client catalog --master http://master:8080
 
 # Search models (local cache matches first, blended with Hugging Face)
 cargo run -- client search --master http://master:8080 --query llama
+
+# Typeahead autocomplete for repo ids (ranked: exact, prefix, substring)
+cargo run -- client autocomplete --master http://master:8080 --query lla
 ```
 
 Peers can hold and serve partial files, downloads are resumable and rarest-first,

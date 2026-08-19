@@ -43,8 +43,13 @@ other's downloads without a shared filesystem.
   its remaining chunks (falling back to another peer or the master).
 - Peer keepalive: the daemon periodically re-announces its holdings so it does
   not expire from the tracker's peer TTL.
-- Local-first search: model search shows locally-cached matches first, then
-  blends in Hugging Face results (`--local-only` for offline).
+- Per-chunk timeout + failover: a slow or hung source is failed after
+  `--chunk-timeout-secs` and the chunk is retried from another source (the
+  master as a last resort), so one bad peer cannot stall a download.
+- Local-first search + typeahead: `client search` shows locally-cached matches
+  first, then blends in Hugging Face results (`--local-only` for offline);
+  `client autocomplete` ranks candidates for typeahead (exact, then prefix, then
+  substring).
 
 ## Architecture
 
@@ -142,6 +147,9 @@ hf-mirror client catalog --master http://master:8080
 # Search: local cache matches first, blended with Hugging Face
 hf-mirror client search --master http://master:8080 --query llama --limit 20
 hf-mirror client search --master http://master:8080 --query llama --local-only
+
+# Autocomplete / typeahead (ranked: exact, then prefix, then substring)
+hf-mirror client autocomplete --master http://master:8080 --query lla --limit 10
 ```
 
 ## Roadmap

@@ -1,7 +1,9 @@
 mod common;
 
 use hf_mirror::chunk::Manifest;
-use hf_mirror::client::{announce_local, seed_object, swarm_get, FileParams, SwarmGetOptions};
+use hf_mirror::client::{
+    announce_local, autocomplete, seed_object, swarm_get, FileParams, SwarmGetOptions,
+};
 use hf_mirror::swarm::PeerInfo;
 
 fn patterned(size: usize) -> Vec<u8> {
@@ -186,6 +188,7 @@ async fn swarm_get_prefers_peers_over_master() {
         concurrency: 4,
         self_id: None,
         self_addr: None,
+        chunk_timeout: std::time::Duration::from_secs(300),
     })
     .await
     .unwrap();
@@ -221,6 +224,7 @@ async fn swarm_get_prefers_peers_over_master() {
         concurrency: 4,
         self_id: Some("peerB".to_string()),
         self_addr: None,
+        chunk_timeout: std::time::Duration::from_secs(300),
     })
     .await
     .unwrap();
@@ -272,6 +276,7 @@ async fn swarm_get_falls_back_to_master_for_missing_chunks() {
         concurrency: 4,
         self_id: Some("peerB".to_string()),
         self_addr: None,
+        chunk_timeout: std::time::Duration::from_secs(300),
     })
     .await
     .unwrap();
@@ -337,6 +342,7 @@ async fn swarm_get_assembles_from_two_partial_peers() {
         concurrency: 4,
         self_id: Some("peerB".to_string()),
         self_addr: None,
+        chunk_timeout: std::time::Duration::from_secs(300),
     })
     .await
     .unwrap();
@@ -383,6 +389,7 @@ async fn swarm_get_resumes_existing_chunks() {
         concurrency: 4,
         self_id: None,
         self_addr: None,
+        chunk_timeout: std::time::Duration::from_secs(300),
     })
     .await
     .unwrap();
@@ -434,4 +441,69 @@ async fn announce_local_registers_partial_holdings() {
         .unwrap();
     assert_eq!(peers.len(), 1);
     assert_eq!(peers[0].have, vec![0, 2]);
+}
+
+// A slow/hung peer must time out per-chunk and fail over to another source
+// (here the master), so the download still completes.
+#[tokio::test]
+async fn slow_peer_times_out_and_fails_over_to_master() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let data = patterned(1000); // 4 chunks @ 256
+    common::setup_cached_file(&cache, "org/model", "weights.bin", &data);
+    let master = common::spawn_master_with_swarm(cache, 256).await;
+    let master_url = format!("http://{}", master);
+
+    // Announce a hanging peer that claims to hold every chunk but never responds.
+    let hang = common::spawn_hanging_peer().await;
+    let hang_url = format!("http://{}", hang);
+    reqwest::Client::new()
+        .post(format!(
+            "http://{}/_swarm/announce?repo=org/model&file=weights.bin",
+            master
+        ))
+        .json(&serde_json::json!({
+            "peer_id": hang_url,
+            "addr": hang_url,
+            "have": [0u32, 1, 2, 3],
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let out_b = temp.path().join("out_b.bin");
+    let stats = swarm_get(SwarmGetOptions {
+        master: master_url.clone(),
+        params: model_params("org/model", "weights.bin"),
+        store: temp.path().join("store_b"),
+        out: Some(out_b.clone()),
+        concurrency: 4,
+        self_id: Some("peerB".to_string()),
+        self_addr: None,
+        chunk_timeout: std::time::Duration::from_millis(300),
+    })
+    .await
+    .unwrap();
+
+    // The hung peer served nothing; the master filled in after timeouts.
+    assert_eq!(stats.per_source.get(&hang_url).copied().unwrap_or(0), 0);
+    assert_eq!(stats.per_source.get("master").copied().unwrap_or(0), 4);
+    assert_eq!(std::fs::read(&out_b).unwrap(), data);
+}
+
+// Autocomplete ranks locally-cached repo ids for typeahead (offline).
+#[tokio::test]
+async fn autocomplete_ranks_local_catalog() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    common::setup_cached_file(&cache, "microsoft/phi-4", "config.json", b"a");
+    common::setup_cached_file(&cache, "microsoft/phi-3", "config.json", b"b");
+    common::setup_cached_file(&cache, "google/gemma", "config.json", b"c");
+    let master = common::spawn_master_with_swarm(cache, 256).await;
+    let master_url = format!("http://{}", master);
+
+    let suggestions = autocomplete(&master_url, "phi", 10, true).await.unwrap();
+    assert_eq!(suggestions, vec!["microsoft/phi-3", "microsoft/phi-4"]);
 }

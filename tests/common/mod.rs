@@ -8,7 +8,7 @@ use axum::{
     extract::State,
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::any,
+    routing::{any, get},
     Router,
 };
 
@@ -92,6 +92,26 @@ pub async fn spawn_master_with_swarm(cache_dir: PathBuf, chunk_size: u32) -> Soc
     };
 
     spawn_with_config(config).await
+}
+
+/// Spawn a "peer" that accepts chunk requests but never responds (hangs).
+/// Used to verify per-chunk timeout + failover to another source.
+#[allow(dead_code)]
+pub async fn spawn_hanging_peer() -> SocketAddr {
+    async fn hang() -> &'static str {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        "ok"
+    }
+    let app = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/_swarm/chunk", get(hang));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    sleep(Duration::from_millis(50)).await;
+    addr
 }
 
 /// Spawn a client peer daemon serving whatever is in `store`.
