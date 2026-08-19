@@ -46,6 +46,7 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         download_semaphore: Arc::new(Semaphore::new(8)),
         in_progress: Arc::new(DashMap::new()),
         tracker: Arc::new(crate::swarm::Tracker::new()),
+        metrics: Arc::new(crate::metrics::Metrics::default()),
     };
 
     let mut router = Router::new()
@@ -53,6 +54,7 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         .route("/health", get(|| async { health_response("ok") }))
         .route("/ready", get(|| async { health_response("ready") }))
         .route("/live", get(|| async { health_response("alive") }))
+        .route("/metrics", get(crate::metrics::metrics_handler))
         .route("/_hf/download", get(handle_hf_download))
         .route("/_hf/files", get(list_hf_files))
         .route("/_hf/catalog", get(crate::swarm::catalog_handler));
@@ -96,6 +98,7 @@ async fn access_control_middleware(
         }
         if !state.access.is_allowed(&repo) {
             warn!("Access denied for repo: {}", repo);
+            state.metrics.inc_access_denied();
             return (StatusCode::FORBIDDEN, "Repository access denied").into_response();
         }
     }
@@ -117,7 +120,8 @@ const REPO_ACTION_SEGMENTS: &[&str] = &[
 ];
 
 fn extract_repo_from_path(path: &str, query: &str) -> Option<String> {
-    if path == "/" || path == "/health" || path == "/ready" || path == "/live" {
+    if path == "/" || path == "/health" || path == "/ready" || path == "/live" || path == "/metrics"
+    {
         return Some("__health__".to_string());
     }
 

@@ -9,6 +9,7 @@ mod chunk;
 mod client;
 mod config;
 mod download;
+mod metrics;
 mod proxy;
 mod swarm;
 
