@@ -49,8 +49,10 @@ covers the real multi-instance deployment shape (separate master + peer processe
 | Resumable downloads | [x] | `tests/swarm.rs::swarm_get_resumes_existing_chunks`, `scripts/swarm-e2e.sh` |
 | Rarest-first scheduling + peer-failure backoff | [x] | `tests/swarm.rs` (multi-peer distribution) |
 | Peer daemon + keepalive re-announce | [x] | `tests/swarm.rs::announce_local_registers_partial_holdings` |
+| Per-chunk timeout + failover (slow-tail mitigation) | [x] | `tests/swarm.rs::slow_peer_times_out_and_fails_over_to_master` |
 | Global cache inventory (`/_hf/catalog`, `client catalog`) | [x] | `tests/swarm.rs::catalog_lists_cached_files`, `catalog::tests` |
 | Local-first search (`client search`) | [~] | `client::tests::merge_*`, `scripts/swarm-e2e.sh` |
+| Autocomplete / typeahead (`client autocomplete`) | [x] | `client::tests::autocomplete_*`, `tests/swarm.rs::autocomplete_ranks_local_catalog` |
 
 ## Planned (not yet implemented)
 
@@ -62,9 +64,8 @@ Each planned item lists its intended acceptance criteria so we know when it is
 | Peer-provided manifests (tracker works when master lacks the bytes) | Needs a trust model — a malicious manifest passes per-chunk verification since clients trust it. Pair with signing or quorum. | With the master not holding a file but a peer does, a manifest is available and a download completes with verified chunks. |
 | Signed manifests + peer identity | Key distribution / trust model TBD (master-signed vs. web-of-trust). | Tampered/forged manifests are rejected; a signed manifest verifies against a configured key. |
 | NAT traversal / relay for cross-internet swarms | Relay vs. hole-punching decision. | Two peers behind NAT exchange chunks through the chosen mechanism. |
-| Interactive search autocompletion (typeahead) | Build on current local-first blended search. | Incremental prefix queries return ranked local+remote suggestions within a latency budget. |
-| Endgame mode / smarter piece selection under high concurrency | Request last outstanding chunks from multiple peers to avoid a slow tail. | Under an injected slow peer, tail latency improves vs. naive selection. |
-| Regen-from-upstream integration test | Requires a mock upstream that serves Hub `resolve` paths. | `swarm manifest` on an uncached file triggers a fetch from the mock upstream, then seeds. |
+| Endgame mode (race the last outstanding chunks across peers) | Builds on per-chunk timeout+failover, which already mitigates a hung peer. Endgame targets the slow (not hung) tail by racing duplicate requests. | Under an injected slow (not hung) peer, tail latency improves vs. naive selection. |
+| Regen-from-upstream integration test | Requires a mock upstream that serves Hub `resolve` paths + metadata `hf-hub` expects. | `swarm manifest` on an uncached file triggers a fetch from the mock upstream, then seeds. |
 
 ## Notes
 
