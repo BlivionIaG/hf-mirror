@@ -87,7 +87,7 @@ enum ClientCommands {
         #[arg(long)]
         master: String,
     },
-    /// Search models via the mirror's proxy to Hugging Face.
+    /// Search models: local cache matches first, blended with Hugging Face.
     Search {
         #[arg(long)]
         master: String,
@@ -95,6 +95,8 @@ enum ClientCommands {
         query: String,
         #[arg(long, default_value_t = 20)]
         limit: u32,
+        #[arg(long, help = "Only search the mirror's local catalog (offline)")]
+        local_only: bool,
     },
 }
 
@@ -185,15 +187,15 @@ async fn run_client(cmd: ClientCommands) -> anyhow::Result<()> {
             })
             .await?;
             info!(
-                "Downloaded {} chunks ({} bytes)",
-                stats.total_chunks, stats.total_bytes
+                "Downloaded {} chunks ({} bytes), {} already present",
+                stats.total_chunks, stats.total_bytes, stats.already_present
             );
             for (source, count) in &stats.per_source {
                 info!("  from {}: {} chunks", source, count);
             }
             println!(
-                "OK: {} chunks, {} bytes; sources: {:?}",
-                stats.total_chunks, stats.total_bytes, stats.per_source
+                "OK: {} chunks, {} bytes; already_present={}; sources: {:?}",
+                stats.total_chunks, stats.total_bytes, stats.already_present, stats.per_source
             );
         }
         ClientCommands::Daemon {
@@ -219,8 +221,9 @@ async fn run_client(cmd: ClientCommands) -> anyhow::Result<()> {
             master,
             query,
             limit,
+            local_only,
         } => {
-            let ids = client::search(&master, &query, limit).await?;
+            let ids = client::search(&master, &query, limit, local_only).await?;
             for id in &ids {
                 println!("{id}");
             }

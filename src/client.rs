@@ -1,14 +1,18 @@
 //! Client-side swarm: fetch a file as chunks from peers (and the master seed as
-//! fallback), verify each shard, reassemble, and optionally re-serve as a peer.
+//! fallback), verify each shard, reassemble, and re-serve as a peer.
 //!
-//! The client is deliberately thin and built on the existing `reqwest`/`axum`
-//! stack. A node can act as:
+//! Built on the existing `reqwest`/`axum` stack. A node can act as:
 //! - a downloader (`swarm_get`) that pulls shards from multiple sources, or
 //! - a peer daemon (`run_daemon`) that serves the shards it already holds.
+//!
+//! The local object store is partial-aware: each object is a sparse `data.bin`
+//! plus a `have.json` bitset of which chunks are present, so a peer can hold and
+//! serve part of a file, and an interrupted download can resume.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context};
 use axum::{
@@ -19,14 +23,18 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use futures::stream::{FuturesUnordered, StreamExt};
 use serde::Deserialize;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use crate::catalog::CatalogFile;
-use crate::chunk::{self, Manifest};
+use crate::chunk::{self, ChunkInfo, Manifest};
+
+/// A peer is skipped for a chunk after this many failures during one download.
+const PEER_FAIL_THRESHOLD: u32 = 2;
+/// How often a running daemon re-announces its holdings (must be < tracker TTL).
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(45);
 
 /// Identity of a logical file, mirrored across all swarm requests.
 #[derive(Clone, Debug)]
@@ -66,6 +74,15 @@ fn content_key(p: &FileParams) -> String {
     chunk::content_key(&p.repo_type, &p.repo, &p.revision, &p.file)
 }
 
+fn params_from_manifest(m: &Manifest) -> FileParams {
+    FileParams::new(
+        m.repo.clone(),
+        m.file.clone(),
+        Some(m.repo_type.clone()),
+        Some(m.revision.clone()),
+    )
+}
+
 /// Append URL-encoded query pairs to a base URL.
 fn with_query(base: &str, pairs: &[(&str, String)]) -> String {
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
@@ -89,29 +106,82 @@ pub struct SwarmGetOptions {
 pub struct DownloadStats {
     pub total_chunks: usize,
     pub total_bytes: u64,
+    /// Chunks fetched this run, by source id. Chunks already present (resume)
+    /// are not counted.
     pub per_source: BTreeMap<String, u32>,
+    /// Chunks that were already in the local store before this run.
+    pub already_present: usize,
 }
 
 struct Source {
     id: String,
     base: String,
     have: HashSet<u32>,
+    is_master: bool,
+}
+
+/// Shared scheduler state: per-source in-flight load and failure counts.
+struct Sched {
+    load: Vec<u32>,
+    fails: Vec<u32>,
+}
+
+impl Sched {
+    /// Pick the best source for `index`. Prefer a healthy peer that holds the
+    /// chunk (least-loaded first) to offload the master; only fall back to the
+    /// master seed when no healthy peer can serve it. `exclude` holds sources
+    /// already tried for this chunk.
+    fn select(
+        &mut self,
+        sources: &[Source],
+        index: u32,
+        exclude: &HashSet<usize>,
+    ) -> Option<usize> {
+        let eligible = |i: usize, s: &Source| {
+            !exclude.contains(&i) && s.have.contains(&index) && self.fails[i] < PEER_FAIL_THRESHOLD
+        };
+
+        // First choice: a peer (non-master). Fallback: the master seed.
+        let peer = sources
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| !s.is_master && eligible(*i, s))
+            .min_by_key(|(i, _)| self.load[*i])
+            .map(|(i, _)| i);
+        let chosen = peer.or_else(|| {
+            sources
+                .iter()
+                .enumerate()
+                .filter(|(i, s)| s.is_master && eligible(*i, s))
+                .min_by_key(|(i, _)| self.load[*i])
+                .map(|(i, _)| i)
+        });
+
+        if let Some(i) = chosen {
+            self.load[i] += 1;
+        }
+        chosen
+    }
 }
 
 /// Download a file from the swarm: manifest -> peers -> parallel verified chunk
-/// fetch -> reassemble -> save to store (and optionally announce as a peer).
+/// fetch (rarest-first, multi-source, resumable) -> save to store (and announce).
 pub async fn swarm_get(opts: SwarmGetOptions) -> anyhow::Result<DownloadStats> {
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
+        .timeout(Duration::from_secs(300))
         .build()?;
 
     let manifest = fetch_manifest(&client, &opts.master, &opts.params).await?;
     let manifest = Arc::new(manifest);
     let n = manifest.chunks.len() as u32;
+    let key = content_key(&opts.params);
+
+    // Resume: keep chunks we already have.
+    prepare_store(&opts.store, &manifest).await?;
+    let existing = load_have(&opts.store, &key);
 
     let peers = fetch_peers(&client, &opts.master, &opts.params, opts.self_id.as_deref()).await?;
 
-    // Build source list: known peers plus the master as an all-chunks fallback.
     let mut sources: Vec<Source> = peers
         .into_iter()
         .filter(|p| !p.addr.is_empty())
@@ -119,122 +189,122 @@ pub async fn swarm_get(opts: SwarmGetOptions) -> anyhow::Result<DownloadStats> {
             id: p.peer_id,
             base: p.addr,
             have: p.have.into_iter().collect(),
+            is_master: false,
         })
         .collect();
     sources.push(Source {
         id: "master".to_string(),
         base: opts.master.clone(),
         have: (0..n).collect(),
+        is_master: true,
+    });
+    let sources = Arc::new(sources);
+
+    // Rarest-first: fetch chunks that few peers have before common ones.
+    let mut needed: Vec<u32> = (0..n).filter(|i| !existing.contains(i)).collect();
+    needed.sort_by_key(|i| {
+        let availability = sources
+            .iter()
+            .filter(|s| !s.is_master && s.have.contains(i))
+            .count();
+        (availability, *i)
     });
 
-    let master_idx = sources.len() - 1;
+    let queue = Arc::new(Mutex::new(VecDeque::from(needed.clone())));
+    let sched = Arc::new(Mutex::new(Sched {
+        load: vec![0; sources.len()],
+        fails: vec![0; sources.len()],
+    }));
+    let have = Arc::new(Mutex::new(existing.clone()));
+    let stats_sources = Arc::new(Mutex::new(BTreeMap::<String, u32>::new()));
 
-    // Assign each chunk to the least-loaded source that holds it (spreads load
-    // across peers; master is used when no peer has the chunk).
-    let mut load: Vec<u32> = vec![0; sources.len()];
-    let mut assignments: Vec<(u32, usize)> = Vec::with_capacity(n as usize);
-    for c in &manifest.chunks {
-        let candidate = sources
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.have.contains(&c.index))
-            .min_by_key(|(i, _)| load[*i])
-            .map(|(i, _)| i)
-            .unwrap_or(master_idx);
-        load[candidate] += 1;
-        assignments.push((c.index, candidate));
-    }
-
-    // Preallocate the assembly file.
-    let assembly = opts.store.join(".partial");
-    if let Some(parent) = assembly.parent() {
-        tokio::fs::create_dir_all(parent).await.ok();
-    }
-    let file = tokio::fs::File::create(&assembly).await?;
-    file.set_len(manifest.size).await?;
-    let file = Arc::new(Mutex::new(file));
-
-    let source_bases: Vec<(String, String)> = sources
-        .iter()
-        .map(|s| (s.id.clone(), s.base.clone()))
-        .collect();
-    let master_base = opts.master.clone();
-
-    let sem = Arc::new(Semaphore::new(opts.concurrency.max(1)));
-    let mut futs = FuturesUnordered::new();
-
-    for (index, src_idx) in assignments {
+    let worker_count = opts.concurrency.max(1).min(needed.len().max(1));
+    let mut workers = tokio::task::JoinSet::new();
+    for _ in 0..worker_count {
         let client = client.clone();
         let manifest = manifest.clone();
         let params = opts.params.clone();
-        let (src_id, src_base) = source_bases[src_idx].clone();
-        let master_base = master_base.clone();
-        let sem = sem.clone();
-        futs.push(async move {
-            let _permit = sem.acquire().await.unwrap();
-            let info = &manifest.chunks[index as usize];
-            // Try the assigned source, then fall back to the master seed.
-            match fetch_and_verify(&client, &src_base, &params, index, &info.hash).await {
-                Ok(bytes) => Ok((index, src_id, bytes)),
-                Err(e) => {
-                    warn!(
-                        "chunk {} from {} failed ({}); falling back to master",
-                        index, src_id, e
-                    );
-                    let bytes =
-                        fetch_and_verify(&client, &master_base, &params, index, &info.hash).await?;
-                    Ok::<_, anyhow::Error>((index, "master".to_string(), bytes))
+        let store = opts.store.clone();
+        let key = key.clone();
+        let queue = queue.clone();
+        let sched = sched.clone();
+        let sources = sources.clone();
+        let have = have.clone();
+        let stats_sources = stats_sources.clone();
+        workers.spawn(async move {
+            loop {
+                let index = { queue.lock().await.pop_front() };
+                let Some(index) = index else { break };
+                let info = &manifest.chunks[index as usize];
+
+                let mut tried: HashSet<usize> = HashSet::new();
+                loop {
+                    let src_idx = { sched.lock().await.select(&sources, index, &tried) };
+                    let Some(src_idx) = src_idx else {
+                        return Err(anyhow!("no source has chunk {index}"));
+                    };
+                    let src = &sources[src_idx];
+                    match fetch_and_verify(&client, &src.base, &params, index, &info.hash).await {
+                        Ok(bytes) => {
+                            write_chunk_to_store(&store, &manifest, index, &bytes).await?;
+                            {
+                                let mut h = have.lock().await;
+                                h.insert(index);
+                                save_have(&store, &key, &h).await?;
+                            }
+                            *stats_sources
+                                .lock()
+                                .await
+                                .entry(src.id.clone())
+                                .or_insert(0) += 1;
+                            break;
+                        }
+                        Err(e) => {
+                            warn!("chunk {} from {} failed: {}", index, src.id, e);
+                            sched.lock().await.fails[src_idx] += 1;
+                            tried.insert(src_idx);
+                        }
+                    }
                 }
             }
+            Ok::<(), anyhow::Error>(())
         });
     }
 
-    let mut stats = DownloadStats {
-        total_chunks: n as usize,
-        total_bytes: manifest.size,
-        ..Default::default()
-    };
-
-    while let Some(result) = futs.next().await {
-        let (index, src_id, bytes) = result?;
-        let offset = manifest.chunks[index as usize].offset;
-        {
-            let mut f = file.lock().await;
-            f.seek(std::io::SeekFrom::Start(offset)).await?;
-            f.write_all(&bytes).await?;
-        }
-        *stats.per_source.entry(src_id).or_insert(0) += 1;
+    while let Some(joined) = workers.join_next().await {
+        joined.context("swarm worker panicked")??;
     }
 
-    {
-        let mut f = file.lock().await;
-        f.flush().await?;
+    // Every chunk must be present now.
+    let final_have = have.lock().await.clone();
+    if final_have.len() != n as usize {
+        return Err(anyhow!(
+            "incomplete download: have {}/{} chunks",
+            final_have.len(),
+            n
+        ));
     }
-
-    // Save into the local store so this node can serve as a peer.
-    save_object(&opts.store, &manifest, &assembly).await?;
-    tokio::fs::remove_file(&assembly).await.ok();
 
     if let Some(out) = &opts.out {
         if let Some(parent) = out.parent() {
             tokio::fs::create_dir_all(parent).await.ok();
         }
-        tokio::fs::copy(data_path(&opts.store, &content_key(&opts.params)), out).await?;
+        tokio::fs::copy(data_path(&opts.store, &key), out).await?;
     }
 
-    // Announce that we now hold the whole file, so future peers can pull from us.
     if let (Some(id), Some(addr)) = (opts.self_id, opts.self_addr) {
-        let have: Vec<u32> = (0..n).collect();
-        announce(&client, &opts.master, &opts.params, &id, &addr, &have).await?;
-        info!(
-            "announced {} chunks of {} to master as {}",
-            n,
-            content_key(&opts.params),
-            id
-        );
+        let have_vec: Vec<u32> = (0..n).collect();
+        announce(&client, &opts.master, &opts.params, &id, &addr, &have_vec).await?;
+        info!("announced {} chunks of {} to master as {}", n, key, id);
     }
 
-    Ok(stats)
+    let per_source = stats_sources.lock().await.clone();
+    Ok(DownloadStats {
+        total_chunks: n as usize,
+        total_bytes: manifest.size,
+        per_source,
+        already_present: existing.len(),
+    })
 }
 
 async fn fetch_manifest(
@@ -318,7 +388,7 @@ async fn announce(
 }
 
 // --------------------------------------------------------------------------
-// Local object store (per-file: data.bin + manifest.json)
+// Local object store: sparse data.bin + have.json + manifest.json (partial-aware)
 // --------------------------------------------------------------------------
 
 fn object_dir(store: &Path, key: &str) -> PathBuf {
@@ -335,12 +405,60 @@ fn manifest_path(store: &Path, key: &str) -> PathBuf {
     object_dir(store, key).join("manifest.json")
 }
 
-async fn save_object(store: &Path, manifest: &Manifest, assembled: &Path) -> anyhow::Result<()> {
+fn have_path(store: &Path, key: &str) -> PathBuf {
+    object_dir(store, key).join("have.json")
+}
+
+/// Ensure the object dir exists, the manifest is written, and `data.bin` is
+/// allocated to the full size (sparse). Existing data is preserved (resume).
+async fn prepare_store(store: &Path, manifest: &Manifest) -> anyhow::Result<()> {
     let dir = object_dir(store, &manifest.key);
     tokio::fs::create_dir_all(&dir).await?;
-    tokio::fs::copy(assembled, dir.join("data.bin")).await?;
-    let json = serde_json::to_vec_pretty(manifest)?;
-    tokio::fs::write(dir.join("manifest.json"), json).await?;
+    tokio::fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_vec_pretty(manifest)?,
+    )
+    .await?;
+    let data = dir.join("data.bin");
+    if !data.exists() {
+        let f = tokio::fs::File::create(&data).await?;
+        f.set_len(manifest.size).await?;
+    }
+    Ok(())
+}
+
+async fn write_chunk_to_store(
+    store: &Path,
+    manifest: &Manifest,
+    index: u32,
+    bytes: &[u8],
+) -> anyhow::Result<()> {
+    let path = data_path(store, &manifest.key);
+    let mut f = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .await?;
+    f.seek(std::io::SeekFrom::Start(
+        manifest.chunks[index as usize].offset,
+    ))
+    .await?;
+    f.write_all(bytes).await?;
+    f.flush().await?;
+    Ok(())
+}
+
+fn load_have(store: &Path, key: &str) -> HashSet<u32> {
+    std::fs::read(have_path(store, key))
+        .ok()
+        .and_then(|d| serde_json::from_slice::<Vec<u32>>(&d).ok())
+        .map(|v| v.into_iter().collect())
+        .unwrap_or_default()
+}
+
+async fn save_have(store: &Path, key: &str, have: &HashSet<u32>) -> anyhow::Result<()> {
+    let mut v: Vec<u32> = have.iter().copied().collect();
+    v.sort_unstable();
+    tokio::fs::write(have_path(store, key), serde_json::to_vec(&v)?).await?;
     Ok(())
 }
 
@@ -365,8 +483,26 @@ fn list_manifests(store: &Path) -> Vec<Manifest> {
     out
 }
 
+/// Seed a (possibly partial) object into a store. Useful for tests and for
+/// pre-populating a peer. `chunks` are `(index, bytes)` pairs to store.
+#[allow(dead_code)]
+pub async fn seed_object(
+    store: &Path,
+    manifest: &Manifest,
+    chunks: &[(u32, Vec<u8>)],
+) -> anyhow::Result<()> {
+    prepare_store(store, manifest).await?;
+    let mut have = load_have(store, &manifest.key);
+    for (index, bytes) in chunks {
+        write_chunk_to_store(store, manifest, *index, bytes).await?;
+        have.insert(*index);
+    }
+    save_have(store, &manifest.key, &have).await?;
+    Ok(())
+}
+
 // --------------------------------------------------------------------------
-// Peer daemon: serve the chunks this node holds
+// Peer daemon: serve the chunks this node holds (partial-aware)
 // --------------------------------------------------------------------------
 
 #[derive(Clone)]
@@ -424,8 +560,18 @@ async fn daemon_chunk(
     let Some(info) = manifest.chunks.get(index as usize) else {
         return (StatusCode::RANGE_NOT_SATISFIABLE, "index out of range").into_response();
     };
+    // Partial-aware: only serve chunks we actually hold.
+    if !load_have(&state.store, &key).contains(&index) {
+        return (StatusCode::NOT_FOUND, "chunk not held").into_response();
+    }
 
-    match chunk::read_chunk(&data_path(&state.store, &key), info).await {
+    let info = ChunkInfo {
+        index: info.index,
+        offset: info.offset,
+        size: info.size,
+        hash: info.hash.clone(),
+    };
+    match chunk::read_chunk(&data_path(&state.store, &key), &info).await {
         Ok(bytes) => {
             let hash = blake3::hash(&bytes).to_hex().to_string();
             Response::builder()
@@ -450,13 +596,9 @@ async fn daemon_have(
     Query(params): Query<DaemonFileQuery>,
 ) -> Response {
     let key = content_key(&params.params());
-    match load_manifest(&state.store, &key) {
-        Some(m) => {
-            let have: Vec<u32> = (0..m.chunks.len() as u32).collect();
-            Json(have).into_response()
-        }
-        None => Json(Vec::<u32>::new()).into_response(),
-    }
+    let mut have: Vec<u32> = load_have(&state.store, &key).into_iter().collect();
+    have.sort_unstable();
+    Json(have).into_response()
 }
 
 async fn daemon_catalog(State(state): State<DaemonState>) -> Response {
@@ -473,35 +615,55 @@ async fn daemon_catalog(State(state): State<DaemonState>) -> Response {
     Json(files).into_response()
 }
 
-/// Run the peer daemon: announce everything we already hold, then serve it.
+/// Announce every locally-held object (with its current partial have-set) to the
+/// master tracker. Returns the number of objects announced.
+pub async fn announce_local(
+    client: &reqwest::Client,
+    store: &Path,
+    master: &str,
+    advertise: &str,
+) -> usize {
+    let mut announced = 0;
+    for manifest in list_manifests(store) {
+        let mut have: Vec<u32> = load_have(store, &manifest.key).into_iter().collect();
+        have.sort_unstable();
+        if have.is_empty() {
+            continue;
+        }
+        let params = params_from_manifest(&manifest);
+        if let Err(e) = announce(client, master, &params, advertise, advertise, &have).await {
+            warn!("daemon announce failed for {}: {}", manifest.key, e);
+        } else {
+            announced += 1;
+            info!(
+                "announced {} ({}/{} chunks) to master",
+                manifest.key,
+                have.len(),
+                manifest.chunks.len()
+            );
+        }
+    }
+    announced
+}
+
+/// Run the peer daemon: periodically announce holdings, and serve chunks.
 pub async fn run_daemon(
     listen: std::net::SocketAddr,
     advertise: String,
     master: String,
     store: PathBuf,
 ) -> anyhow::Result<()> {
-    let client = reqwest::Client::new();
-
-    // Announce all locally-held objects to the master tracker.
-    for manifest in list_manifests(&store) {
-        let params = FileParams::new(
-            manifest.repo.clone(),
-            manifest.file.clone(),
-            Some(manifest.repo_type.clone()),
-            Some(manifest.revision.clone()),
-        );
-        let have: Vec<u32> = (0..manifest.chunks.len() as u32).collect();
-        let peer_id = advertise.clone();
-        if let Err(e) = announce(&client, &master, &params, &peer_id, &advertise, &have).await {
-            warn!("daemon announce failed for {}: {}", manifest.key, e);
-        } else {
-            info!(
-                "announced {} ({} chunks) to master",
-                manifest.key,
-                have.len()
-            );
+    // Background keepalive: re-announce before the tracker's peer TTL expires.
+    let ka_store = store.clone();
+    let ka_master = master.clone();
+    let ka_advertise = advertise.clone();
+    tokio::spawn(async move {
+        let client = reqwest::Client::new();
+        loop {
+            announce_local(&client, &ka_store, &ka_master, &ka_advertise).await;
+            tokio::time::sleep(KEEPALIVE_INTERVAL).await;
         }
-    }
+    });
 
     let app = daemon_router(store);
     let listener = tokio::net::TcpListener::bind(listen).await?;
@@ -527,10 +689,28 @@ pub async fn fetch_catalog(master: &str) -> anyhow::Result<Vec<CatalogFile>> {
     Ok(resp.json::<Vec<CatalogFile>>().await?)
 }
 
-/// Search models via the mirror's proxy to Hugging Face's search API. This is a
-/// thin wrapper today; richer autocompletion is a planned follow-up.
-pub async fn search(master: &str, query: &str, limit: u32) -> anyhow::Result<Vec<String>> {
-    let client = reqwest::Client::new();
+/// Merge locally-cached matches with remote (HF) results: local first, then
+/// remote, de-duplicated while preserving order, truncated to `limit`.
+pub fn merge_search_results(local: Vec<String>, remote: Vec<String>, limit: usize) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for id in local.into_iter().chain(remote.into_iter()) {
+        if seen.insert(id.clone()) {
+            out.push(id);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+async fn search_remote(
+    client: &reqwest::Client,
+    master: &str,
+    query: &str,
+    limit: u32,
+) -> anyhow::Result<Vec<String>> {
     let url = format!("{}/api/models", master.trim_end_matches('/'));
     let resp = client
         .get(with_query(
@@ -552,4 +732,57 @@ pub async fn search(master: &str, query: &str, limit: u32) -> anyhow::Result<Vec
                 .map(|s| s.to_string())
         })
         .collect())
+}
+
+/// Search for models: matches from the mirror's local catalog are shown first
+/// (available offline / already cached), then blended with Hugging Face results
+/// unless `local_only`.
+pub async fn search(
+    master: &str,
+    query: &str,
+    limit: u32,
+    local_only: bool,
+) -> anyhow::Result<Vec<String>> {
+    let client = reqwest::Client::new();
+
+    let needle = query.to_lowercase();
+    let mut local: Vec<String> = fetch_catalog(master)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| c.repo.to_lowercase().contains(&needle))
+        .map(|c| c.repo)
+        .collect();
+    local.sort();
+    local.dedup();
+
+    let remote = if local_only {
+        Vec::new()
+    } else {
+        search_remote(&client, master, query, limit)
+            .await
+            .unwrap_or_default()
+    };
+
+    Ok(merge_search_results(local, remote, limit as usize))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_prefers_local_and_dedups() {
+        let local = vec!["org/a".to_string(), "org/b".to_string()];
+        let remote = vec!["org/b".to_string(), "org/c".to_string()];
+        let merged = merge_search_results(local, remote, 10);
+        assert_eq!(merged, vec!["org/a", "org/b", "org/c"]);
+    }
+
+    #[test]
+    fn merge_respects_limit() {
+        let local = vec!["a".to_string(), "b".to_string()];
+        let remote = vec!["c".to_string(), "d".to_string()];
+        assert_eq!(merge_search_results(local, remote, 3), vec!["a", "b", "c"]);
+    }
 }

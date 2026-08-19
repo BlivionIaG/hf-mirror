@@ -27,11 +27,24 @@ other's downloads without a shared filesystem.
 
 - NAT traversal / hole punching. Nodes are assumed mutually reachable (LAN,
   Docker overlay, VPN). Cross-internet NAT is future work.
-- Partial-file peers. Today a peer advertises a file once it holds it whole; the
-  protocol already carries per-chunk `have` sets, so partial seeding is a natural
-  next step.
 - Peer authentication / signed manifests. Integrity is covered (BLAKE3), but the
   master is currently the source of truth for manifests.
+
+## Implemented beyond the first cut
+
+- Partial-file peers: a peer can hold and serve any subset of chunks. Holdings
+  are tracked as a `have` set and advertised to the tracker, and downloads
+  assemble a file from multiple partial peers.
+- Resumable downloads: the local store is a sparse `data.bin` plus a `have.json`
+  bitset, so an interrupted download continues where it left off.
+- Rarest-first scheduling: chunks that fewer peers hold are fetched first;
+  sources are load-balanced with peers preferred and the master as fallback.
+- Peer health/backoff: a peer that fails repeatedly for a download is skipped for
+  its remaining chunks (falling back to another peer or the master).
+- Peer keepalive: the daemon periodically re-announces its holdings so it does
+  not expire from the tracker's peer TTL.
+- Local-first search: model search shows locally-cached matches first, then
+  blends in Hugging Face results (`--local-only` for offline).
 
 ## Architecture
 
@@ -126,14 +139,16 @@ hf-mirror client daemon \
 # What does the mirror already have?
 hf-mirror client catalog --master http://master:8080
 
-# Search (thin proxy to HF; autocompletion is future work)
+# Search: local cache matches first, blended with Hugging Face
 hf-mirror client search --master http://master:8080 --query llama --limit 20
+hf-mirror client search --master http://master:8080 --query llama --local-only
 ```
 
 ## Roadmap
 
-- Partial-file peers (advertise/serve per-chunk `have` bitfields).
 - Peer-to-peer NAT traversal / relay for cross-internet swarms.
-- Signed manifests and peer identity.
-- Rarest-first chunk scheduling and peer health/backoff.
-- Client-side search autocompletion blending local catalog + HF results.
+- Signed manifests and peer identity (currently the master is the manifest
+  source of truth; integrity is via BLAKE3).
+- Interactive search autocompletion (incremental/typeahead) on top of the
+  current local-first blended search.
+- Endgame mode / smarter piece selection under high concurrency.
