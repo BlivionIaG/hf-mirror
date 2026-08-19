@@ -103,6 +103,19 @@ async fn access_control_middleware(
     next.run(req).await
 }
 
+/// Path segments that mark the boundary between a repo id and a within-repo
+/// action on Hugging Face Hub URLs (e.g. `owner/name/resolve/main/file`).
+const REPO_ACTION_SEGMENTS: &[&str] = &[
+    "resolve",
+    "blob",
+    "tree",
+    "raw",
+    "commit",
+    "commits",
+    "refs",
+    "resolve-cache",
+];
+
 fn extract_repo_from_path(path: &str, query: &str) -> Option<String> {
     if path == "/" || path == "/health" || path == "/ready" || path == "/live" {
         return Some("__health__".to_string());
@@ -115,21 +128,64 @@ fn extract_repo_from_path(path: &str, query: &str) -> Option<String> {
             .find_map(|(key, value)| (key == "repo").then(|| value.into_owned()));
     }
 
-    for prefix in ["/api/models/", "/api/datasets/", "/api/spaces/"] {
-        if let Some(rest) = path.strip_prefix(prefix) {
-            let mut segments = rest.split('/');
-            if let (Some(owner), Some(name)) = (segments.next(), segments.next()) {
-                return Some(format!("{owner}/{name}"));
+    // API endpoints are repo-scoped only for models/datasets/spaces; any other
+    // `/api/*` path is not tied to a repo, so it is not access-controlled here.
+    if path.starts_with("/api/") {
+        for prefix in ["/api/models/", "/api/datasets/", "/api/spaces/"] {
+            if let Some(rest) = path.strip_prefix(prefix) {
+                let mut segments = rest.split('/');
+                if let (Some(owner), Some(name)) = (segments.next(), segments.next()) {
+                    return Some(format!("{owner}/{name}"));
+                }
+                return (!rest.is_empty()).then(|| rest.to_string());
             }
-            return (!rest.is_empty()).then(|| rest.to_string());
         }
+        return None;
     }
 
-    if let Some(download) = parse_hub_download_path(path) {
-        return Some(download.repo);
+    // Generic proxy paths: bare repos plus resolve/blob/tree/raw/... actions,
+    // optionally prefixed with datasets/ or spaces/. This is fail-closed so the
+    // whitelist/blacklist also covers non-`resolve` Hub URLs.
+    extract_repo_from_proxy_path(path)
+}
+
+fn extract_repo_from_proxy_path(path: &str) -> Option<String> {
+    let path = path.trim_start_matches('/');
+    if path.is_empty() {
+        return None;
     }
 
-    None
+    let rest = path
+        .strip_prefix("datasets/")
+        .or_else(|| path.strip_prefix("spaces/"))
+        .unwrap_or(path);
+
+    let segments = rest
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    if segments.is_empty() {
+        return None;
+    }
+
+    if let Some(action_index) = segments
+        .iter()
+        .position(|segment| REPO_ACTION_SEGMENTS.contains(segment))
+    {
+        // An action at index 0 means there is no repo id preceding it.
+        if action_index == 0 {
+            return None;
+        }
+        return Some(segments[..action_index].join("/"));
+    }
+
+    // No action segment: a bare `owner/name` repo, or a canonical single-name
+    // repo (e.g. `gpt2`).
+    if segments.len() >= 2 {
+        Some(format!("{}/{}", segments[0], segments[1]))
+    } else {
+        Some(segments[0].to_string())
+    }
 }
 
 async fn handle_proxy_request(
@@ -397,5 +453,62 @@ mod tests {
     #[test]
     fn test_extract_repo_from_path_unknown() {
         assert_eq!(extract_repo_from_path("/api/unknown", ""), None);
+    }
+
+    #[test]
+    fn test_extract_repo_from_path_resolve() {
+        assert_eq!(
+            extract_repo_from_path("/org/name/resolve/main/file.bin", ""),
+            Some("org/name".to_string())
+        );
+    }
+
+    #[test]
+    fn test_extract_repo_from_path_blob_tree_raw() {
+        // Non-`resolve` Hub URLs must also be access-controlled (previously bypassed).
+        assert_eq!(
+            extract_repo_from_path("/org/name/blob/main/README.md", ""),
+            Some("org/name".to_string())
+        );
+        assert_eq!(
+            extract_repo_from_path("/org/name/tree/main/subdir", ""),
+            Some("org/name".to_string())
+        );
+        assert_eq!(
+            extract_repo_from_path("/org/name/raw/main/file.txt", ""),
+            Some("org/name".to_string())
+        );
+    }
+
+    #[test]
+    fn test_extract_repo_from_path_bare_repo() {
+        assert_eq!(
+            extract_repo_from_path("/org/name", ""),
+            Some("org/name".to_string())
+        );
+    }
+
+    #[test]
+    fn test_extract_repo_from_path_canonical_single_name() {
+        assert_eq!(
+            extract_repo_from_path("/gpt2", ""),
+            Some("gpt2".to_string())
+        );
+        assert_eq!(
+            extract_repo_from_path("/gpt2/resolve/main/config.json", ""),
+            Some("gpt2".to_string())
+        );
+    }
+
+    #[test]
+    fn test_extract_repo_from_path_datasets_and_spaces() {
+        assert_eq!(
+            extract_repo_from_path("/datasets/org/name/blob/main/data.csv", ""),
+            Some("org/name".to_string())
+        );
+        assert_eq!(
+            extract_repo_from_path("/spaces/org/name", ""),
+            Some("org/name".to_string())
+        );
     }
 }

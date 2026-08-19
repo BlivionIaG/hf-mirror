@@ -79,4 +79,44 @@ mod tests {
         assert!(regexes[1].is_match("microsoft/phi-4"));
         assert!(!regexes[1].is_match("not-microsoft/phi-4"));
     }
+
+    fn access(whitelist: &[&str], blacklist: &[&str]) -> AccessControl {
+        let to_vec = |patterns: &[&str]| patterns.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        AccessControl {
+            whitelist: compile_patterns(&to_vec(whitelist)).unwrap(),
+            blacklist: compile_patterns(&to_vec(blacklist)).unwrap(),
+        }
+    }
+
+    #[test]
+    fn empty_lists_allow_everything() {
+        let ac = access(&[], &[]);
+        assert!(ac.is_allowed("any-org/any-model"));
+        assert!(ac.is_allowed("gpt2"));
+    }
+
+    #[test]
+    fn whitelist_blocks_non_matching_repos() {
+        let ac = access(&["microsoft/*", "gpt2"], &[]);
+        assert!(ac.is_allowed("microsoft/phi-4"));
+        assert!(ac.is_allowed("gpt2"));
+        assert!(!ac.is_allowed("meta-llama/Llama-2-7b"));
+        assert!(!ac.is_allowed("not-microsoft/phi-4"));
+    }
+
+    #[test]
+    fn blacklist_blocks_matching_repos() {
+        let ac = access(&[], &["banned-org/*", "*/private-*"]);
+        assert!(!ac.is_allowed("banned-org/anything"));
+        assert!(!ac.is_allowed("some-org/private-model"));
+        assert!(ac.is_allowed("good-org/public-model"));
+    }
+
+    #[test]
+    fn blacklist_takes_precedence_over_whitelist() {
+        // A repo matching both lists must be denied (fail-closed).
+        let ac = access(&["microsoft/*"], &["microsoft/secret-*"]);
+        assert!(ac.is_allowed("microsoft/phi-4"));
+        assert!(!ac.is_allowed("microsoft/secret-model"));
+    }
 }
