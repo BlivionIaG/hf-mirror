@@ -26,6 +26,7 @@ pub struct ProxyState {
     pub download_semaphore: Arc<Semaphore>,
     pub in_progress: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub tracker: Arc<crate::swarm::Tracker>,
+    pub metrics: Arc<crate::metrics::Metrics>,
 }
 
 #[derive(Deserialize)]
@@ -297,6 +298,7 @@ async fn download_with_dedup(
     // Fast path: check cache without locking
     if let Some(path) = check_cache_exists(repo, repo_type, file, revision, state).await {
         info!("Cache hit for {}/{} @ {}", repo, file, revision);
+        state.metrics.inc_cache_hits();
         return Ok(path);
     }
 
@@ -314,9 +316,13 @@ async fn download_with_dedup(
     if let Some(mutex) = their_mutex {
         drop(guard);
         let _guard = mutex.lock().await;
-        return check_cache_exists(repo, repo_type, file, revision, state)
+        let result = check_cache_exists(repo, repo_type, file, revision, state)
             .await
             .ok_or_else(|| anyhow::anyhow!("Cache missing after concurrent download"));
+        if result.is_ok() {
+            state.metrics.inc_cache_hits();
+        }
+        return result;
     }
 
     let _permit = state.download_semaphore.acquire().await?;
@@ -328,9 +334,11 @@ async fn download_with_dedup(
                 "Cache hit for {}/{} @ {} (after lock)",
                 repo, file, revision
             );
+            state.metrics.inc_cache_hits();
             return Ok(path);
         }
 
+        state.metrics.inc_cache_misses();
         let api = hf_hub::api::tokio::ApiBuilder::from_cache(state.hub_cache.clone())
             .with_endpoint(state.config.upstream.clone())
             .build()?;

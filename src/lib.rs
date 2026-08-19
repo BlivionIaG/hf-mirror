@@ -4,5 +4,6 @@ pub mod chunk;
 pub mod client;
 pub mod config;
 pub mod download;
+pub mod metrics;
 pub mod proxy;
 pub mod swarm;
