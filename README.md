@@ -118,7 +118,10 @@ Client → hf-mirror → Local Cache (SSD)
           Hugging Face Hub (on miss)
 ```
 
-For horizontal scaling and distributed deployments, see [docs/advanced.md](docs/advanced.md).
+See [docs/architecture.md](docs/architecture.md) for the full architecture with
+diagrams (components, module structure, request/swarm flows, deployment
+topologies, and data layout). For horizontal scaling and distributed deployments,
+see [docs/advanced.md](docs/advanced.md).
 
 ## Passthrough Mode
 

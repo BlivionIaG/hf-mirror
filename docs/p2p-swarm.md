@@ -2,7 +2,8 @@
 
 This document describes the peer-to-peer swarm feature: an optional layer that
 lets client nodes fetch a model file as verified chunks from each other, with
-the master mirror acting as a tracker and a fallback seed.
+the master mirror acting as a tracker and a fallback seed. For the whole-system
+picture see [architecture.md](architecture.md).
 
 It complements the shared-filesystem approach in [advanced.md](advanced.md).
 JuiceFS gives every mirror the *same* cache over a shared POSIX mount; the swarm
