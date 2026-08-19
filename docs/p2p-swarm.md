@@ -144,6 +144,30 @@ hf-mirror client search --master http://master:8080 --query llama --limit 20
 hf-mirror client search --master http://master:8080 --query llama --local-only
 ```
 
+## Testing
+
+Two complementary layers:
+
+- In-process integration tests (`tests/swarm.rs`, run with `cargo test`) spin up a
+  swarm-enabled master, peer daemons, and downloaders inside one process. They
+  cover manifests, announce/peers, the master seed, prefer-peers vs master
+  fallback, two partial peers assembling a file, resume, keepalive announce, and
+  byte-exact reassembly. Fully offline and deterministic.
+
+- Multi-instance (multi-process) harness: `scripts/swarm-e2e.sh` launches the
+  real binary as separate master + two peer daemon processes on localhost and
+  asserts multi-peer download (master offloaded to 0), integrity, resume, the
+  partial-have API, catalog, and local-first search. It is offline (the master
+  cache is seeded; `regen_from_upstream = false`) and reproducible:
+
+  ```bash
+  scripts/swarm-e2e.sh
+  # overrides: BIN=<prebuilt> FILE_SIZE=<bytes> CHUNK_SIZE=<bytes> KEEP=1
+  ```
+
+  It picks free ports, builds if needed, cleans up all processes on exit, and
+  exits non-zero on any failed check (suitable for CI).
+
 ## Roadmap
 
 - Peer-to-peer NAT traversal / relay for cross-internet swarms.
