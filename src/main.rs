@@ -67,6 +67,8 @@ enum ClientCommands {
         self_id: Option<String>,
         #[arg(long, help = "This node's reachable base URL, e.g. http://host:8091")]
         self_addr: Option<String>,
+        #[arg(long, help = "Print download stats as JSON (for scripting/tests)")]
+        json: bool,
     },
     /// Run a peer daemon that serves the shards this node holds.
     Daemon {
@@ -174,6 +176,7 @@ async fn run_client(cmd: ClientCommands) -> anyhow::Result<()> {
             concurrency,
             self_id,
             self_addr,
+            json,
         } => {
             let params = client::FileParams::new(repo, file, repo_type, revision);
             let stats = client::swarm_get(client::SwarmGetOptions {
@@ -186,17 +189,29 @@ async fn run_client(cmd: ClientCommands) -> anyhow::Result<()> {
                 self_addr,
             })
             .await?;
-            info!(
-                "Downloaded {} chunks ({} bytes), {} already present",
-                stats.total_chunks, stats.total_bytes, stats.already_present
-            );
-            for (source, count) in &stats.per_source {
-                info!("  from {}: {} chunks", source, count);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "total_chunks": stats.total_chunks,
+                        "total_bytes": stats.total_bytes,
+                        "already_present": stats.already_present,
+                        "per_source": stats.per_source,
+                    })
+                );
+            } else {
+                info!(
+                    "Downloaded {} chunks ({} bytes), {} already present",
+                    stats.total_chunks, stats.total_bytes, stats.already_present
+                );
+                for (source, count) in &stats.per_source {
+                    info!("  from {}: {} chunks", source, count);
+                }
+                println!(
+                    "OK: {} chunks, {} bytes; already_present={}; sources: {:?}",
+                    stats.total_chunks, stats.total_bytes, stats.already_present, stats.per_source
+                );
             }
-            println!(
-                "OK: {} chunks, {} bytes; already_present={}; sources: {:?}",
-                stats.total_chunks, stats.total_bytes, stats.already_present, stats.per_source
-            );
         }
         ClientCommands::Daemon {
             listen,
