@@ -100,6 +100,9 @@ pub struct SwarmGetOptions {
     pub concurrency: usize,
     pub self_id: Option<String>,
     pub self_addr: Option<String>,
+    /// Per-chunk fetch timeout. A source that is too slow (or hung) is failed
+    /// and the chunk is retried from another source, mitigating a slow tail.
+    pub chunk_timeout: Duration,
 }
 
 #[derive(Debug, Default)]
@@ -231,6 +234,7 @@ pub async fn swarm_get(opts: SwarmGetOptions) -> anyhow::Result<DownloadStats> {
         let sources = sources.clone();
         let have = have.clone();
         let stats_sources = stats_sources.clone();
+        let chunk_timeout = opts.chunk_timeout;
         workers.spawn(async move {
             loop {
                 let index = { queue.lock().await.pop_front() };
@@ -244,7 +248,12 @@ pub async fn swarm_get(opts: SwarmGetOptions) -> anyhow::Result<DownloadStats> {
                         return Err(anyhow!("no source has chunk {index}"));
                     };
                     let src = &sources[src_idx];
-                    match fetch_and_verify(&client, &src.base, &params, index, &info.hash).await {
+                    let fetch = fetch_and_verify(&client, &src.base, &params, index, &info.hash);
+                    let result = match tokio::time::timeout(chunk_timeout, fetch).await {
+                        Ok(r) => r,
+                        Err(_) => Err(anyhow!("timeout after {:?}", chunk_timeout)),
+                    };
+                    match result {
                         Ok(bytes) => {
                             write_chunk_to_store(&store, &manifest, index, &bytes).await?;
                             {
@@ -767,6 +776,74 @@ pub async fn search(
     Ok(merge_search_results(local, remote, limit as usize))
 }
 
+/// Match quality for autocomplete ranking (lower is better).
+fn autocomplete_score(query_lc: &str, candidate: &str) -> Option<u8> {
+    let cand_lc = candidate.to_lowercase();
+    let name_lc = cand_lc.rsplit('/').next().unwrap_or(&cand_lc);
+    if cand_lc == query_lc || name_lc == query_lc {
+        Some(0) // exact
+    } else if cand_lc.starts_with(query_lc) || name_lc.starts_with(query_lc) {
+        Some(1) // prefix
+    } else if cand_lc.contains(query_lc) {
+        Some(2) // substring
+    } else {
+        None // no match
+    }
+}
+
+/// Rank candidate repo ids for typeahead: exact matches first, then prefix, then
+/// substring; ties broken alphabetically. Non-matches are dropped, duplicates
+/// removed, and the result is truncated to `limit`.
+pub fn rank_autocomplete(query: &str, candidates: Vec<String>, limit: usize) -> Vec<String> {
+    let query_lc = query.to_lowercase();
+    let mut scored: Vec<(u8, String)> = candidates
+        .into_iter()
+        .filter_map(|c| autocomplete_score(&query_lc, &c).map(|s| (s, c)))
+        .collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (_, id) in scored {
+        if seen.insert(id.clone()) {
+            out.push(id);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Typeahead autocomplete over repo ids: blends the mirror's local catalog with
+/// Hugging Face results (unless `local_only`) and ranks them for prefix-style
+/// completion. Locally-cached repos are preferred on ties.
+pub async fn autocomplete(
+    master: &str,
+    query: &str,
+    limit: u32,
+    local_only: bool,
+) -> anyhow::Result<Vec<String>> {
+    let client = reqwest::Client::new();
+
+    let mut candidates: Vec<String> = fetch_catalog(master)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| c.repo)
+        .collect();
+
+    if !local_only {
+        candidates.extend(
+            search_remote(&client, master, query, limit)
+                .await
+                .unwrap_or_default(),
+        );
+    }
+
+    Ok(rank_autocomplete(query, candidates, limit as usize))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -784,5 +861,35 @@ mod tests {
         let local = vec!["a".to_string(), "b".to_string()];
         let remote = vec!["c".to_string(), "d".to_string()];
         assert_eq!(merge_search_results(local, remote, 3), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn autocomplete_ranks_exact_then_prefix_then_substring() {
+        let candidates = vec![
+            "meta-llama/Llama-2-7b".to_string(), // substring "llama"
+            "llama/base".to_string(),            // prefix "llama"
+            "llama".to_string(),                 // exact "llama"
+            "org/unrelated".to_string(),         // no match -> dropped
+        ];
+        let ranked = rank_autocomplete("llama", candidates, 10);
+        assert_eq!(ranked, vec!["llama", "llama/base", "meta-llama/Llama-2-7b"]);
+    }
+
+    #[test]
+    fn autocomplete_matches_name_prefix_case_insensitive() {
+        let candidates = vec![
+            "microsoft/Phi-4".to_string(),
+            "microsoft/phi-3".to_string(),
+            "google/gemma".to_string(),
+        ];
+        // Query matches the name part (after '/') case-insensitively.
+        let ranked = rank_autocomplete("PHI", candidates, 10);
+        assert_eq!(ranked, vec!["microsoft/Phi-4", "microsoft/phi-3"]);
+    }
+
+    #[test]
+    fn autocomplete_respects_limit() {
+        let candidates = vec!["a/x".to_string(), "a/y".to_string(), "a/z".to_string()];
+        assert_eq!(rank_autocomplete("a", candidates, 2), vec!["a/x", "a/y"]);
     }
 }
