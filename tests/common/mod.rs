@@ -94,6 +94,27 @@ pub async fn spawn_master_with_swarm(cache_dir: PathBuf, chunk_size: u32) -> Soc
     spawn_with_config(config).await
 }
 
+/// Spawn a mock Hugging Face API that returns `body` for any `/api/*` path.
+/// Used to test repo/tree parsing (e.g. quant discovery) without the network.
+#[allow(dead_code)]
+pub async fn spawn_mock_hf_api(body: serde_json::Value) -> SocketAddr {
+    async fn handler(
+        State(body): State<std::sync::Arc<serde_json::Value>>,
+    ) -> axum::response::Json<serde_json::Value> {
+        axum::response::Json((*body).clone())
+    }
+    let app = Router::new()
+        .route("/api/{*rest}", get(handler))
+        .with_state(std::sync::Arc::new(body));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    sleep(Duration::from_millis(50)).await;
+    addr
+}
+
 /// Spawn a "peer" that accepts chunk requests but never responds (hangs).
 /// Used to verify per-chunk timeout + failover to another source.
 #[allow(dead_code)]

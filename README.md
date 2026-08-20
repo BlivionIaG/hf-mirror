@@ -173,6 +173,10 @@ cargo run -- client search --master http://master:8080 --query llama
 
 # Typeahead autocomplete for repo ids (ranked: exact, prefix, substring)
 cargo run -- client autocomplete --master http://master:8080 --query lla
+
+# Find/select quantizations of a model (GGUF levels, AWQ/GPTQ/EXL2)
+cargo run -- client quants --master http://master:8080 --repo Qwen/Qwen2-0.5B-Instruct-GGUF
+cargo run -- client quants --master http://master:8080 --repo org/Model-GGUF --format gguf --json
 ```
 
 Peers can hold and serve partial files, downloads are resumable and rarest-first,
