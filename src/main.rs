@@ -12,6 +12,7 @@ mod config;
 mod download;
 mod metrics;
 mod proxy;
+mod quant;
 mod scores;
 mod swarm;
 
@@ -135,6 +136,21 @@ enum ClientCommands {
         api_key: Option<String>,
         #[arg(long, help = "Override the Artificial Analysis base URL (for testing)")]
         scores_url: Option<String>,
+    },
+    /// List quantizations available for a model (GGUF levels, AWQ/GPTQ/EXL2).
+    Quants {
+        #[arg(long)]
+        master: String,
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        repo_type: Option<String>,
+        #[arg(long)]
+        revision: Option<String>,
+        #[arg(long, help = "Filter by format: gguf | awq | gptq | exl2")]
+        format: Option<String>,
+        #[arg(long, help = "Print results as JSON")]
+        json: bool,
     },
 }
 
@@ -290,6 +306,39 @@ async fn run_client(cmd: ClientCommands) -> anyhow::Result<()> {
             scores_url,
         } => {
             run_scores(repo, query, limit, json, api_key, scores_url).await?;
+        }
+        ClientCommands::Quants {
+            master,
+            repo,
+            repo_type,
+            revision,
+            format,
+            json,
+        } => {
+            let repo_type = repo_type.unwrap_or_else(|| "model".to_string());
+            let revision = revision.unwrap_or_else(|| "main".to_string());
+            let mut quants = client::find_quants(&master, &repo, &repo_type, &revision).await?;
+            if let Some(fmt) = format.as_deref() {
+                quants.retain(|q| q.format == fmt);
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&quants)?);
+            } else {
+                for q in &quants {
+                    let size = q
+                        .size
+                        .map(|s| format!("{:.1} MiB", s as f64 / (1024.0 * 1024.0)))
+                        .unwrap_or_else(|| "?".to_string());
+                    println!(
+                        "{}\t{}\t{}\t{}",
+                        q.format,
+                        q.label.as_deref().unwrap_or("-"),
+                        size,
+                        q.file
+                    );
+                }
+                println!("({} quant files)", quants.len());
+            }
         }
     }
     Ok(())
