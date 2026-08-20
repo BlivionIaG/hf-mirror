@@ -177,7 +177,16 @@ cargo run -- client autocomplete --master http://master:8080 --query lla
 # Find/select quantizations of a model (GGUF levels, AWQ/GPTQ/EXL2)
 cargo run -- client quants --master http://master:8080 --repo Qwen/Qwen2-0.5B-Instruct-GGUF
 cargo run -- client quants --master http://master:8080 --repo org/Model-GGUF --format gguf --json
+
+# Model Intelligence + Agentic scores (data: Artificial Analysis)
+export ARTIFICIAL_ANALYSIS_API_KEY=...   # free key from artificialanalysis.ai
+cargo run -- client scores --query llama          # ranked by intelligence
+cargo run -- client scores --repo Qwen/Qwen2-0.5B-Instruct-GGUF   # match one repo
 ```
+
+Scores are fetched from [Artificial Analysis](https://artificialanalysis.ai) (free
+API, requires `ARTIFICIAL_ANALYSIS_API_KEY`); attribution is required when
+displaying them.
 
 Peers can hold and serve partial files, downloads are resumable and rarest-first,
 and chunks are content-verified with BLAKE3 so a faulty/malicious peer cannot

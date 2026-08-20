@@ -13,6 +13,7 @@ mod download;
 mod metrics;
 mod proxy;
 mod quant;
+mod scores;
 mod swarm;
 
 use config::Config;
@@ -117,6 +118,24 @@ enum ClientCommands {
         limit: u32,
         #[arg(long, help = "Only use the mirror's local catalog (offline)")]
         local_only: bool,
+    },
+    /// Show model Intelligence + Agentic scores (data: Artificial Analysis).
+    Scores {
+        #[arg(long, help = "Hugging Face repo id to match (heuristic by name)")]
+        repo: Option<String>,
+        #[arg(
+            long,
+            help = "Free-text query; lists matching models ranked by intelligence"
+        )]
+        query: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+        #[arg(long, help = "Print results as JSON")]
+        json: bool,
+        #[arg(long, help = "API key (or set ARTIFICIAL_ANALYSIS_API_KEY)")]
+        api_key: Option<String>,
+        #[arg(long, help = "Override the Artificial Analysis base URL (for testing)")]
+        scores_url: Option<String>,
     },
     /// List quantizations available for a model (GGUF levels, AWQ/GPTQ/EXL2).
     Quants {
@@ -278,6 +297,16 @@ async fn run_client(cmd: ClientCommands) -> anyhow::Result<()> {
             }
             println!("({} suggestions)", ids.len());
         }
+        ClientCommands::Scores {
+            repo,
+            query,
+            limit,
+            json,
+            api_key,
+            scores_url,
+        } => {
+            run_scores(repo, query, limit, json, api_key, scores_url).await?;
+        }
         ClientCommands::Quants {
             master,
             repo,
@@ -311,6 +340,66 @@ async fn run_client(cmd: ClientCommands) -> anyhow::Result<()> {
                 println!("({} quant files)", quants.len());
             }
         }
+    }
+    Ok(())
+}
+
+async fn run_scores(
+    repo: Option<String>,
+    query: Option<String>,
+    limit: u32,
+    json: bool,
+    api_key: Option<String>,
+    scores_url: Option<String>,
+) -> anyhow::Result<()> {
+    if repo.is_none() && query.is_none() {
+        return Err(anyhow::anyhow!("provide --repo or --query"));
+    }
+    let key = api_key
+        .or_else(|| std::env::var(scores::API_KEY_ENV).ok())
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing API key: pass --api-key or set {} (add it in the Secrets panel)",
+                scores::API_KEY_ENV
+            )
+        })?;
+    let base = scores_url.unwrap_or_else(|| scores::DEFAULT_BASE_URL.to_string());
+
+    let models = scores::fetch_scores(&base, &key).await?;
+
+    let selected: Vec<scores::ModelScore> = if let Some(repo) = repo {
+        let q = scores::query_from_repo(&repo);
+        match scores::match_model(&q, &models) {
+            Some(m) => vec![m.clone()],
+            None => {
+                eprintln!("no scored model matched '{repo}' (tried '{q}')");
+                Vec::new()
+            }
+        }
+    } else {
+        scores::search_ranked(&query.unwrap_or_default(), &models, limit as usize)
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&selected)?);
+    } else {
+        let fmt = |v: Option<f64>| {
+            v.map(|x| format!("{x:.1}"))
+                .unwrap_or_else(|| "-".to_string())
+        };
+        println!("intelligence\tagentic\tcoding\tmodel");
+        for m in &selected {
+            println!(
+                "{}\t{}\t{}\t{} ({})",
+                fmt(m.intelligence),
+                fmt(m.agentic),
+                fmt(m.coding),
+                m.name,
+                m.creator.as_deref().unwrap_or("?")
+            );
+        }
+        println!("({} models) {}", selected.len(), scores::ATTRIBUTION);
     }
     Ok(())
 }
