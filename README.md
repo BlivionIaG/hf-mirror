@@ -178,6 +178,9 @@ cargo run -- client autocomplete --master http://master:8080 --query lla
 export ARTIFICIAL_ANALYSIS_API_KEY=...   # free key from artificialanalysis.ai
 cargo run -- client scores --query llama          # ranked by intelligence
 cargo run -- client scores --repo Qwen/Qwen2-0.5B-Instruct-GGUF   # match one repo
+
+# Or annotate search results inline with Intelligence/Agentic scores
+cargo run -- client search --master http://master:8080 --query llama --scores
 ```
 
 Scores are fetched from [Artificial Analysis](https://artificialanalysis.ai) (free
