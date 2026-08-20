@@ -1,5 +1,6 @@
 mod common;
 
+use hf_mirror::client::search_with_scores;
 use hf_mirror::scores::{fetch_scores, match_model};
 
 fn sample() -> serde_json::Value {
@@ -44,4 +45,33 @@ async fn fetch_and_match_intelligence_and_agentic() {
     assert_eq!(o3.intelligence, Some(62.9));
     assert_eq!(o3.agentic, Some(40.1));
     assert_eq!(o3.coding, Some(55.8));
+}
+
+#[tokio::test]
+async fn search_results_annotated_with_scores() {
+    // Master with a seeded catalog (offline / local-only search).
+    let temp = tempfile::tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    common::setup_cached_file(
+        &cache,
+        "meta-llama/Llama-3.1-8B-Instruct",
+        "config.json",
+        b"x",
+    );
+    common::setup_cached_file(&cache, "org/other-model", "config.json", b"y");
+    let master = common::spawn_master_with_swarm(cache, 256).await;
+    let master_url = format!("http://{}", master);
+
+    let scores_addr = common::spawn_mock_scores(sample()).await;
+    let scores_base = format!("http://{}", scores_addr);
+
+    let results = search_with_scores(&master_url, "llama", 10, true, &scores_base, "key")
+        .await
+        .unwrap();
+
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].repo, "meta-llama/Llama-3.1-8B-Instruct");
+    assert_eq!(results[0].intelligence, Some(30.5));
+    assert_eq!(results[0].agentic, Some(12.0));
 }

@@ -107,6 +107,12 @@ enum ClientCommands {
         limit: u32,
         #[arg(long, help = "Only search the mirror's local catalog (offline)")]
         local_only: bool,
+        #[arg(long, help = "Annotate results with Intelligence/Agentic scores")]
+        scores: bool,
+        #[arg(long, help = "API key for scores (or set ARTIFICIAL_ANALYSIS_API_KEY)")]
+        api_key: Option<String>,
+        #[arg(long, help = "Override the Artificial Analysis base URL (for testing)")]
+        scores_url: Option<String>,
     },
     /// Typeahead autocomplete for repo ids (ranked: exact, prefix, substring).
     Autocomplete {
@@ -278,12 +284,40 @@ async fn run_client(cmd: ClientCommands) -> anyhow::Result<()> {
             query,
             limit,
             local_only,
+            scores,
+            api_key,
+            scores_url,
         } => {
-            let ids = client::search(&master, &query, limit, local_only).await?;
-            for id in &ids {
-                println!("{id}");
+            if scores {
+                let key = api_key
+                    .or_else(|| std::env::var(scores::API_KEY_ENV).ok())
+                    .filter(|k| !k.is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "missing API key: pass --api-key or set {} (add it in the Secrets panel)",
+                            scores::API_KEY_ENV
+                        )
+                    })?;
+                let base = scores_url.unwrap_or_else(|| scores::DEFAULT_BASE_URL.to_string());
+                let results =
+                    client::search_with_scores(&master, &query, limit, local_only, &base, &key)
+                        .await?;
+                let fmt = |v: Option<f64>| {
+                    v.map(|x| format!("{x:.1}"))
+                        .unwrap_or_else(|| "-".to_string())
+                };
+                println!("intelligence\tagentic\trepo");
+                for r in &results {
+                    println!("{}\t{}\t{}", fmt(r.intelligence), fmt(r.agentic), r.repo);
+                }
+                println!("({} results) {}", results.len(), scores::ATTRIBUTION);
+            } else {
+                let ids = client::search(&master, &query, limit, local_only).await?;
+                for id in &ids {
+                    println!("{id}");
+                }
+                println!("({} results)", ids.len());
             }
-            println!("({} results)", ids.len());
         }
         ClientCommands::Autocomplete {
             master,

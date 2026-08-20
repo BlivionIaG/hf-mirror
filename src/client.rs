@@ -831,6 +831,44 @@ pub async fn search(
     Ok(merge_search_results(local, remote, limit as usize))
 }
 
+/// A search result annotated with model scores when a confident match exists.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnnotatedResult {
+    pub repo: String,
+    pub intelligence: Option<f64>,
+    pub agentic: Option<f64>,
+}
+
+/// Run a search and annotate each result repo with Intelligence/Agentic scores
+/// from Artificial Analysis (matched heuristically by name). If the scores fetch
+/// fails (e.g. missing key), results are returned unannotated.
+pub async fn search_with_scores(
+    master: &str,
+    query: &str,
+    limit: u32,
+    local_only: bool,
+    scores_base: &str,
+    api_key: &str,
+) -> anyhow::Result<Vec<AnnotatedResult>> {
+    let repos = search(master, query, limit, local_only).await?;
+    let models = crate::scores::fetch_scores(scores_base, api_key)
+        .await
+        .unwrap_or_default();
+
+    Ok(repos
+        .into_iter()
+        .map(|repo| {
+            let matched =
+                crate::scores::match_model(&crate::scores::query_from_repo(&repo), &models);
+            AnnotatedResult {
+                repo,
+                intelligence: matched.and_then(|m| m.intelligence),
+                agentic: matched.and_then(|m| m.agentic),
+            }
+        })
+        .collect())
+}
+
 /// Match quality for autocomplete ranking (lower is better).
 fn autocomplete_score(query_lc: &str, candidate: &str) -> Option<u8> {
     let cand_lc = candidate.to_lowercase();
