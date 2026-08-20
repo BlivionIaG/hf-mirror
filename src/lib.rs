@@ -6,4 +6,5 @@ pub mod config;
 pub mod download;
 pub mod metrics;
 pub mod proxy;
+pub mod scores;
 pub mod swarm;
