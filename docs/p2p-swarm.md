@@ -157,6 +157,30 @@ hf-mirror client quants --master http://master:8080 --repo Qwen/Qwen2-0.5B-Instr
 hf-mirror client quants --master http://master:8080 --repo org/Model-GGUF --format gguf
 ```
 
+## Testing
+
+Two complementary layers:
+
+- In-process integration tests (`tests/swarm.rs`, run with `cargo test`) spin up a
+  swarm-enabled master, peer daemons, and downloaders inside one process. They
+  cover manifests, announce/peers, the master seed, prefer-peers vs master
+  fallback, two partial peers assembling a file, resume, keepalive announce, and
+  byte-exact reassembly. Fully offline and deterministic.
+
+- Multi-instance (multi-process) harness: `scripts/swarm-e2e.sh` launches the
+  real binary as separate master + two peer daemon processes on localhost and
+  asserts multi-peer download (master offloaded to 0), integrity, resume, the
+  partial-have API, catalog, and local-first search. It is offline (the master
+  cache is seeded; `regen_from_upstream = false`) and reproducible:
+
+  ```bash
+  scripts/swarm-e2e.sh
+  # overrides: BIN=<prebuilt> FILE_SIZE=<bytes> CHUNK_SIZE=<bytes> KEEP=1
+  ```
+
+  It picks free ports, builds if needed, cleans up all processes on exit, and
+  exits non-zero on any failed check (suitable for CI).
+
 ## Roadmap
 
 Feature status and per-feature verification are tracked in [roadmap.md](roadmap.md).

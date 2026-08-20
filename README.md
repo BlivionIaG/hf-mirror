@@ -232,11 +232,16 @@ src/
 ## Testing
 
 ```bash
-# Run all tests
+# Run all tests (unit + integration, offline)
 cargo test
 
 # Run with logging
 RUST_LOG=debug cargo test
+
+# Reproducible multi-instance (multi-process) swarm end-to-end test:
+# launches a real master + two peer daemons on localhost and asserts
+# multi-peer download, integrity, resume, catalog, and search.
+scripts/swarm-e2e.sh
 ```
 
 ## License
