@@ -698,6 +698,61 @@ pub async fn fetch_catalog(master: &str) -> anyhow::Result<Vec<CatalogFile>> {
     Ok(resp.json::<Vec<CatalogFile>>().await?)
 }
 
+fn repo_type_segment(repo_type: &str) -> &'static str {
+    match repo_type {
+        "dataset" | "datasets" => "datasets",
+        "space" | "spaces" => "spaces",
+        _ => "models",
+    }
+}
+
+/// Fetch a repo's file tree (path + size) via the mirror's proxy to the Hub
+/// `/api/.../tree/<revision>` endpoint.
+async fn fetch_tree(
+    master: &str,
+    repo: &str,
+    repo_type: &str,
+    revision: &str,
+) -> anyhow::Result<Vec<(String, Option<u64>)>> {
+    let client = reqwest::Client::new();
+    let url = format!(
+        "{}/api/{}/{}/tree/{}",
+        master.trim_end_matches('/'),
+        repo_type_segment(repo_type),
+        repo,
+        revision
+    );
+    let resp = client
+        .get(with_query(&url, &[("recursive", "true".to_string())]))
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("tree request failed: HTTP {}", resp.status()));
+    }
+    let items = resp.json::<Vec<serde_json::Value>>().await?;
+    Ok(items
+        .iter()
+        .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("file"))
+        .filter_map(|v| {
+            v.get("path")
+                .and_then(|p| p.as_str())
+                .map(|p| (p.to_string(), v.get("size").and_then(|s| s.as_u64())))
+        })
+        .collect())
+}
+
+/// Find the quantization options (GGUF levels, AWQ/GPTQ/EXL2 weights) available
+/// in a repo, using the mirror as a proxy to the Hub.
+pub async fn find_quants(
+    master: &str,
+    repo: &str,
+    repo_type: &str,
+    revision: &str,
+) -> anyhow::Result<Vec<crate::quant::QuantFile>> {
+    let files = fetch_tree(master, repo, repo_type, revision).await?;
+    Ok(crate::quant::quant_files(repo, &files))
+}
+
 /// Merge locally-cached matches with remote (HF) results: local first, then
 /// remote, de-duplicated while preserving order, truncated to `limit`.
 pub fn merge_search_results(local: Vec<String>, remote: Vec<String>, limit: usize) -> Vec<String> {
