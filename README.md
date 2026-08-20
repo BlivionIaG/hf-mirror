@@ -173,7 +173,16 @@ cargo run -- client search --master http://master:8080 --query llama
 
 # Typeahead autocomplete for repo ids (ranked: exact, prefix, substring)
 cargo run -- client autocomplete --master http://master:8080 --query lla
+
+# Model Intelligence + Agentic scores (data: Artificial Analysis)
+export ARTIFICIAL_ANALYSIS_API_KEY=...   # free key from artificialanalysis.ai
+cargo run -- client scores --query llama          # ranked by intelligence
+cargo run -- client scores --repo Qwen/Qwen2-0.5B-Instruct-GGUF   # match one repo
 ```
+
+Scores are fetched from [Artificial Analysis](https://artificialanalysis.ai) (free
+API, requires `ARTIFICIAL_ANALYSIS_API_KEY`); attribution is required when
+displaying them.
 
 Peers can hold and serve partial files, downloads are resumable and rarest-first,
 and chunks are content-verified with BLAKE3 so a faulty/malicious peer cannot

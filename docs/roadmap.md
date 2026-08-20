@@ -53,6 +53,7 @@ covers the real multi-instance deployment shape (separate master + peer processe
 | Global cache inventory (`/_hf/catalog`, `client catalog`) | [x] | `tests/swarm.rs::catalog_lists_cached_files`, `catalog::tests` |
 | Local-first search (`client search`) | [~] | `client::tests::merge_*`, `scripts/swarm-e2e.sh` |
 | Autocomplete / typeahead (`client autocomplete`) | [x] | `client::tests::autocomplete_*`, `tests/swarm.rs::autocomplete_ranks_local_catalog` |
+| Model Intelligence + Agentic scores (`client scores`, Artificial Analysis) | [x] | `scores::tests`, `tests/scores.rs` |
 
 ## Planned (not yet implemented)
 
@@ -66,6 +67,7 @@ Each planned item lists its intended acceptance criteria so we know when it is
 | NAT traversal / relay for cross-internet swarms | Relay vs. hole-punching decision. | Two peers behind NAT exchange chunks through the chosen mechanism. |
 | Endgame mode (race the last outstanding chunks across peers) | Builds on per-chunk timeout+failover, which already mitigates a hung peer. Endgame targets the slow (not hung) tail by racing duplicate requests. | Under an injected slow (not hung) peer, tail latency improves vs. naive selection. |
 | Regen-from-upstream integration test | Requires a mock upstream that serves Hub `resolve` paths + metadata `hf-hub` expects. | `swarm manifest` on an uncached file triggers a fetch from the mock upstream, then seeds. |
+| Show scores inline in `client search`/`autocomplete` results | Builds on `client scores`; needs HF-repo to Artificial-Analysis matching to be reliable enough for bulk annotation. | Search results are annotated with intelligence/agentic where a confident match exists. |
 
 ## Notes
 
