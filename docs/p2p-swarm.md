@@ -151,6 +151,10 @@ hf-mirror client search --master http://master:8080 --query llama --local-only
 
 # Autocomplete / typeahead (ranked: exact, then prefix, then substring)
 hf-mirror client autocomplete --master http://master:8080 --query lla --limit 10
+
+# Find/select quantizations of a model (GGUF levels, AWQ/GPTQ/EXL2)
+hf-mirror client quants --master http://master:8080 --repo Qwen/Qwen2-0.5B-Instruct-GGUF
+hf-mirror client quants --master http://master:8080 --repo org/Model-GGUF --format gguf
 ```
 
 ## Roadmap
