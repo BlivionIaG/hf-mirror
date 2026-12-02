@@ -45,6 +45,10 @@ pub struct FileMeta {
     pub size: Option<u64>,
     #[serde(default)]
     pub file: String,
+    /// Set when this was learned with a client's own token (hash of its `Authorization`):
+    /// only that client may reuse it without asking upstream. `None`: visible to everyone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 pub struct Store {
@@ -448,14 +452,23 @@ impl Download {
         let actual = hash_file(&self.part, &self.meta.etag, self.meta.size)
             .await
             .map_err(|e| format!("hash {}: {e}", self.part.display()))?;
-        if let Some(actual) = actual {
-            if actual != self.meta.etag {
+        match actual {
+            Some(actual) if actual == self.meta.etag => {}
+            Some(actual) => {
                 return Err(self
                     .fail_integrity(format!(
                         "checksum mismatch: expected {}, got {actual}",
                         self.meta.etag
                     ))
-                    .await);
+                    .await)
+            }
+            None => {
+                return Err(self
+                    .fail_integrity(format!(
+                        "cannot verify etag {:?}: not a sha256 or git sha1",
+                        self.meta.etag
+                    ))
+                    .await)
             }
         }
         self.file.sync_all().await.map_err(|e| e.to_string())?;
@@ -972,6 +985,7 @@ mod tests {
             etag: "e".into(),
             size: Some(3),
             file: rp.file.clone(),
+            scope: None,
         };
         store.write_meta(&rp, &meta).await;
         assert_eq!(store.read_meta(&rp, commit).await, Some(meta));

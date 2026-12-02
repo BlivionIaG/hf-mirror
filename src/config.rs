@@ -24,6 +24,12 @@ pub struct Config {
     /// Bearer token protecting the admin API (`/_mirror/*`) and the MCP endpoint (`/mcp`).
     /// Both are disabled while it is unset.
     pub admin_token: Option<String>,
+    /// Host names clients may use to reach the mirror (the `Host` header), on top of the ones
+    /// always accepted: IP addresses, `localhost`, single-label names and private-use domains
+    /// (`.local`, `.lan`, `.home`, `.internal`, `.home.arpa`, `.localdomain`). `*.example.com`
+    /// matches subdomains; `*` alone disables the check. This blocks DNS-rebinding attacks,
+    /// where a web page in a LAN browser talks to the mirror under the attacker's domain.
+    pub allowed_hosts: Vec<String>,
     pub access: AccessConfig,
 }
 
@@ -49,6 +55,7 @@ impl Default for Config {
             revision_ttl_secs: 60,
             max_concurrent_downloads: 8,
             admin_token: None,
+            allowed_hosts: Vec::new(),
             access: AccessConfig::default(),
         }
     }

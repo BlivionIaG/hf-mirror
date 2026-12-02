@@ -141,12 +141,16 @@ flowchart LR
     W -- no --> OK["metadata / cache / upstream"]
 ```
 
-- **Inputs:** the repo type plus `org/name`, from `parse_resolve` (file routes) or `api_target` (`/api/{models,datasets,spaces}/{org}/{name}/…`). Both validate every segment against the Hub's repo-id rules before any decision, so `%2F`, `..`, `--` and empty segments are rejected instead of being interpreted.
+- **Inputs:** the repo type plus `org/name`, from `parse_resolve` (file routes) or `api_target` (`/api/{models,datasets,spaces}/{org}/{name}/…`). Both validate every segment against the Hub's repo-id rules before any decision, so `%2F`, `..`, `--` and empty segments are rejected instead of being interpreted. The type segment must be spelled exactly (`/api/MODELS/…`, `/api//models/…`, `/api/models%2F…` are refused), since a server or proxy upstream could normalize them back to a repo path.
+- **Ambiguous paths:** `/api/models/x/tree/main` is either the legacy repo `x` or the repo `x/tree`; both readings must pass. `/x/resolve/resolve/…` is refused outright.
 - **Matching:** anchored, case-insensitive globs, with an optional `models/`, `datasets/` or `spaces/` prefix. Deny rules first, then allow rules.
 - **Fail-closed routing:** only `resolve` and `/api/*` are proxied. Website paths (`/org/name`, `/blob/`, `/tree/`, `/raw/`) aren't, so there's no unchecked route to a repo.
 - **Before the cache:** the check runs before any lookup in memory or on disk, so changing the rules takes effect immediately for already-cached repos (after a restart, since config is read at startup).
 - **Read-only:** `/api` only accepts `GET`/`HEAD`, plus `POST …/paths-info/…`, which is a read. A home client can never use the mirror (and its token) to push, delete or create repos.
 - **Token lending:** the configured `HF_TOKEN` is attached only to file downloads and repo-scoped `/api` reads that passed the check. Global endpoints (`/api/whoami-v2`, …) only ever see the client's own token.
+- **Private metadata:** file metadata learned with a client's *own* token is stored with a `scope` (hash of that token) and only reused for that token: another client goes back to upstream with its own credentials, by branch or by pinned commit, online or offline. Metadata learned anonymously or with the mirror's token is shared (every LAN client gets the mirror's token anyway). Blobs stay content-addressed and shared.
+- **Host check:** every request must be addressed to an IP, `localhost`, a single-label or private-use name, or an `allowed_hosts` entry. This blocks DNS rebinding, where a web page in a LAN browser would otherwise read private repos through the mirror's token.
+- **Admin pagination:** `Link: rel="next"` URLs from upstream are only followed on the upstream origin (they carry the mirror's token), and listed file paths with `..`/empty segments are skipped.
 - Repo renames are relayed as redirects, and the client's follow-up request for the new name is checked again.
 
 ## XET handling
@@ -166,7 +170,7 @@ This gives whole-file caching: every machine downloads from the mirror, and the 
 |---|---|---|
 | LFS / XET (weights, large files) | sha256 of the content (64 hex) | sha256 of the downloaded file |
 | Regular git file (config.json, tokenizer…) | git blob sha1 (40 hex) | sha1 of `"blob <size>\0" + content` |
-| Unknown etag shape (not seen on the Hub) | — | size only |
+| Unknown etag shape (not seen on the Hub) | — | refused (`502`), never cached |
 
 - The size is also enforced: upstream sending more bytes than `X-Linked-Size` aborts the download.
 - On a mismatch the `.part` is deleted and the download retried. Readers get an error instead of the last bytes, so no client ever receives a complete-looking corrupt file, and nothing bad lands in `blobs/`.
