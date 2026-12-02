@@ -6,15 +6,33 @@ Create a dataset for the cache. Model weights are already compressed, so ZFS com
 
 ```bash
 zfs create -o recordsize=1M -o compression=lz4 -o atime=off tank/hf-mirror
-chown 10001 /tank/hf-mirror          # the container runs as uid 10001
+chown 10001:10001 /tank/hf-mirror    # the container runs as uid 10001
 ```
 
-Run it:
+Run it with the prebuilt image from GitHub Container Registry:
 
 ```bash
 git clone https://github.com/BlivionIaG/hf-mirror && cd hf-mirror
-HF_MIRROR_DATA=/tank/hf-mirror docker compose -f docker/docker-compose.yml up -d --build
+HF_MIRROR_DATA=/tank/hf-mirror docker compose -f docker/docker-compose.yml up -d
 curl http://localhost:8080/health
+```
+
+### The image
+
+`ghcr.io/blivioniag/hf-mirror` is built by GitHub Actions ([`.github/workflows/docker.yml`](../.github/workflows/docker.yml)) for `linux/amd64` and `linux/arm64`:
+
+- A statically linked (musl) binary on `gcr.io/distroless/static-debian13`: CA certificates and tzdata, no shell, no package manager. About 5 MB compressed.
+- Runs as uid/gid `10001`, so the cache directory must be writable by that uid.
+- Tags: `latest` and `master` follow the default branch, `sha-<commit>` for every build, and a `vX.Y.Z` git tag publishes `X.Y.Z` and `X.Y`. Pin a version or sha tag for reproducible deploys.
+- No `HEALTHCHECK` (there is no shell or curl in the image). Probe `GET /health` from your orchestrator or load balancer instead.
+
+While the repository is private the package is private too: run `docker login ghcr.io` with a token that has `read:packages`, or make the package public in its GitHub package settings.
+
+To build it yourself, for one or both architectures (no QEMU needed, the builder cross-compiles):
+
+```bash
+docker build -t hf-mirror .
+docker buildx build --platform linux/amd64,linux/arm64 -t registry.lan/hf-mirror --push .
 ```
 
 For gated models (Llama, Gemma, …), accept the license on huggingface.co and set `HF_TOKEN` in the compose file. Clients then don't need their own token.
