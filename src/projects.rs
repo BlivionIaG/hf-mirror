@@ -979,8 +979,13 @@ async fn run_sync(
     }
     // Only the node holding the sync lease may change the pins (it could have been lost if
     // this node stalled and another took over).
+    // The definition may have been replaced (or the project deleted) while this ran: pins
+    // computed from the old repos, include patterns or quota must not be committed then.
+    let current = state.projects.get(&spec.name).await.map(|(s, _)| s);
     let failure = if !lease.held().await {
         Some("lost the project's sync lock to another node: pins left unchanged")
+    } else if current.as_ref() != Some(spec) {
+        Some("the project was changed during the sync: pins left unchanged, sync it again")
     } else if !write_json(state, &spec.name, "pins.json", &pins).await {
         Some("could not save pins.json: this sync's files are not pinned")
     } else {
