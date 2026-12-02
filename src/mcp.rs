@@ -124,6 +124,18 @@ fn tools() -> Value {
             "annotations": read_only,
         },
         {
+            "name": "disk_usage",
+            "description": "Disk space: free space on the cache filesystem, cache size vs its limit (remaining room), pinned vs evictable bytes, quota use per replication project, and how much each cached repo takes (largest first).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": { "type": "string", "description": "Only repos whose id contains this" },
+                    "limit": { "type": "integer", "default": 20, "description": "Max repos listed" }
+                }
+            },
+            "annotations": read_only,
+        },
+        {
             "name": "list_projects",
             "description": "List replication projects: repo sets the mirror keeps pinned (never evicted), with quota, schedule, pinned bytes and last sync result.",
             "inputSchema": { "type": "object", "properties": { "name": { "type": "string", "description": "Only this project" } } },
@@ -227,6 +239,10 @@ async fn run_tool(state: &SharedState, name: &str, args: &Value) -> admin::OpRes
         }
         "download_status" => admin::job_status(state, args["job_id"].as_u64()),
         "cache_stats" => admin::stats(state).await,
+        "disk_usage" => {
+            let limit = args["limit"].as_u64().unwrap_or(20) as usize;
+            crate::usage::disk_usage(state, limit, s("repo")).await
+        }
         "search_hub" => {
             let t = parse_type(s("repo_type"))?;
             let query = s("query").ok_or_else(|| bad_request("missing 'query'"))?;

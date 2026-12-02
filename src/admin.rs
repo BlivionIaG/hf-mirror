@@ -10,6 +10,7 @@
 //! | `POST /_mirror/prefetch` `{repo, type?, revision?, include?}` | start a background download |
 //! | `GET  /_mirror/jobs`, `GET /_mirror/jobs/{id}` | prefetch progress |
 //! | `GET  /_mirror/stats` | disk usage + counters |
+//! | `GET  /_mirror/usage?limit=&repo=` | free space, cache vs limit, size per repo and project |
 //! | `POST /_mirror/evict` | run an eviction pass now (needs `max_cache_size`) |
 //! | `GET  /_mirror/search?q=&type=&limit=` | Hub search, filtered by access rules |
 
@@ -636,6 +637,12 @@ pub fn job_status(state: &SharedState, id: Option<u64>) -> OpResult {
 
 pub async fn stats(state: &SharedState) -> OpResult {
     let (blobs, bytes, partial) = state.store.blob_stats().await;
+    // statvfs can block on a slow or unreachable network mount: keep it off the runtime.
+    let root = state.store.root().to_path_buf();
+    let space = tokio::task::spawn_blocking(move || crate::usage::filesystem_space(&root))
+        .await
+        .ok()
+        .flatten();
     let m = &state.metrics;
     let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
     Ok(json!({
@@ -656,6 +663,8 @@ pub async fn stats(state: &SharedState) -> OpResult {
             "evicted_bytes": load(&m.evicted_bytes),
         },
         "eviction": crate::evict::status(state).await,
+        "filesystem": space
+            .map(|(total, free)| json!({ "total_bytes": total, "free_bytes": free })),
     }))
 }
 
@@ -782,6 +791,12 @@ struct PrefetchBody {
 }
 
 #[derive(Deserialize)]
+struct UsageQuery {
+    limit: Option<u64>,
+    repo: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct SearchQuery {
     q: String,
     #[serde(rename = "type")]
@@ -861,6 +876,15 @@ pub fn routes() -> Router<SharedState> {
                     return r;
                 }
                 respond(stats(&s).await)
+            }),
+        )
+        .route(
+            "/_mirror/usage",
+            get(|State(s): State<SharedState>, h: HeaderMap, Query(q): Query<UsageQuery>| async move {
+                if let Err(r) = authorize(&s, &h) {
+                    return r;
+                }
+                respond(crate::usage::disk_usage(&s, q.limit.unwrap_or(50) as usize, q.repo.as_deref()).await)
             }),
         )
         .route(
