@@ -412,6 +412,9 @@ impl Projects {
         let stored = tokio::task::spawn_blocking(move || {
             let mut specs = Vec::new();
             for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
+                if e.file_name().to_string_lossy().starts_with('.') {
+                    continue; // a project being deleted
+                }
                 let Ok(data) = std::fs::read(e.path().join("project.json")) else {
                     continue;
                 };
@@ -609,7 +612,17 @@ pub async fn delete(state: &SharedState, name: &str) -> OpResult {
         Ok(Some(lease)) if !p.running.lock().unwrap().contains_key(name) => lease,
         _ => return Err(conflict(format!("project '{name}' is syncing"))),
     };
-    let removed = tokio::fs::remove_dir_all(p.dir(name)).await;
+    // Pausing past the lease (e.g. a stalled NFS mount) would let another node take it and
+    // start a sync: check we still hold it, then move the directory away in one atomic step
+    // so nothing is deleted from under a sync that started later.
+    if !lease.held().await {
+        return Err(conflict(format!("project '{name}' is syncing")));
+    }
+    let tomb = p.root.join(format!(".deleted.{name}.{}", now()));
+    let removed = match tokio::fs::rename(p.dir(name), &tomb).await {
+        Ok(()) => tokio::fs::remove_dir_all(&tomb).await,
+        Err(e) => Err(e),
+    };
     drop(lease);
     removed.map_err(|e| OpError {
         status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -915,8 +928,9 @@ async fn run_sync(
                 spec.name
             );
         }
-        // Repos that no longer fit (e.g. the quota was lowered) give up their old pins if the
-        // project is still over its quota.
+        // Repos that kept old pins without syncing (over quota after it was lowered, listing
+        // or download failures, window closed) give them up if the project is still over its
+        // quota: what this sync completed fits, since planned bytes were checked against it.
         if pinned_bytes(&pins) > quota.0 {
             let over: Vec<String> = run
                 .record
@@ -925,7 +939,7 @@ async fn run_sync(
                 .repos
                 .iter()
                 .zip(&spec.repos)
-                .filter(|(rec, _)| rec.status == "over_quota")
+                .filter(|(rec, _)| rec.status != "done")
                 .map(|(_, r)| r.key())
                 .collect();
             for key in over {
