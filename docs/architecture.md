@@ -34,6 +34,7 @@ flowchart LR
 | `src/metrics.rs` | Prometheus counters for `/metrics` |
 | `src/admin.rs` | Admin operations: catalog, repo status, prefetch jobs, stats, search; `/_mirror/*` routes |
 | `src/mcp.rs` | MCP endpoint (`/mcp`) exposing the admin operations as tools |
+| `src/projects.rs` | Replication projects: definitions, quota, daily schedule, bandwidth limit, sync runs and pins |
 
 ## Cache layout
 
@@ -47,6 +48,11 @@ cache_dir/
     ├── refs/models--Qwen--Qwen3-0.6B/main                       # -> commit id
     ├── files/models--Qwen--Qwen3-0.6B/<commit>/<sha256(path)>.json  # {commit, etag, size, file}
     └── api/<sha256(identity + url)>                             # content-type line + JSON body
+└── projects/<name>/
+    ├── project.json        # definition (projects created through the API)
+    ├── state.json          # last run, last scheduled window
+    ├── pins.json           # blobs pinned by the last sync of each repo
+    └── sync.lock           # held by the node running a sync (lease)
 ```
 
 - **Blobs are content-addressed**, so the same file in two repos, or in two revisions of one repo, is stored once. They are only ever created by an atomic `rename` from a verified `.part`, so whatever is in `blobs/` is complete and correct.
@@ -216,12 +222,33 @@ Both are enabled only when `admin_token` is set, and both check it on every requ
 | Jobs | `GET /_mirror/jobs[/{id}]` | `download_status` | In memory, last 100 jobs, per node |
 | Stats | `GET /_mirror/stats` | `cache_stats` | Blob count/bytes, in-progress downloads, counters |
 | Search | `GET /_mirror/search` | `search_hub` | Hub search with denied repos removed, flagged when cached |
+| Projects | `GET /_mirror/projects[/{name}]` | `list_projects` | Definitions, pinned files/bytes, last run with per-repo progress |
+| Set project | `PUT /_mirror/projects/{name}` | `set_project` | Create or replace (API projects only; config ones are read-only) |
+| Delete project | `DELETE /_mirror/projects/{name}` | (none) | Unpins; blobs stay in the cache |
+| Sync project | `POST /_mirror/projects/{name}/sync` | `sync_project` | Runs now, ignoring the window |
 
 **Prefetch** resolves the revision to a commit (`/api/{type}s/{repo}/revision/{rev}`) and lists files with the paginated `/tree/{commit}?recursive=true` endpoint (following `Link: rel="next"`). It filters by `include` patterns (fnmatch, like `allow_patterns` in `huggingface_hub`) and then runs the same `ensure_cached` path a client download would: access check, metadata, lock, download, verify, publish. Up to `max_concurrent_downloads` files run at once. Prefetching a repo that's already cached costs only metadata calls. An identical prefetch that is still running is returned instead of started twice, and files being downloaded by a client (or another node) are joined, not repeated.
 
 **MCP** uses the streamable HTTP transport with plain JSON responses: `POST /mcp` handles `initialize`, `ping`, `tools/list` and `tools/call`; notifications get `202`; `GET` returns `405` because there is no server-initiated stream. It's stateless, so any node behind the VIP can answer. Tools carry `readOnlyHint` and related annotations.
 
 What MCP deliberately can't do: read file contents (weights belong on HTTP), delete cache data, change allow/deny rules, or touch the Hub on your behalf beyond reads.
+
+## Replication projects
+
+A project (`src/projects.rs`) is a list of `{repo, type, revision, include}` plus an optional `quota`, `schedule` and `bandwidth_limit`. Config-file projects are validated at startup (a denied or malformed repo stops the mirror from starting); API projects are validated on `PUT` and stored in `projects/<name>/project.json`, so every node sharing the cache sees them.
+
+A sync, manual or scheduled:
+
+1. takes `projects/<name>/sync.lock` with the same lease mechanism as downloads, so only one node runs a given project at a time;
+2. resolves and lists every repo (the prefetch listing code), applying include patterns;
+3. checks the quota on the listed sizes, in repo order: a repo that doesn't fit is marked `over_quota` and not downloaded (sizes are summed per repo, so a file shared by two repos counts twice: the check is conservative);
+4. downloads each remaining repo as a prefetch job tagged with the project (`GET /_mirror/jobs` shows them), through `ensure_cached`, with one shared `RateLimit` for the whole project and at most half of `max_concurrent_downloads` in parallel. Past the window's end, files that haven't started are skipped (`stopped`); in-flight ones finish, and `.part` files resume next time;
+5. updates `pins.json`: a repo synced completely replaces its pinned file list (old revision released), an incomplete one only adds to it;
+6. writes `state.json` (also at the start, so other nodes see `running`; if the lock is gone they report `interrupted`).
+
+The scheduler checks every 30 s on each node. When a project's window is open and `state.json` doesn't record this window yet, it takes the lock, re-checks, records the window and starts. A window therefore runs at most once, even with several nodes, and a node that was down when the window opened still starts it while it is open. Windows use the server's local time (`TZ`); a window like `22:00-04:00` crosses midnight.
+
+**Pins** are what eviction must keep: `Projects::pinned()` returns every etag in `pins.json` whose repo is still listed in its project, so removing a repo from a project (or deleting the project) releases its files without touching the blobs.
 
 ## Out of scope (by design)
 

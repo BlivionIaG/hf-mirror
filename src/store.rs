@@ -210,7 +210,7 @@ impl Store {
     }
 
     /// Best-effort atomic write; metadata is a cache, so failures are only logged.
-    async fn write_atomic(&self, path: &Path, data: &[u8]) {
+    pub(crate) async fn write_atomic(&self, path: &Path, data: &[u8]) {
         let n = self.tmp_counter.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_extension(format!("tmp.{}.{n}", self.tmp_prefix));
         let result = async {
@@ -412,6 +412,31 @@ impl Store {
         .unwrap_or_default()
     }
 
+    /// Take an exclusive lease on `path` (same lock-file mechanism as downloads, so it works
+    /// across nodes sharing the cache). `None` if someone else holds a live one.
+    pub async fn try_lease(&self, path: &Path) -> std::io::Result<Option<Lease>> {
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        for _ in 0..2 {
+            let token = lock_token();
+            if try_create_lock(path, &token).await? {
+                return Ok(Some(Lease(LockGuard::new(path.to_path_buf(), token))));
+            }
+            if !lock_is_stale(path).await {
+                return Ok(None);
+            }
+            tracing::warn!("removing stale lock {}", path.display());
+            let _ = tokio::fs::remove_file(path).await;
+        }
+        Ok(None)
+    }
+
+    /// Whether someone (any node) holds a live lease on `path`.
+    pub async fn lease_alive(&self, path: &Path) -> bool {
+        tokio::fs::try_exists(path).await.unwrap_or(false) && !lock_is_stale(path).await
+    }
+
     /// Whether the blob is fully cached.
     pub async fn has_blob(&self, etag: &str) -> bool {
         tokio::fs::try_exists(self.blob_path(etag))
@@ -569,6 +594,9 @@ async fn flush(file: &mut tokio::fs::File, buf: &mut Vec<u8>) -> std::io::Result
     buf.clear();
     Ok(n)
 }
+
+/// An exclusive lock held until dropped; see `Store::try_lease`.
+pub struct Lease(#[allow(dead_code)] LockGuard);
 
 /// Lock file owned by this process. Its mtime is refreshed while held; removed on drop.
 struct LockGuard {

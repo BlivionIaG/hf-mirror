@@ -41,3 +41,25 @@ allow = []
 # allow = ["meta-llama/*", "Qwen/*", "mistralai/*", "datasets/HuggingFaceFW/*"]
 deny = []
 # deny = ["*/private-*", "spaces/*"]
+
+# Replication projects: repo sets kept in the mirror on purpose. Syncing one
+# (POST /_mirror/projects/<name>/sync, the sync_project MCP tool, or its daily
+# schedule) downloads what's missing and pins the files, so cache eviction
+# never removes them. Projects can also be created at runtime through the
+# admin API / MCP; those defined here are read-only there.
+#
+# [[projects]]
+# name = "llms"
+# quota = "500GB"             # refuse repos that would push the project past this
+# schedule = "01:00-06:00"    # daily, server local time (TZ); "03:00" = start at 3, run to the end
+# bandwidth_limit = "20MB/s"  # cap for this project's syncs
+#
+# [[projects.repos]]
+# repo = "Qwen/Qwen3-32B"
+# include = ["*.safetensors", "*.json"]
+#
+# [[projects.repos]]
+# repo = "HuggingFaceFW/fineweb-edu"
+# type = "dataset"
+# revision = "main"
+# include = ["sample/10BT/*"]

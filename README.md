@@ -46,7 +46,7 @@ Everything works without a config file. Settings come from flags, environment va
 | `--offline` | `HF_MIRROR_OFFLINE` | `false` | Serve from cache only |
 | `--admin-token` | `HF_MIRROR_ADMIN_TOKEN` | none | Enables the admin API and MCP endpoint (16+ chars) |
 | `--allowed-hosts` | `HF_MIRROR_ALLOWED_HOSTS` | none | Extra host names clients use in `HF_ENDPOINT` (comma-separated, `*.example.com` ok) |
-| `--config` | `HF_MIRROR_CONFIG` | none | TOML file: also `revision_ttl_secs`, `max_concurrent_downloads`, `[access]` |
+| `--config` | `HF_MIRROR_CONFIG` | none | TOML file: also `revision_ttl_secs`, `max_concurrent_downloads`, `[access]`, `[[projects]]` |
 
 ### Access control (allow/deny lists)
 
@@ -85,13 +85,38 @@ curl -H "Authorization: Bearer $TOKEN" http://mirror.lan:8080/_mirror/cached    
 curl -H "Authorization: Bearer $TOKEN" http://mirror.lan:8080/_mirror/stats           # disk + counters
 ```
 
-The same operations are available as MCP tools at `POST /mcp` (streamable HTTP): `list_cached`, `is_cached`, `prefetch`, `download_status`, `cache_stats` and `search_hub`. For example, in Claude Code:
+The same operations are available as MCP tools at `POST /mcp` (streamable HTTP): `list_cached`, `is_cached`, `prefetch`, `download_status`, `cache_stats`, `search_hub`, and `list_projects`, `set_project`, `sync_project` for replication projects (below). For example, in Claude Code:
 
 ```bash
 claude mcp add --transport http hf-mirror http://mirror.lan:8080/mcp --header "Authorization: Bearer $TOKEN"
 ```
 
 Then ask things like "is Qwen3-32B in the mirror?" or "prefetch the Q4_K_M GGUF of Llama 3.1 8B tonight". The MCP surface can't read model files, delete anything, change access rules or write to the Hub, and prefetch and search both respect the allow/deny lists.
+
+## Replication projects
+
+A project is a named set of repos you always want in the mirror, for example the models your GPU box serves. Each repo has a revision (default `main`) and optional include patterns. A project can have:
+
+- a **quota**: before downloading anything, the sync lists every repo and skips (as `over_quota`) the ones that would push the project past it;
+- a **schedule**: a daily window in the server's local time (`"01:00-06:00"`). The sync starts when the window opens and starts no new file after it closes; a file in flight finishes, and the next window picks up the rest (`"03:00"` alone means start at 3 AM and run to the end);
+- a **bandwidth limit** (`"20MB/s"`) for its downloads. A sync also uses at most half of `max_concurrent_downloads`, so clients are never starved.
+
+Synced files are **pinned**: the cache size limit / eviction will never remove them. When `main` moves, a sync that fetches the new revision completely replaces the pins; until then the old files stay pinned.
+
+Define projects in the config file (`[[projects]]`, see [config.example.toml](config.example.toml)) or at runtime:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" -X PUT http://mirror.lan:8080/_mirror/projects/llms \
+     -H 'content-type: application/json' -d '{
+       "quota": "500GB", "schedule": "01:00-06:00", "bandwidth_limit": "20MB/s",
+       "repos": [{"repo": "Qwen/Qwen3-32B", "include": ["*.safetensors", "*.json"]},
+                 {"repo": "HuggingFaceFW/fineweb-edu", "type": "dataset", "include": ["sample/10BT/*"]}]}'
+curl -H "Authorization: Bearer $TOKEN" -X POST http://mirror.lan:8080/_mirror/projects/llms/sync   # sync now
+curl -H "Authorization: Bearer $TOKEN" http://mirror.lan:8080/_mirror/projects                     # status, pinned bytes
+curl -H "Authorization: Bearer $TOKEN" -X DELETE http://mirror.lan:8080/_mirror/projects/llms      # unpin (files stay cached)
+```
+
+Set `TZ` (e.g. `TZ=Europe/Paris`) so schedules follow your local time; the Docker image ships the time zone data.
 
 ## Documentation
 
@@ -144,8 +169,6 @@ cargo clippy --all-targets
 ```
 
 ## Roadmap
-
-- Scheduled prefetch (e.g. only between 1 and 6 AM) and a bandwidth cap.
 
 - Chunk-level XET cache, so `hf_xet` clients can fetch deduplicated chunks from the mirror.
 - Cache size limit / LRU eviction.

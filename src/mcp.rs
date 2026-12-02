@@ -72,7 +72,8 @@ fn initialize(params: &Value) -> Value {
         "serverInfo": { "name": "hf-mirror", "version": env!("CARGO_PKG_VERSION") },
         "instructions": "Local Hugging Face Hub mirror. Use is_cached before large downloads, \
             prefetch to warm the mirror in the background (then download_status to follow it), \
-            and search_hub to find repos the mirror is allowed to fetch. Clients download through \
+            search_hub to find repos the mirror is allowed to fetch, and replication projects \
+            (list_projects, set_project, sync_project) for repos that must stay in the mirror. Clients download through \
             the mirror by setting HF_ENDPOINT to its URL."
     })
 }
@@ -121,6 +122,37 @@ fn tools() -> Value {
             "description": "Disk usage of the mirror and its counters (hits, misses, bytes pulled from Hugging Face).",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": read_only,
+        },
+        {
+            "name": "list_projects",
+            "description": "List replication projects: repo sets the mirror keeps pinned (never evicted), with quota, schedule, pinned bytes and last sync result.",
+            "inputSchema": { "type": "object", "properties": { "name": { "type": "string", "description": "Only this project" } } },
+            "annotations": read_only,
+        },
+        {
+            "name": "set_project",
+            "description": "Create or replace a replication project (not one defined in the config file). Repos are synced and pinned by sync_project or by the daily schedule window.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Letters, digits, '-', '_', '.'" },
+                    "quota": { "type": "string", "description": "Max bytes pinned, e.g. 500GB" },
+                    "schedule": { "type": "string", "description": "Daily window in server local time, e.g. 01:00-06:00, or 03:00 to start at 3 AM and run to completion" },
+                    "bandwidth_limit": { "type": "string", "description": "Download speed cap for syncs, e.g. 20MB/s" },
+                    "repos": {
+                        "type": "array",
+                        "items": { "type": "object", "properties": repo_props(), "required": ["repo"] }
+                    }
+                },
+                "required": ["name", "repos"]
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
+        },
+        {
+            "name": "sync_project",
+            "description": "Sync a replication project now (ignores its schedule window, keeps its bandwidth cap). Returns the run; follow it with list_projects.",
+            "inputSchema": { "type": "object", "properties": { "name": { "type": "string" } }, "required": ["name"] },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true },
         },
         {
             "name": "search_hub",
@@ -199,6 +231,21 @@ async fn run_tool(state: &SharedState, name: &str, args: &Value) -> admin::OpRes
             let t = parse_type(s("repo_type"))?;
             let query = s("query").ok_or_else(|| bad_request("missing 'query'"))?;
             admin::search(state, query, t, args["limit"].as_u64().unwrap_or(10)).await
+        }
+        "list_projects" => match s("name") {
+            Some(name) => crate::projects::get_project(state, name).await,
+            None => crate::projects::list(state).await,
+        },
+        "set_project" => {
+            let mut args = args.clone();
+            // MCP clients send `repo_type`; the spec calls it `type` (alias accepted).
+            let spec: crate::projects::ProjectSpec = serde_json::from_value(args.take())
+                .map_err(|e| bad_request(&format!("invalid project: {e}")))?;
+            crate::projects::put(state, spec).await
+        }
+        "sync_project" => {
+            let name = s("name").ok_or_else(|| bad_request("missing 'name'"))?;
+            crate::projects::sync(state, name).await
         }
         other => Err(bad_request(&format!("unknown tool '{other}'"))),
     }
