@@ -20,6 +20,10 @@ revision_ttl_secs = 60
 # Parallel upstream downloads on this node.
 max_concurrent_downloads = 8
 
+# Enables the admin API (/_mirror/*) and MCP endpoint (/mcp). Prefer the
+# HF_MIRROR_ADMIN_TOKEN env var. At least 16 characters.
+# admin_token = "change-me-to-a-long-random-string"
+
 [access]
 # Glob patterns on repo ids (`*` = anything). Case-insensitive, like the Hub.
 # Prefix with models/, datasets/ or spaces/ to target one repo type; without a

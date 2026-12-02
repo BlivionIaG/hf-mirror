@@ -140,6 +140,40 @@ async fn hub_handler(State(hub): State<Arc<Hub>>, req: Request) -> Response {
             .body(Body::from(format!("{{\"auth\":\"{auth}\"}}")))
             .unwrap();
     }
+    if path == "/api/models/org/model/revision/main" {
+        return axum::Json(serde_json::json!({ "id": "org/model", "sha": COMMIT })).into_response();
+    }
+    if path == format!("/api/models/org/model/tree/{COMMIT}") {
+        let addr = hub.addr.lock().unwrap().unwrap();
+        let page2 = req.uri().query().unwrap_or("").contains("cursor=2");
+        if page2 {
+            return axum::Json(serde_json::json!([
+                { "type": "file", "path": "config.json", "size": CONFIG_JSON.len() },
+            ]))
+            .into_response();
+        }
+        return Response::builder()
+            .header("content-type", "application/json")
+            .header(
+                "link",
+                format!("<http://{addr}/api/models/org/model/tree/{COMMIT}?recursive=true&cursor=2>; rel=\"next\""),
+            )
+            .body(Body::from(
+                serde_json::json!([
+                    { "type": "directory", "path": "sub" },
+                    { "type": "file", "path": "weights.bin", "size": hub.weights.len() },
+                ])
+                .to_string(),
+            ))
+            .unwrap();
+    }
+    if path == "/api/models" {
+        return axum::Json(serde_json::json!([
+            { "id": "org/model", "downloads": 10 },
+            { "id": "evil/model", "downloads": 5 },
+        ]))
+        .into_response();
+    }
     if path == "/api/models/org/model" {
         return Response::builder()
             .header("content-type", "application/json")
@@ -629,6 +663,250 @@ async fn mirror_is_read_only_and_does_not_lend_its_token_to_account_endpoints() 
         .await
         .unwrap();
     assert!(body.contains("client-token"), "{body}");
+}
+
+const ADMIN: &str = "admin-token-0123456789";
+
+async fn rpc(base: &str, body: serde_json::Value) -> serde_json::Value {
+    client()
+        .post(format!("{base}/mcp"))
+        .bearer_auth(ADMIN)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn admin_and_mcp_disabled_without_token_and_protected_with_it() {
+    let hub = fake_hub(1000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let off = mirror(&hub, dir.path(), |_| {}).await;
+    assert_eq!(
+        client()
+            .get(format!("{off}/_mirror/stats"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        client()
+            .post(format!("{off}/mcp"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    let on = mirror(&hub, dir.path(), |c| c.admin_token = Some(ADMIN.into())).await;
+    assert_eq!(
+        client()
+            .get(format!("{on}/_mirror/stats"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let resp = client()
+        .get(format!("{on}/_mirror/stats"))
+        .bearer_auth("wrong")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    let resp = client()
+        .get(format!("{on}/_mirror/stats"))
+        .bearer_auth(ADMIN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn prefetch_warms_the_cache_over_http() {
+    let hub = fake_hub(1_500_000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |c| c.admin_token = Some(ADMIN.into())).await;
+
+    let status: serde_json::Value = client()
+        .get(format!("{base}/_mirror/repo?repo=org/model"))
+        .bearer_auth(ADMIN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["files_total"], 2, "{status}");
+    assert_eq!(status["files_cached"], 0);
+
+    let job: serde_json::Value = client()
+        .post(format!("{base}/_mirror/prefetch"))
+        .bearer_auth(ADMIN)
+        .json(&serde_json::json!({ "repo": "org/model" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = job["id"].as_u64().unwrap();
+    let mut last = serde_json::Value::Null;
+    for _ in 0..100 {
+        last = client()
+            .get(format!("{base}/_mirror/jobs/{id}"))
+            .bearer_auth(ADMIN)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if last["status"] != "listing" && last["status"] != "downloading" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(last["status"], "done", "{last}");
+    assert_eq!(last["files_done"], 2);
+    assert!(dir.path().join("blobs").join(hub.sha()).is_file());
+    assert!(dir
+        .path()
+        .join("blobs")
+        .join(git_sha1(CONFIG_JSON))
+        .is_file());
+
+    // A client download afterwards is a pure cache hit.
+    let before = hub.cdn_hits.load(Ordering::SeqCst);
+    let body = client()
+        .get(format!("{base}/org/model/resolve/main/weights.bin"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(body.as_ref(), hub.weights.as_slice());
+    assert_eq!(hub.cdn_hits.load(Ordering::SeqCst), before);
+
+    let cached: serde_json::Value = client()
+        .get(format!("{base}/_mirror/cached"))
+        .bearer_auth(ADMIN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cached["repos"][0]["repo"], "org/model", "{cached}");
+    assert_eq!(cached["repos"][0]["revisions"][0]["files_cached"], 2);
+}
+
+#[tokio::test]
+async fn mcp_tools() {
+    let hub = fake_hub(200_000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |c| {
+        c.admin_token = Some(ADMIN.into());
+        c.access.deny = vec!["evil/*".into()];
+    })
+    .await;
+
+    let init = rpc(&base, serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "0" } }
+    }))
+    .await;
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(init["result"]["serverInfo"]["name"], "hf-mirror");
+    let resp = client()
+        .post(format!("{base}/mcp"))
+        .bearer_auth(ADMIN)
+        .json(&serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 202);
+
+    let list = rpc(
+        &base,
+        serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+    )
+    .await;
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "list_cached",
+            "is_cached",
+            "prefetch",
+            "download_status",
+            "cache_stats",
+            "search_hub"
+        ]
+    );
+
+    let call = |id: u64, name: &str, args: serde_json::Value| {
+        rpc(
+            &base,
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": args } }),
+        )
+    };
+    // Search hides denied repos.
+    let r = call(3, "search_hub", serde_json::json!({ "query": "model" })).await;
+    let ids: Vec<&str> = r["result"]["structuredContent"]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["org/model"]);
+    // Denied repos can't be prefetched.
+    let r = call(4, "prefetch", serde_json::json!({ "repo": "evil/model" })).await;
+    assert_eq!(r["result"]["isError"], true);
+    // Prefetch only the weights, then check.
+    let r = call(
+        5,
+        "prefetch",
+        serde_json::json!({ "repo": "org/model", "include": ["*.bin"] }),
+    )
+    .await;
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let id = r["result"]["structuredContent"]["id"].as_u64().unwrap();
+    for _ in 0..100 {
+        let r = call(6, "download_status", serde_json::json!({ "job_id": id })).await;
+        if r["result"]["structuredContent"]["status"] == "done" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let r = call(7, "is_cached", serde_json::json!({ "repo": "org/model" })).await;
+    let st = &r["result"]["structuredContent"];
+    assert_eq!(st["files_total"], 2, "{st}");
+    assert_eq!(st["files_cached"], 1);
+    assert_eq!(st["fully_cached"], false);
+    let r = call(8, "cache_stats", serde_json::json!({})).await;
+    assert_eq!(r["result"]["structuredContent"]["blobs"], 1);
+    let r = rpc(
+        &base,
+        serde_json::json!({ "jsonrpc": "2.0", "id": 9, "method": "nope" }),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], -32601);
 }
 
 #[tokio::test]

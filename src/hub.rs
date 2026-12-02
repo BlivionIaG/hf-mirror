@@ -217,6 +217,12 @@ fn is_valid_repo_segment(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
+/// A repo id as accepted in URLs: `name` or `org/name`, Hub naming rules.
+pub fn is_valid_repo_id(repo: &str) -> bool {
+    let segs: Vec<&str> = repo.split('/').collect();
+    (1..=2).contains(&segs.len()) && segs.iter().all(|s| is_valid_repo_segment(s))
+}
+
 /// A 40-char lowercase hex string, i.e. a full git commit id.
 pub fn is_commit(rev: &str) -> bool {
     rev.len() == 40 && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))

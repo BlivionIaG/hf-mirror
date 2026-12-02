@@ -39,6 +39,7 @@ Everything works without a config file. Settings come from flags, environment va
 | `--upstream` | `HF_MIRROR_UPSTREAM` | `https://huggingface.co` | |
 | `--hf-token` | `HF_TOKEN` | none | Used for gated/private repos when the client sends no token |
 | `--offline` | `HF_MIRROR_OFFLINE` | `false` | Serve from cache only |
+| `--admin-token` | `HF_MIRROR_ADMIN_TOKEN` | none | Enables the admin API and MCP endpoint (16+ chars) |
 | `--config` | `HF_MIRROR_CONFIG` | none | TOML file: also `revision_ttl_secs`, `max_concurrent_downloads`, `[access]` |
 
 ### Access control (allow/deny lists)
@@ -61,6 +62,28 @@ deny  = ["*/private-*", "spaces/*"]
 The mirror is also **read-only**: uploads, commits, repo creation and settings changes are refused with `405`. Your `HF_TOKEN` is only used for reading repos that pass the rules, never for account endpoints like `whoami`.
 
 > **Note:** the mirror is meant for a trusted home or lab network. Anything it has cached, including gated models fetched with your `HF_TOKEN`, is served to anyone who can reach it. Don't expose it to the internet.
+
+## Prefetch, admin API and MCP
+
+Set an admin token (`HF_MIRROR_ADMIN_TOKEN`, at least 16 characters) to enable a small management API and an [MCP](https://modelcontextprotocol.io) endpoint. Both are off when it isn't set, and every call needs `Authorization: Bearer <token>`.
+
+```bash
+# Download a model into the mirror ahead of time (e.g. overnight), only the files you want
+curl -H "Authorization: Bearer $TOKEN" -X POST http://mirror.lan:8080/_mirror/prefetch \
+     -d '{"repo": "Qwen/Qwen3-32B", "include": ["*.safetensors", "*.json"]}' -H 'content-type: application/json'
+curl -H "Authorization: Bearer $TOKEN" http://mirror.lan:8080/_mirror/jobs            # progress
+curl -H "Authorization: Bearer $TOKEN" "http://mirror.lan:8080/_mirror/repo?repo=Qwen/Qwen3-32B"   # what's cached
+curl -H "Authorization: Bearer $TOKEN" http://mirror.lan:8080/_mirror/cached          # everything cached
+curl -H "Authorization: Bearer $TOKEN" http://mirror.lan:8080/_mirror/stats           # disk + counters
+```
+
+The same operations are available as MCP tools at `POST /mcp` (streamable HTTP): `list_cached`, `is_cached`, `prefetch`, `download_status`, `cache_stats` and `search_hub`. For example, in Claude Code:
+
+```bash
+claude mcp add --transport http hf-mirror http://mirror.lan:8080/mcp --header "Authorization: Bearer $TOKEN"
+```
+
+Then ask things like "is Qwen3-32B in the mirror?" or "prefetch the Q4_K_M GGUF of Llama 3.1 8B tonight". The MCP surface can't read model files, delete anything, change access rules or write to the Hub, and prefetch and search both respect the allow/deny lists.
 
 ## Documentation
 
@@ -99,6 +122,8 @@ Each node is stateless. Mount the same `cache_dir` on all of them (NFS, CephFS, 
 | `/api/*` | Hub API passthrough with JSON response cache |
 | `GET /health` | Liveness |
 | `GET /metrics` | Prometheus counters: cache hits/misses, downloads, upstream bytes, offline fallbacks |
+| `/_mirror/*` | Admin API (prefetch, catalog, stats, search), needs the admin token |
+| `POST /mcp` | MCP endpoint, needs the admin token |
 
 ## Development
 
@@ -108,6 +133,8 @@ cargo clippy --all-targets
 ```
 
 ## Roadmap
+
+- Scheduled prefetch (e.g. only between 1 and 6 AM) and a bandwidth cap.
 
 - Chunk-level XET cache, so `hf_xet` clients can fetch deduplicated chunks from the mirror.
 - Cache size limit / LRU eviction.

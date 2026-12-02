@@ -23,6 +23,9 @@ struct Cli {
     /// Token for gated/private repos, used when a client doesn't send its own.
     #[arg(long, env = "HF_TOKEN", hide_env_values = true)]
     hf_token: Option<String>,
+    /// Enables the admin API (/_mirror/*) and MCP endpoint (/mcp), protected by this token.
+    #[arg(long, env = "HF_MIRROR_ADMIN_TOKEN", hide_env_values = true)]
+    admin_token: Option<String>,
     /// Serve only from cache, never contact upstream.
     #[arg(long, env = "HF_MIRROR_OFFLINE")]
     offline: bool,
@@ -55,6 +58,14 @@ async fn main() -> anyhow::Result<()> {
         config.hf_token = cli.hf_token;
     }
     config.offline |= cli.offline;
+    if cli.admin_token.is_some() {
+        config.admin_token = cli.admin_token;
+    }
+    match &config.admin_token {
+        Some(t) if t.len() < 16 => anyhow::bail!("admin token must be at least 16 characters"),
+        Some(_) => info!("admin API (/_mirror) and MCP (/mcp) enabled"),
+        None => info!("admin API and MCP disabled (set HF_MIRROR_ADMIN_TOKEN to enable)"),
+    }
 
     info!(
         "hf-mirror {} listening on {}, cache {}, upstream {}{}",
