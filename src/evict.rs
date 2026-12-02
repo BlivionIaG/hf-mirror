@@ -5,7 +5,7 @@
 //! deletes complete blobs, least recently used first, until usage is back under 90% of it.
 //!
 //! "Used" is the blob's mtime: the mirror bumps it when it serves or prefetches a blob (at
-//! most once an hour per blob), so it works with `atime=off`. Never deleted:
+//! most every 5 minutes per blob), so it works with `atime=off`. Never deleted:
 //! - blobs pinned by a replication project (including files a running sync just fetched);
 //! - blobs used in the last `GRACE` (a download that just finished, a client mid-request);
 //! - anything with a live `.lock`, and `.part` files of running downloads.
@@ -30,6 +30,7 @@ use crate::server::SharedState;
 const INTERVAL: Duration = Duration::from_secs(60);
 /// Blobs used more recently than this are never evicted.
 pub const GRACE: Duration = Duration::from_secs(10 * 60);
+const _: () = assert!(crate::store::TOUCH_INTERVAL.as_secs() < GRACE.as_secs());
 /// A `.part` nobody has written for this long (and with no live lock) is abandoned.
 const STALE_PART: Duration = Duration::from_secs(24 * 3600);
 /// Eviction frees space down to this fraction of the limit, so it doesn't run constantly.
@@ -121,7 +122,20 @@ pub async fn run(state: &SharedState) -> OpResult {
     }
 
     if before > max {
-        blobs.retain(|b| !pinned.contains_key(&b.name) && !locks.contains(&b.name));
+        blobs.retain(|b| !pinned.contains_key(&b.name));
+        // A lock beside a complete blob is normally a download that just published; one left
+        // by a crashed node is stale and must not keep the blob forever.
+        let mut live_locks = HashSet::new();
+        for name in &locks {
+            if state
+                .store
+                .lease_alive(&dir.join(format!("{name}.lock")))
+                .await
+            {
+                live_locks.insert(name.clone());
+            }
+        }
+        blobs.retain(|b| !live_locks.contains(&b.name));
         blobs.sort_by_key(|b| b.mtime);
         for b in blobs {
             if used <= target {

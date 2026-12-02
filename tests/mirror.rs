@@ -1382,6 +1382,10 @@ async fn eviction_removes_least_recently_used_unpinned_blobs() {
         std::fs::write(&p, vec![0u8; 400]).unwrap();
         age_file(&p, age);
     }
+    // `b` has a lock left behind by a crashed node: stale, so it doesn't protect it.
+    let stale_lock = blobs.join(format!("{}.lock", name('b')));
+    std::fs::write(&stale_lock, "dead-node\n").unwrap();
+    age_file(&stale_lock, 3600);
     // An abandoned partial download, and one in progress.
     std::fs::write(blobs.join(format!("{}.part", name('e'))), vec![0u8; 100]).unwrap();
     age_file(&blobs.join(format!("{}.part", name('e'))), 3 * 86400);

@@ -36,8 +36,10 @@ const TAIL_POLL: Duration = Duration::from_millis(50);
 /// Writer flushes to disk (and becomes visible to readers) at least every this many bytes.
 const WRITE_BATCH: usize = 1 << 20;
 const READ_CHUNK: usize = 256 * 1024;
-/// Minimum time between two "last used" updates of a blob (see `touch_if_old`).
-const TOUCH_INTERVAL: Duration = Duration::from_secs(3600);
+/// Minimum time between two "last used" updates of a blob (see `touch_if_old`). Must stay
+/// below the eviction grace period (`evict::GRACE`) so a blob served recently is never
+/// eligible for eviction.
+pub(crate) const TOUCH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileMeta {
