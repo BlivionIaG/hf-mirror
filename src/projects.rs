@@ -599,20 +599,18 @@ pub async fn delete(state: &SharedState, name: &str) -> OpResult {
     if p.get(name).await.is_none() {
         return Err(not_found(name));
     }
-    if p.running.lock().unwrap().contains_key(name)
-        || state
-            .store
-            .lease_alive(&p.dir(name).join("sync.lock"))
-            .await
-    {
-        return Err(conflict(format!("project '{name}' is syncing")));
-    }
-    tokio::fs::remove_dir_all(p.dir(name))
-        .await
-        .map_err(|e| OpError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: format!("cannot delete project: {e}"),
-        })?;
+    // Hold the sync lease while deleting: a sync about to start (on any node) either got it
+    // first, or finds the definition gone once it gets it.
+    let lease = match state.store.try_lease(&p.dir(name).join("sync.lock")).await {
+        Ok(Some(lease)) if !p.running.lock().unwrap().contains_key(name) => lease,
+        _ => return Err(conflict(format!("project '{name}' is syncing"))),
+    };
+    let removed = tokio::fs::remove_dir_all(p.dir(name)).await;
+    drop(lease);
+    removed.map_err(|e| OpError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: format!("cannot delete project: {e}"),
+    })?;
     info!("project '{name}' deleted");
     Ok(json!({ "deleted": name }))
 }
@@ -658,6 +656,15 @@ async fn start(
                 spec.name
             ))
         })?;
+    // The definition may have been deleted or replaced while we waited for the lease.
+    let spec = match p.get(&spec.name).await {
+        Some((fresh, _)) => fresh,
+        None => {
+            drop(lease);
+            let _ = tokio::fs::remove_dir(&dir).await; // only if empty
+            return Err(not_found(&spec.name));
+        }
+    };
 
     let mut sync_state: SyncState = p.read_json(&spec.name, "state.json").await;
     if let Some((day, _)) = window {
@@ -889,6 +896,25 @@ async fn run_sync(
                  together exceed the quota",
                 spec.name
             );
+        }
+        // Repos that no longer fit (e.g. the quota was lowered) give up their old pins if the
+        // project is still over its quota.
+        if pinned_bytes(&pins) > quota.0 {
+            let over: Vec<String> = run
+                .record
+                .lock()
+                .unwrap()
+                .repos
+                .iter()
+                .zip(&spec.repos)
+                .filter(|(rec, _)| rec.status == "over_quota")
+                .map(|(_, r)| r.key())
+                .collect();
+            for key in over {
+                if pins.repos.remove(&key).is_some() {
+                    warn!("project '{}': unpinned {key}: over quota", spec.name);
+                }
+            }
         }
     }
     write_json(state, &spec.name, "pins.json", &pins).await;
