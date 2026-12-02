@@ -10,3 +10,4 @@ pub mod projects;
 pub mod server;
 pub mod store;
 pub mod usage;
+pub mod xet;

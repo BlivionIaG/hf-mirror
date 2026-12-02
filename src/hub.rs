@@ -2,7 +2,7 @@
 
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum RepoType {
     Model,
     Dataset,
@@ -224,6 +224,38 @@ pub fn api_target(path: &str) -> ApiTarget {
     ApiTarget::Repo(repo_type, repos)
 }
 
+/// `/api/{type}s/{repo}/xet-{read,write}-token/{revision}`: the route `huggingface_hub` uses to
+/// get a token for the XET CAS. Returns (type, repo, raw revision segment(s), is_write).
+/// `None` if the path is something else, or malformed (the caller then treats it as any other
+/// `/api` path, which `api_target` validates).
+pub fn parse_xet_token_path(path: &str) -> Option<(RepoType, String, String, bool)> {
+    let ApiTarget::Repo(repo_type, repos) = api_target(path) else {
+        return None;
+    };
+    let rest = path.strip_prefix("/api/")?.split_once('/')?.1;
+    for repo in repos {
+        let Some(after) = rest.strip_prefix(repo.as_str()) else {
+            continue;
+        };
+        let (write, rev) = if let Some(rev) = after.strip_prefix("/xet-read-token/") {
+            (false, rev)
+        } else if let Some(rev) = after.strip_prefix("/xet-write-token/") {
+            (true, rev)
+        } else if after == "/xet-write-token" {
+            (true, "")
+        } else {
+            continue;
+        };
+        // Branch names may contain encoded slashes (`refs%2Fpr%2F1`), never raw ones.
+        let rev_ok = !rev.contains('/')
+            && decode(rev).is_some_and(|d| !d.is_empty() && d != "." && d != "..");
+        if write || rev_ok {
+            return Some((repo_type, repo, rev.to_string(), write));
+        }
+    }
+    None
+}
+
 fn is_type_prefix(s: &str) -> bool {
     ["models", "datasets", "spaces"]
         .iter()
@@ -283,6 +315,36 @@ pub fn is_commit(rev: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xet_token_paths() {
+        assert_eq!(
+            parse_xet_token_path("/api/models/org/name/xet-read-token/main"),
+            Some((RepoType::Model, "org/name".into(), "main".into(), false))
+        );
+        assert_eq!(
+            parse_xet_token_path("/api/datasets/gpt2/xet-read-token/refs%2Fpr%2F1"),
+            Some((
+                RepoType::Dataset,
+                "gpt2".into(),
+                "refs%2Fpr%2F1".into(),
+                false
+            ))
+        );
+        assert_eq!(
+            parse_xet_token_path("/api/models/org/name/xet-write-token/main").map(|t| t.3),
+            Some(true)
+        );
+        for bad in [
+            "/api/models/org/name/xet-read-token/",
+            "/api/models/org/name/xet-read-token/a/b",
+            "/api/models/org/name/xet-read-token/..",
+            "/api/models/org/../xet-read-token/main",
+            "/api/models/org/name/tree/main",
+        ] {
+            assert_eq!(parse_xet_token_path(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn parses_models_datasets_spaces() {

@@ -34,6 +34,8 @@ use crate::store::{normalize_etag, Download, FileMeta, Store};
 const X_REPO_COMMIT: &str = "x-repo-commit";
 const X_LINKED_ETAG: &str = "x-linked-etag";
 const X_LINKED_SIZE: &str = "x-linked-size";
+const X_XET_HASH: &str = "x-xet-hash";
+const X_XET_REFRESH_ROUTE: &str = "x-xet-refresh-route";
 /// API responses larger than this are streamed through without caching.
 const MAX_CACHED_API_BODY: usize = 32 << 20;
 const DOWNLOAD_ATTEMPTS: usize = 4;
@@ -49,11 +51,13 @@ pub struct AppState {
     /// Client for metadata/API calls: never follows redirects (they're relayed to the client).
     pub(crate) api_client: reqwest::Client,
     /// Client for file downloads: follows the Hub's redirects to its CDN / XET bridge.
-    download_client: reqwest::Client,
-    download_slots: Semaphore,
+    pub(crate) download_client: reqwest::Client,
+    pub(crate) download_slots: Semaphore,
     revisions: Mutex<HashMap<ResolvePath, (FileMeta, Instant)>>,
     pub(crate) jobs: crate::admin::Jobs,
     pub(crate) projects: crate::projects::Projects,
+    /// XET CAS front (`config.xet`).
+    pub(crate) xet: Option<crate::xet::Xet>,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -71,6 +75,7 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         .merge(crate::admin::routes())
         .merge(crate::projects::routes())
         .merge(crate::mcp::routes())
+        .merge(crate::xet::routes())
         .fallback(dispatch)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -93,7 +98,12 @@ impl AppState {
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(120))
             .build()?;
+        let xet = match config.xet {
+            true => Some(crate::xet::Xet::new(&config.cache_dir)?),
+            false => None,
+        };
         Ok(Self {
+            xet,
             store: Store::new(&config.cache_dir)?,
             access: AccessControl::new(&config.access)?,
             hosts: crate::hosts::HostPolicy::new(&config.allowed_hosts),
@@ -192,6 +202,13 @@ async fn dispatch(State(state): State<SharedState>, req: Request) -> Response {
             return resolve(state, req.method().clone(), req.headers().clone(), rp).await;
         }
     }
+    if let Some((repo_type, repo, rev, write)) = hub::parse_xet_token_path(&path) {
+        if !write && req.method() == Method::GET {
+            return crate::xet::token(state, req.headers().clone(), repo_type, repo, rev).await;
+        }
+        // Never proxied: upstream would hand out a CAS token made from the mirror's HF_TOKEN.
+        return read_only();
+    }
     if path.starts_with("/api/") {
         return api(state, req).await;
     }
@@ -245,6 +262,14 @@ async fn resolve(
         .header(X_LINKED_ETAG, hv(&format!("\"{}\"", meta.etag)));
     if let Some(size) = meta.size {
         builder = builder.header(X_LINKED_SIZE, size);
+    }
+    // XET-aware clients then fetch the file chunk by chunk from the mirror's CAS endpoints.
+    if let (Some(_), Some(xet_hash)) = (&state.xet, &meta.xet_hash) {
+        let route =
+            crate::xet::refresh_route(&state, &headers, rp.repo_type, &rp.repo, &meta.commit);
+        builder = builder
+            .header(X_XET_HASH, hv(xet_hash))
+            .header(X_XET_REFRESH_ROUTE, hv(&route));
     }
 
     if method == Method::HEAD {
@@ -426,7 +451,16 @@ async fn file_meta(
             size: size_header.and_then(|v| v.to_str().ok()?.parse().ok()),
             file: rp.file.clone(),
             scope: scope.clone(),
+            xet_hash: h
+                .get(X_XET_HASH)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_ascii_lowercase)
+                .filter(|x| crate::xet::is_hash(x)),
         };
+        if let (Some(xet), Some(file)) = (&state.xet, &meta.xet_hash) {
+            xet.bind(rp.repo_type, &rp.repo, scope.as_deref(), file)
+                .await;
+        }
         // A scoped (own-token) answer goes to that token's own ref: it must not move what
         // everyone else relies on, e.g. to a commit only that token can see.
         state
@@ -563,7 +597,7 @@ async fn download(
     dl.abandon();
 }
 
-fn counted(
+pub(crate) fn counted(
     state: &SharedState,
     resp: reqwest::Response,
     limit: &Option<Arc<RateLimit>>,
@@ -653,14 +687,10 @@ async fn api(state: SharedState, req: Request) -> Response {
     // The mirror is read-only: no uploads, commits, repo creation, settings changes...
     // (they would run with the mirror's token, on behalf of whoever can reach it).
     // `paths-info` is a read that happens to use POST.
-    let read_only = matches!(*req.method(), Method::GET | Method::HEAD)
+    let is_read = matches!(*req.method(), Method::GET | Method::HEAD)
         || (req.method() == Method::POST && repo_scoped && path.contains("/paths-info/"));
-    if !read_only {
-        return error(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "MirrorReadOnly",
-            "This mirror is read-only; send writes to the Hub directly",
-        );
+    if !is_read {
+        return read_only();
     }
     let path_and_query = req
         .uri()
@@ -739,6 +769,14 @@ async fn api(state: SharedState, req: Request) -> Response {
     if cacheable && status.is_success() && ctype.contains("json") && small {
         return match resp.bytes().await {
             Ok(body) => {
+                let body = match state.xet {
+                    None => strip_xet_hashes(body),
+                    Some(_) => body,
+                };
+                // The body may have changed size; let hyper set the length.
+                if let Some(h) = builder.headers_mut() {
+                    h.remove(header::CONTENT_LENGTH);
+                }
                 state.store.write_api(&cache_key, &ctype, &body).await;
                 builder.body(Body::from(body)).unwrap_or_else(internal)
             }
@@ -748,6 +786,39 @@ async fn api(state: SharedState, req: Request) -> Response {
     builder
         .body(Body::from_stream(resp.bytes_stream()))
         .unwrap_or_else(internal)
+}
+
+fn read_only() -> Response {
+    error(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "MirrorReadOnly",
+        "This mirror is read-only; send writes to the Hub directly",
+    )
+}
+
+/// With XET off, file listings must not advertise XET hashes: `huggingface_hub` would skip the
+/// `HEAD` and go straight to XET. Removes every `xetHash` key.
+fn strip_xet_hashes(body: bytes::Bytes) -> bytes::Bytes {
+    fn strip(v: &mut serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Object(map) => {
+                let mut changed = map.remove("xetHash").is_some();
+                for child in map.values_mut() {
+                    changed |= strip(child);
+                }
+                changed
+            }
+            serde_json::Value::Array(items) => items.iter_mut().fold(false, |c, i| strip(i) | c),
+            _ => false,
+        }
+    }
+    let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return body;
+    };
+    if !strip(&mut v) {
+        return body;
+    }
+    serde_json::to_vec(&v).map(Into::into).unwrap_or(body)
 }
 
 async fn cached_api(state: &SharedState, key: &str) -> Response {

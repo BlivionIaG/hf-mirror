@@ -13,6 +13,11 @@ pub struct Metrics {
     pub access_denied: AtomicU64,
     pub evicted_blobs: AtomicU64,
     pub evicted_bytes: AtomicU64,
+    pub xet_reconstructions: AtomicU64,
+    pub xet_range_hits: AtomicU64,
+    pub xet_range_misses: AtomicU64,
+    pub xet_files_verified: AtomicU64,
+    pub xet_verify_failures: AtomicU64,
 }
 
 impl Metrics {
@@ -66,6 +71,31 @@ impl Metrics {
                 "hfmirror_evicted_bytes_total",
                 "Bytes freed by eviction",
                 &self.evicted_bytes,
+            ),
+            (
+                "hfmirror_xet_reconstructions_total",
+                "XET file reconstructions served to hf_xet clients",
+                &self.xet_reconstructions,
+            ),
+            (
+                "hfmirror_xet_range_hits_total",
+                "XET xorb range requests served from the chunk cache",
+                &self.xet_range_hits,
+            ),
+            (
+                "hfmirror_xet_range_misses_total",
+                "XET xorb range requests that needed an upstream download",
+                &self.xet_range_misses,
+            ),
+            (
+                "hfmirror_xet_files_verified_total",
+                "XET files whose cached chunks were checked against the file hash",
+                &self.xet_files_verified,
+            ),
+            (
+                "hfmirror_xet_verify_failures_total",
+                "XET files whose cached chunks did not match the file hash (ranges dropped)",
+                &self.xet_verify_failures,
             ),
         ];
         let mut out = String::new();

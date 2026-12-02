@@ -1,6 +1,7 @@
 # All settings are optional; these are the defaults.
 # CLI flags / env vars (HF_MIRROR_LISTEN, HF_MIRROR_CACHE_DIR, HF_MIRROR_UPSTREAM,
-# HF_TOKEN, HF_MIRROR_OFFLINE, HF_MIRROR_ALLOWED_HOSTS) override this file.
+# HF_TOKEN, HF_MIRROR_OFFLINE, HF_MIRROR_ALLOWED_HOSTS, HF_MIRROR_XET,
+# HF_MIRROR_PUBLIC_URL) override this file.
 
 listen = "0.0.0.0:8080"
 cache_dir = "/var/lib/hf-mirror"
@@ -35,6 +36,17 @@ max_concurrent_downloads = 8
 # web pages. "*.example.com" matches subdomains; "*" disables the check.
 allowed_hosts = []
 # allowed_hosts = ["hf.example.com", "*.my-tailnet.ts.net"]
+
+# Chunk-level XET cache: hf_xet clients fetch deduplicated chunks from the
+# mirror (which acts as their XET storage server) instead of whole files.
+# Files sharing chunks (new revisions, fine-tunes) only download what changed.
+# Off: everything is served as whole files over plain HTTP.
+xet = false
+
+# URL clients use to reach the mirror, used to build the XET URLs handed to
+# them. Default: http:// + the Host header of the request. Set it when a TLS
+# reverse proxy sits in front of the mirror.
+# public_url = "https://hf.example.com"
 
 [access]
 # Glob patterns on repo ids (`*` = anything). Case-insensitive, like the Hub.

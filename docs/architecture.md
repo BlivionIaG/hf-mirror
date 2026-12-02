@@ -37,6 +37,7 @@ flowchart LR
 | `src/usage.rs` | Disk usage: filesystem free space, cache vs limit, size per repo and per project |
 | `src/evict.rs` | Cache size limit: LRU eviction of unpinned blobs |
 | `src/projects.rs` | Replication projects: definitions, quota, daily schedule, bandwidth limit, sync runs and pins |
+| `src/xet.rs` | XET chunk cache: token route, CAS endpoints (reconstructions, xorb ranges), sealed tokens, chunk parsing, XET hashing and verification |
 
 ## Cache layout
 
@@ -56,6 +57,13 @@ cache_dir/
     ├── state.json          # last run, last scheduled window
     ├── pins.json           # blobs pinned by the last sync of each repo
     └── sync.lock           # held by the node running a sync (lease)
+└── xet/                   # only used with xet = true, see "XET chunk cache"
+    ├── secret             # key sealing tokens and fetch URLs (shared by all nodes)
+    ├── xorbs/ab/ab12…/0-250            # chunks [0, 250) of xorb ab12…, as served by the CAS
+    ├── xorbs/ab/ab12…/0-250.hashes     # per chunk: hash, size, serialized size
+    ├── xorbs/ab/ab12…/0-250.verified   # chunks matched a file's XET hash
+    ├── recon/e6/e68b….json             # reconstruction of a file, without URLs
+    └── bind/models--org--name/shared/e68b…   # this repo contains that XET file
 ```
 
 - **Blobs are content-addressed**, so the same file in two repos, or in two revisions of one repo, is stored once. They are only ever created by an atomic `rename` from a verified `.part`, so whatever is in `blobs/` is complete and correct.
@@ -157,6 +165,7 @@ flowchart LR
 - **Before the cache:** the check runs before any lookup in memory or on disk, so changing the rules takes effect immediately for already-cached repos (after a restart, since config is read at startup).
 - **Read-only:** `/api` only accepts `GET`/`HEAD`, plus `POST …/paths-info/…`, which is a read. A home client can never use the mirror (and its token) to push, delete or create repos.
 - **Token lending:** the configured `HF_TOKEN` is attached only to file downloads and repo-scoped `/api` reads that passed the check. Global endpoints (`/api/whoami-v2`, …) only ever see the client's own token.
+- **XET tokens:** `xet-read-token` / `xet-write-token` are never proxied: upstream would answer with a CAS token made from `HF_TOKEN`. Write tokens are refused; read tokens are issued by the mirror itself (with `xet = true`), with upstream's token sealed inside.
 - **Private metadata:** file metadata learned with a client's *own* token is stored with a `scope` (hash of that token), in a per-token copy (`<commit>/scoped/<scope>/`, plus that token's own branch refs under `meta/refs-scoped/<scope>/`), and only reused for that token: another client goes back to upstream with its own credentials, by branch or by pinned commit, online or offline. Metadata learned anonymously or with the mirror's token is shared (every LAN client gets the mirror's token anyway). Blobs stay content-addressed and shared.
 - **Host check:** every request must be addressed to an IP, `localhost`, a single-label or private-use name, or an `allowed_hosts` entry. This blocks DNS rebinding, where a web page in a LAN browser would otherwise read private repos through the mirror's token.
 - **Admin pagination:** `Link: rel="next"` URLs from upstream are only followed on the upstream origin (they carry the mirror's token), and listed file paths with `..`/empty segments are skipped.
@@ -164,14 +173,46 @@ flowchart LR
 
 ## XET handling
 
-Most Hub repos now store large files in XET (content-defined chunks grouped into "xorbs"). For such a file, the Hub's resolve response carries `X-Xet-Hash` and `Link: <…xet-read-token…>; rel="xet-auth"` headers. If `hf_xet` is installed and sees them, the client fetches chunks directly from the XET CAS service, which would bypass the mirror entirely.
+Most Hub repos now store large files in XET: files are cut into content-defined chunks (~64 KB), and chunks are packed, compressed, into "xorbs" (up to 64 MB) shared by every file that contains them. For such a file, the Hub's resolve response carries `X-Xet-Hash` and a token route (`Link: <…xet-read-token…>; rel="xet-auth"`). If `hf_xet` is installed and sees them, the client gets a token, asks the XET CAS for the file's *reconstruction* (which chunk ranges of which xorbs, in order, with a presigned URL for each) and downloads those ranges.
 
-The mirror handles this in two ways:
+The mirror never relays upstream's XET headers or tokens, from resolve or from `/api` (a token would be made from the mirror's `HF_TOKEN`, and the client would then bypass the mirror). What happens instead depends on `xet`:
 
-1. **Client side:** it never forwards `X-Xet-*` or `Link` headers, from resolve or from `/api`. `huggingface_hub` then treats the file as a normal HTTP download and GETs it from the mirror. No client configuration is needed.
-2. **Upstream side:** the mirror downloads XET-backed files through the Hub's XET bridge. The resolve URL redirects there, and the bridge reassembles the file and serves it over plain HTTP with Range support. The etag is still the file's sha256, so verification works the same as for LFS.
+- **`xet = false` (default): whole files.** `huggingface_hub` treats the file as a normal HTTP download and GETs it from the mirror. `xetHash` is removed from API file listings too, because recent `huggingface_hub` versions use them to skip the HEAD. Upstream, the mirror downloads the file through the Hub's XET bridge (the resolve URL redirects there and serves the reassembled file over plain HTTP). The etag is still the file's sha256, so verification works as for LFS.
+- **`xet = true`: chunk-level XET cache.** The mirror plays the XET CAS server for `hf_xet` clients, below.
 
-This gives whole-file caching: every machine downloads from the mirror, and the mirror downloads each file once. What it doesn't do yet is chunk-level dedup *between* similar files (for example two fine-tunes sharing most of their weights). That would need the mirror to act as a XET CAS proxy (cache `/reconstruction` responses and xorb ranges, and rewrite `X-Xet-Cas-Url` to itself). It's on the roadmap and fits the current layout as an extra `xorbs/` directory.
+## XET chunk cache
+
+```mermaid
+sequenceDiagram
+    participant C as hf_xet client
+    participant M as hf-mirror
+    participant H as Hub + XET CAS
+    C->>M: HEAD resolve
+    M->>H: HEAD resolve
+    M-->>C: X-Xet-Hash + X-Xet-Refresh-Route (mirror)
+    C->>M: GET /api/…/xet-read-token/{rev}
+    M->>H: same, with the client's or the mirror's token
+    M-->>C: casUrl = mirror/_xet, mirror token (upstream token sealed inside)
+    C->>M: GET /_xet/v1/reconstructions/{file}
+    M->>H: reconstruction (upstream token)
+    M-->>C: same terms, each fetch URL rewritten to mirror/_xet/fetch/{xorb}/{chunks}?c=…
+    C->>M: GET /_xet/fetch/… (Range)
+    alt range cached
+        M-->>C: from xet/xorbs/
+    else miss
+        M->>H: presigned URL (once, whichever node / client)
+        M-->>C: streamed while it lands
+    end
+```
+
+- **Tokens and URLs are sealed.** The token given to the client and the `c=` capability in each fetch URL are XChaCha20-Poly1305 ciphertexts made with the key in `xet/secret` (created on first start, shared by nodes using the same `cache_dir`). They carry the repo, the token scope, an expiry, and the upstream CAS token or presigned URL. Clients can't read or alter them, so the mirror only ever fetches URLs upstream gave it, and the mirror's `HF_TOKEN` never leaks. Allow/deny rules are checked again on every reconstruction and fetch. An expired fetch URL gets a 403, which makes `hf_xet` ask for a fresh reconstruction.
+- **Cache unit: a xorb chunk range.** `xet/xorbs/<xx>/<xorb>/<start>-<end>` holds chunks `[start, end)` of a xorb exactly as upstream serves them (compressed). A request for chunks `[a, b)` is served from any cached ranges of that xorb that together cover it, so a file sharing chunks with an already cached one only downloads what's new. Downloads reuse the blob machinery: a `.lock` lease, a `.part` that other requests (on any node) stream from, resume after errors.
+- **Integrity.** Before a range is published, every chunk is parsed and decompressed (LZ4 / byte-grouped LZ4) and must match its declared size and the expected chunk count; each chunk's hash goes to `<range>.hashes`. Chunk hashes can only be checked as a whole: once every chunk of a file is in the cache, the mirror recomputes the file's XET hash (the Merkle tree over its chunk hashes) and compares it to the hash the client asked for. On a match the ranges get a `.verified` marker; on a mismatch the unverified ranges are deleted. An unverified range (for example one only fetched by a client reading part of a file) is reused for 6 h, then fetched again.
+- **Offline and upstream down.** Each reconstruction is stored without its URLs (`xet/recon/`), and `xet/bind/<repo>/<scope>/<file>` records which repo, for which token scope, contains which file (learned from upstream's answers). When upstream can't be reached, the token route still issues a short-lived token, and a reconstruction is served from the cache only to a caller whose repo is known to hold that file. Ranged reconstruction requests are cut locally at chunk boundaries, the way the CAS does it.
+- **Protocol coverage.** Read-only: reconstructions (`v1` and `v2`, with `Range`) and range fetches. Uploads, shard and global-dedup queries are not served, and `xet-write-token` is refused like every other write. The mirror asks upstream for `v1` reconstructions.
+- **Eviction (not implemented yet).** A range with its `.hashes`/`.verified` siblings is the unit: deleting one only means the next request downloads it again. `xet/recon/` and `xet/bind/` are small and can be kept.
+
+Plain HTTP clients (no `hf_xet`) keep using the whole-file path, and the two caches are separate: a file in `blobs/` isn't reused for XET clients, and cached chunks aren't used to rebuild a file for HTTP clients.
 
 ## Integrity
 

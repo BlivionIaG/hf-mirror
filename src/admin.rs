@@ -643,6 +643,7 @@ pub async fn stats(state: &SharedState) -> OpResult {
         .await
         .ok()
         .flatten();
+    let (xet_ranges, xet_bytes) = crate::xet::stats(state.store.root()).await;
     let m = &state.metrics;
     let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
     Ok(json!({
@@ -650,6 +651,9 @@ pub async fn stats(state: &SharedState) -> OpResult {
         "blobs": blobs,
         "blob_bytes": bytes,
         "downloads_in_progress": partial,
+        "xet_enabled": state.xet.is_some(),
+        "xet_ranges": xet_ranges,
+        "xet_bytes": xet_bytes,
         "offline": state.config.offline,
         "counters": {
             "cache_hits": load(&m.cache_hits),
@@ -661,6 +665,11 @@ pub async fn stats(state: &SharedState) -> OpResult {
             "access_denied": load(&m.access_denied),
             "evicted_blobs": load(&m.evicted_blobs),
             "evicted_bytes": load(&m.evicted_bytes),
+            "xet_reconstructions": load(&m.xet_reconstructions),
+            "xet_range_hits": load(&m.xet_range_hits),
+            "xet_range_misses": load(&m.xet_range_misses),
+            "xet_files_verified": load(&m.xet_files_verified),
+            "xet_verify_failures": load(&m.xet_verify_failures),
         },
         "eviction": crate::evict::status(state).await,
         "filesystem": space
