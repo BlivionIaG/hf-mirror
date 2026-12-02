@@ -123,10 +123,13 @@ fn scan(root: &Path) -> Scan {
                 }
             }
         }
-        repos.insert(
-            format!("{t}:{}", repo.to_lowercase()),
-            (t, repo, etags, commits.len()),
-        );
+        // The Hub is case-insensitive: `Org/Model` and `org/model` are one repo, possibly
+        // cached under two directories. Merge them.
+        let entry = repos
+            .entry(format!("{t}:{}", repo.to_lowercase()))
+            .or_insert_with(|| (t, repo, HashSet::new(), 0));
+        entry.2.extend(etags);
+        entry.3 += commits.len();
     }
     Scan {
         blobs,

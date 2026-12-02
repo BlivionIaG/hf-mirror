@@ -1518,12 +1518,30 @@ async fn disk_usage_reports_free_space_and_size_per_repo() {
     // A blob no metadata refers to.
     std::fs::write(dir.path().join("blobs").join("f".repeat(64)), vec![0u8; 7]).unwrap();
 
+    // Same repo cached under another capitalization: merged, files counted once.
+    let meta = dir.path().join("meta/files");
+    let src = meta.join("models--org--model").join(COMMIT);
+    let dst = meta.join("models--ORG--Model").join(COMMIT);
+    std::fs::create_dir_all(&dst).unwrap();
+    for e in std::fs::read_dir(&src).unwrap().flatten() {
+        if e.path().is_file() {
+            std::fs::copy(e.path(), dst.join(e.file_name())).unwrap();
+        }
+    }
+
     let (status, u) = admin_json(reqwest::Method::GET, format!("{base}/_mirror/usage"), None).await;
     assert_eq!(status, 200, "{u}");
     let total = (hub.weights.len() + CONFIG_JSON.len()) as u64;
-    assert_eq!(u["repos"][0]["repo"], "org/model", "{u}");
+    assert!(
+        u["repos"][0]["repo"]
+            .as_str()
+            .unwrap()
+            .eq_ignore_ascii_case("org/model"),
+        "{u}"
+    );
     assert_eq!(u["repos"][0]["bytes"], total);
     assert_eq!(u["repos"][0]["files"], 2);
+    assert_eq!(u["repos_total"], 1, "{u}");
     assert_eq!(u["repos"][0]["evictable_bytes"], total);
     assert_eq!(u["cache"]["used_bytes"], total + 7);
     assert_eq!(u["cache"]["unattributed_bytes"], 7);
