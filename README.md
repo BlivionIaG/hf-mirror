@@ -19,8 +19,13 @@ A small, single-binary cache for the Hugging Face Hub. Point every machine on yo
 ## Quick start
 
 ```bash
-# Docker (cache in ./hf-cache, or set HF_MIRROR_DATA=/tank/hf-mirror for a ZFS dataset)
+# Docker: ghcr.io/blivioniag/hf-mirror (distroless, ~5 MB, amd64 + arm64)
+# Cache in ./hf-cache, or set HF_MIRROR_DATA=/tank/hf-mirror for a ZFS dataset.
+mkdir -p hf-cache && sudo chown 10001:10001 hf-cache   # the container runs as uid 10001
 docker compose -f docker/docker-compose.yml up -d
+
+# Or without compose
+docker run -d -p 8080:8080 -v /tank/hf-mirror:/var/lib/hf-mirror ghcr.io/blivioniag/hf-mirror:latest
 
 # Or from source
 cargo run --release -- --cache-dir ./hf-cache --listen 0.0.0.0:8080
