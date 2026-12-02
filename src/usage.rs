@@ -3,7 +3,8 @@
 //! Everything is computed from disk on request (`GET /_mirror/usage`, MCP `disk_usage`):
 //! a scan of `blobs/` for sizes and last-used times, and of `meta/files/` to know which
 //! repo each blob belongs to. A file shared by several repos (or revisions) is stored once
-//! and counted once per repo; `cache.blob_bytes` is the real total.
+//! and counted once per repo; `cache.blob_bytes` is the real total. The XET chunk cache
+//! (`cache.xet_bytes`) is shared by every repo, so it is not split per repo.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -172,9 +173,10 @@ pub async fn disk_usage(state: &SharedState, limit: usize, repo: Option<&str>) -
                 message: e.to_string(),
             })?;
     let pinned = state.projects.pinned().await;
+    let (xet_ranges, xet_bytes) = crate::xet::stats(&root).await;
 
     let blob_bytes: u64 = scan.blobs.values().map(|b| b.size).sum();
-    let used = blob_bytes + scan.partial_bytes;
+    let used = blob_bytes + scan.partial_bytes + xet_bytes;
     let pinned_bytes: u64 = scan
         .blobs
         .iter()
@@ -270,7 +272,9 @@ pub async fn disk_usage(state: &SharedState, limit: usize, repo: Option<&str>) -
             "max_cache_size": max,
             "remaining_bytes": remaining,
             "pinned_bytes": pinned_bytes,
-            "evictable_bytes": blob_bytes - pinned_bytes,
+            "evictable_bytes": blob_bytes - pinned_bytes + xet_bytes,
+            "xet_ranges": xet_ranges,
+            "xet_bytes": xet_bytes,
             "unattributed_bytes": unattributed,
         },
         "projects": projects,

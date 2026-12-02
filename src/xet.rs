@@ -454,6 +454,19 @@ async fn remove_segment(path: &Path) {
     }
 }
 
+/// Whether `name` is a cached range file (`<start>-<end>`).
+pub(crate) fn is_range_name(name: &str) -> bool {
+    parse_range_name(name).is_some()
+}
+
+/// Delete a cached range for eviction: the chunks first (so it can't be found any more),
+/// then its `.hashes` and `.verified`.
+pub(crate) async fn remove_range(path: &Path) -> std::io::Result<()> {
+    tokio::fs::remove_file(path).await?;
+    remove_segment(path).await;
+    Ok(())
+}
+
 fn parse_range_name(name: &str) -> Option<ChunkRange> {
     let (a, b) = name.split_once('-')?;
     let all_digits =
@@ -1440,7 +1453,7 @@ pub async fn verify_file(state: &SharedState, file: &str) {
     }
 }
 
-/// Size of the XET chunk cache: (ranges, bytes).
+/// Size of the XET chunk cache: (ranges, bytes including their `.hashes`/`.verified`).
 pub async fn stats(cache_dir: &Path) -> (u64, u64) {
     let root = cache_dir.join("xet/xorbs");
     tokio::task::spawn_blocking(move || {
@@ -1463,7 +1476,10 @@ pub async fn stats(cache_dir: &Path) -> (u64, u64) {
                         .to_string();
                     if parse_range_name(&name).is_some() {
                         count += 1;
-                        bytes += f.metadata().map(|m| m.len()).unwrap_or(0);
+                        // With its `.hashes`/`.verified`: what evicting it would free.
+                        for p in [f.clone(), hashes_path(&f), verified_path(&f)] {
+                            bytes += p.metadata().map(|m| m.len()).unwrap_or(0);
+                        }
                     }
                 }
             }

@@ -1,8 +1,10 @@
-//! Cache size limit: least-recently-used eviction of unpinned blobs.
+//! Cache size limit: least-recently-used eviction of unpinned blobs and XET chunk ranges.
 //!
 //! When `max_cache_size` is set, a background task (every node, one at a time thanks to a
-//! lease on `meta/evict.lock`) checks the size of `blobs/` every minute. Over the limit, it
-//! deletes complete blobs, least recently used first, until usage is back under 90% of it.
+//! lease on `meta/evict.lock`) checks the size of `blobs/` and `xet/xorbs/` every minute. Over
+//! the limit, it deletes complete blobs and XET ranges (a range with its `.hashes` and
+//! `.verified` siblings), least recently used first, until usage is back under 90% of it.
+//! `xet/recon`, `xet/bind` and `xet/secret` are small and never touched.
 //!
 //! "Used" is the blob's mtime: the mirror bumps it when it serves or prefetches a blob (at
 //! most every 5 minutes per blob), so it works with `atime=off`. Never deleted:
@@ -15,7 +17,7 @@
 //! Deleting a blob only removes the bytes: its metadata stays, so the next request for that
 //! file downloads it again. A reader that already has the file open keeps reading it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
@@ -36,30 +38,92 @@ const STALE_PART: Duration = Duration::from_secs(24 * 3600);
 /// Eviction frees space down to this fraction of the limit, so it doesn't run constantly.
 const LOW_WATERMARK: f64 = 0.9;
 
+/// A complete object (or, in `parts`, a partial download) eviction may delete.
 struct Entry {
-    name: String,
+    /// The object's path (for a part file: without `.part`). Its lock is `<path>.lock`.
+    path: PathBuf,
+    /// Blob etag (what projects pin); `None` for an XET range.
+    etag: Option<String>,
+    /// Bytes freed by deleting it (an XET range counts its `.hashes`/`.verified` too).
     size: u64,
     mtime: SystemTime,
 }
 
-/// What's in `blobs/`: complete blobs and part files.
-fn scan(dir: &Path) -> (Vec<Entry>, Vec<Entry>) {
-    let (mut blobs, mut parts) = (Vec::new(), Vec::new());
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        let Ok(m) = e.metadata() else { continue };
-        let entry = |name: &str| Entry {
-            name: name.to_string(),
-            size: m.len(),
-            mtime: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-        };
+fn sibling(path: &Path, ext: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(ext);
+    PathBuf::from(s)
+}
+
+fn files(dir: &Path) -> Vec<(String, PathBuf, std::fs::Metadata)> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            Some((e.file_name().to_string_lossy().to_string(), e.path(), m))
+        })
+        .collect()
+}
+
+/// Complete objects and part files in `blobs/` and `xet/xorbs/<xx>/<xorb>/`.
+fn scan(root: &Path) -> (Vec<Entry>, Vec<Entry>) {
+    let (mut objects, mut parts) = (Vec::new(), Vec::new());
+    let mtime = |m: &std::fs::Metadata| m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    for (name, path, m) in files(&root.join("blobs")) {
         if let Some(base) = name.strip_suffix(".part") {
-            parts.push(entry(base));
+            parts.push(Entry {
+                path: root.join("blobs").join(base),
+                etag: None,
+                size: m.len(),
+                mtime: mtime(&m),
+            });
         } else if !name.contains('.') && m.is_file() {
-            blobs.push(entry(&name));
+            objects.push(Entry {
+                path,
+                etag: Some(name),
+                size: m.len(),
+                mtime: mtime(&m),
+            });
         }
     }
-    (blobs, parts)
+    for (_, prefix, _) in files(&root.join("xet/xorbs")) {
+        for (_, xorb, m) in files(&prefix) {
+            if !m.is_dir() {
+                continue;
+            }
+            let entries = files(&xorb);
+            let size_of = |n: &str| {
+                entries
+                    .iter()
+                    .find(|(name, _, _)| name == n)
+                    .map_or(0, |(_, _, m)| m.len())
+            };
+            for (name, path, m) in &entries {
+                if let Some(base) = name.strip_suffix(".part") {
+                    if crate::xet::is_range_name(base) {
+                        parts.push(Entry {
+                            path: xorb.join(base),
+                            etag: None,
+                            size: m.len(),
+                            mtime: mtime(m),
+                        });
+                    }
+                } else if crate::xet::is_range_name(name) && m.is_file() {
+                    objects.push(Entry {
+                        path: path.clone(),
+                        etag: None,
+                        size: m.len()
+                            + size_of(&format!("{name}.hashes"))
+                            + size_of(&format!("{name}.verified")),
+                        mtime: mtime(m),
+                    });
+                }
+            }
+        }
+    }
+    (objects, parts)
 }
 
 fn age(t: SystemTime) -> Duration {
@@ -85,9 +149,8 @@ pub async fn run(state: &SharedState) -> OpResult {
             message: "eviction is running on another node".into(),
         })?;
 
-    let dir = state.store.root().join("blobs");
-    let scan_dir = dir.clone();
-    let (mut blobs, parts) = tokio::task::spawn_blocking(move || scan(&scan_dir))
+    let root = state.store.root().to_path_buf();
+    let (mut blobs, parts) = tokio::task::spawn_blocking(move || scan(&root))
         .await
         .unwrap_or_default();
     let mut used: u64 = blobs.iter().chain(&parts).map(|e| e.size).sum();
@@ -99,8 +162,8 @@ pub async fn run(state: &SharedState) -> OpResult {
     if before > max {
         // Abandoned partial downloads first.
         for p in &parts {
-            let base = dir.join(&p.name);
-            let lock = dir.join(format!("{}.lock", p.name));
+            let base = &p.path;
+            let lock = sibling(base, ".lock");
             if age(p.mtime) <= STALE_PART {
                 continue;
             }
@@ -109,7 +172,7 @@ pub async fn run(state: &SharedState) -> OpResult {
             let Ok(Some(_lock)) = state.store.try_lease(&lock).await else {
                 continue;
             };
-            let part = dir.join(format!("{}.part", p.name));
+            let part = sibling(base, ".part");
             let still_stale = tokio::fs::metadata(&part)
                 .await
                 .and_then(|m| m.modified())
@@ -127,32 +190,29 @@ pub async fn run(state: &SharedState) -> OpResult {
     }
 
     let pinned = state.projects.pinned().await;
+    let is_pinned = |e: &Entry| e.etag.as_ref().is_some_and(|t| pinned.contains_key(t));
     for b in &blobs {
-        if pinned.contains_key(&b.name) {
+        if is_pinned(b) {
             pinned_bytes += b.size;
         }
     }
 
     if before > max {
-        blobs.retain(|b| !pinned.contains_key(&b.name));
+        blobs.retain(|b| !is_pinned(b));
         blobs.sort_by_key(|b| b.mtime);
         for b in blobs {
             if used <= target {
                 break;
             }
-            let path = dir.join(&b.name);
+            let path = &b.path;
             // Hold the blob's lock while checking and deleting: a download that just published
             // still holds it (a crashed node's stale lock is taken over), and a prefetch or
             // project sync takes it to record a hit, so neither sees the blob vanish.
-            let Ok(Some(_lock)) = state
-                .store
-                .try_lease(&dir.join(format!("{}.lock", b.name)))
-                .await
-            else {
+            let Ok(Some(_lock)) = state.store.try_lease(&sibling(path, ".lock")).await else {
                 continue;
             };
             // Re-check right before deleting: it may have been used since the scan.
-            let mtime = match tokio::fs::metadata(&path).await.and_then(|m| m.modified()) {
+            let mtime = match tokio::fs::metadata(path).await.and_then(|m| m.modified()) {
                 Ok(t) => t,
                 Err(_) => continue,
             };
@@ -162,7 +222,11 @@ pub async fn run(state: &SharedState) -> OpResult {
                 kept_recent += 1;
                 continue;
             }
-            match tokio::fs::remove_file(&path).await {
+            let removed = match b.etag {
+                Some(_) => tokio::fs::remove_file(path).await,
+                None => crate::xet::remove_range(path).await,
+            };
+            match removed {
                 Ok(()) => {
                     used = used.saturating_sub(b.size);
                     freed += b.size;
@@ -177,7 +241,10 @@ pub async fn run(state: &SharedState) -> OpResult {
             }
         }
         if evicted > 0 {
-            info!("evicted {evicted} blobs ({freed} bytes): cache now {used} of {max} bytes");
+            info!(
+                "evicted {evicted} blobs and XET ranges ({freed} bytes): cache now {used} of \
+                 {max} bytes"
+            );
         }
         if used > max {
             warn!(

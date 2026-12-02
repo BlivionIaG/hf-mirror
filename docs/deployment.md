@@ -128,7 +128,7 @@ openssl rand -hex 24      # put it in HF_MIRROR_ADMIN_TOKEN
 | `hfmirror_upstream_bytes_total` | Bytes pulled from Hugging Face (your cap) |
 | `hfmirror_offline_fallbacks_total` | Answers served from cache because upstream was down |
 | `hfmirror_access_denied_total` | Requests blocked by allow/deny lists |
-| `hfmirror_evicted_blobs_total` / `_bytes_total` | Files and bytes removed to stay under `max_cache_size` |
+| `hfmirror_evicted_blobs_total` / `_bytes_total` | Files and XET chunk ranges, and bytes, removed to stay under `max_cache_size` |
 
 Logs go to stdout. Use `RUST_LOG=hf_mirror=debug` for per-request detail.
 
