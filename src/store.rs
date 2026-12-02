@@ -278,8 +278,11 @@ impl Store {
                 .is_ok_and(|t| {
                     SystemTime::now().duration_since(t).unwrap_or_default() > TOUCH_INTERVAL
                 });
-            if needs_touch {
-                self.hold_blob(&meta.etag).await; // if evicted meanwhile, the open below fails
+            // If evicted meanwhile, the open below fails and we download it again. If the lock
+            // stayed busy (eviction on a slow filesystem), don't open a blob that may be
+            // deleted under us: try again.
+            if needs_touch && !self.hold_blob(&meta.etag).await && self.has_blob(&meta.etag).await {
+                continue;
             }
             if let Ok(file) = tokio::fs::File::open(&blob).await {
                 let m = file.metadata().await.map_err(BlobError::Io)?;
