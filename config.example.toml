@@ -1,6 +1,6 @@
 # All settings are optional; these are the defaults.
 # CLI flags / env vars (HF_MIRROR_LISTEN, HF_MIRROR_CACHE_DIR, HF_MIRROR_UPSTREAM,
-# HF_TOKEN, HF_MIRROR_OFFLINE) override this file.
+# HF_TOKEN, HF_MIRROR_OFFLINE, HF_MIRROR_ALLOWED_HOSTS) override this file.
 
 listen = "0.0.0.0:8080"
 cache_dir = "/var/lib/hf-mirror"
@@ -23,6 +23,13 @@ max_concurrent_downloads = 8
 # Enables the admin API (/_mirror/*) and MCP endpoint (/mcp). Prefer the
 # HF_MIRROR_ADMIN_TOKEN env var. At least 16 characters.
 # admin_token = "change-me-to-a-long-random-string"
+
+# Host names clients use to reach the mirror, besides IP addresses, localhost,
+# single-label names and .lan/.local/.home/.internal/.home.arpa/.localdomain
+# (always accepted). Other names are refused, which blocks DNS rebinding from
+# web pages. "*.example.com" matches subdomains; "*" disables the check.
+allowed_hosts = []
+# allowed_hosts = ["hf.example.com", "*.my-tailnet.ts.net"]
 
 [access]
 # Glob patterns on repo ids (`*` = anything). Case-insensitive, like the Hub.

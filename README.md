@@ -40,6 +40,7 @@ Everything works without a config file. Settings come from flags, environment va
 | `--hf-token` | `HF_TOKEN` | none | Used for gated/private repos when the client sends no token |
 | `--offline` | `HF_MIRROR_OFFLINE` | `false` | Serve from cache only |
 | `--admin-token` | `HF_MIRROR_ADMIN_TOKEN` | none | Enables the admin API and MCP endpoint (16+ chars) |
+| `--allowed-hosts` | `HF_MIRROR_ALLOWED_HOSTS` | none | Extra host names clients use in `HF_ENDPOINT` (comma-separated, `*.example.com` ok) |
 | `--config` | `HF_MIRROR_CONFIG` | none | TOML file: also `revision_ttl_secs`, `max_concurrent_downloads`, `[access]` |
 
 ### Access control (allow/deny lists)
@@ -60,6 +61,8 @@ deny  = ["*/private-*", "spaces/*"]
 - Denials return `403` with `X-Error-Code: RepoNotAllowed`, are logged with the rule that matched, and are counted in `hfmirror_access_denied_total`.
 
 The mirror is also **read-only**: uploads, commits, repo creation and settings changes are refused with `405`. Your `HF_TOKEN` is only used for reading repos that pass the rules, never for account endpoints like `whoami`.
+
+> **Host names:** to stop web pages from reaching the mirror through DNS rebinding, it only answers requests addressed to an IP address, `localhost`, a single-label name (`http://mirror:8080`) or a private-use domain (`.lan`, `.local`, `.home`, `.internal`, `.home.arpa`, `.localdomain`). If your clients use a real DNS name (`hf.example.com`, a Tailscale `*.ts.net` name…), add it with `HF_MIRROR_ALLOWED_HOSTS` (which, like other env vars, replaces `allowed_hosts` from the config file); other names get `421 HostNotAllowed`.
 
 > **Note:** the mirror is meant for a trusted home or lab network. Anything it has cached, including gated models fetched with your `HF_TOKEN`, is served to anyone who can reach it. Don't expose it to the internet.
 

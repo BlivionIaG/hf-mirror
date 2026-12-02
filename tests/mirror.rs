@@ -16,6 +16,8 @@ use hf_mirror::config::Config;
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const CONFIG_JSON: &[u8] = b"{\"model_type\": \"test\"}\n";
+const COMMIT2: &str = "1123456789abcdef0123456789abcdef01234567";
+const SECRET: &[u8] = b"alice's private weights";
 
 #[derive(Default)]
 struct Hub {
@@ -27,6 +29,8 @@ struct Hub {
     corrupt: AtomicBool,
     corrupt_once: AtomicBool,
     slow: AtomicBool,
+    /// The private repo's `main` moved to COMMIT2.
+    private_advanced: AtomicBool,
 }
 
 impl Hub {
@@ -118,6 +122,51 @@ async fn hub_handler(State(hub): State<Arc<Hub>>, req: Request) -> Response {
             .status(status)
             .header("content-length", len)
             .body(Body::from_stream(stream))
+            .unwrap();
+    }
+    // A private repo only the token `alice` can read.
+    if path == "/org/private/resolve/main/secret.bin"
+        || path == format!("/org/private/resolve/{COMMIT}/secret.bin")
+        || path == format!("/org/private/resolve/{COMMIT2}/secret.bin")
+    {
+        let authorized = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .is_some_and(|v| v == "Bearer alice" || v == "Bearer carol");
+        if !authorized {
+            return Response::builder()
+                .status(401)
+                .header("x-error-code", "RepoNotFound")
+                .body(Body::empty())
+                .unwrap();
+        }
+        let body = if req.method() == Method::HEAD {
+            Body::empty()
+        } else {
+            Body::from(SECRET)
+        };
+        let commit = if path.contains(COMMIT2)
+            || (path.contains("/main/") && hub.private_advanced.load(Ordering::SeqCst))
+        {
+            COMMIT2
+        } else {
+            COMMIT
+        };
+        return Response::builder()
+            .header("x-repo-commit", commit)
+            .header("etag", format!("\"{}\"", git_sha1(SECRET)))
+            .header("content-length", SECRET.len())
+            .body(body)
+            .unwrap();
+    }
+    // A file whose etag is no checksum at all.
+    if is_resolve("unverifiable.bin") {
+        hub.cdn_hits.fetch_add(1, Ordering::SeqCst);
+        return Response::builder()
+            .header("x-repo-commit", COMMIT)
+            .header("etag", "\"not-a-hash\"")
+            .header("content-length", 4)
+            .body(Body::from("evil"))
             .unwrap();
     }
     if path.starts_with("/org/model/resolve/main/") {
@@ -591,6 +640,19 @@ async fn access_rules_cannot_be_bypassed() {
         400
     );
     assert_eq!(status("/api/models//org/secret-model").await, 400);
+    // Spellings an upstream proxy could normalize back to a repo path.
+    for p in [
+        "/api//models/org/secret-model",
+        "/api/MODELS/org/secret-model",
+        "/api/Datasets/org/data",
+        "/api/models%2Forg%2Fsecret-model",
+    ] {
+        assert_eq!(status(p).await, 400, "{p}");
+    }
+    // A repo named like an API action is checked under both readings.
+    assert_eq!(status("/api/models/org/tree/main").await, 403);
+    // `x/resolve/resolve/...` is ambiguous (legacy repo `x` or repo `x/resolve`).
+    assert_eq!(status("/org/resolve/resolve/main/x").await, 404);
     // (reqwest normalizes `..` client-side, so this arrives as the denied repo: still blocked;
     // the raw form is covered by hub::tests::api_targets.)
     assert!(matches!(
@@ -946,4 +1008,143 @@ async fn retries_after_a_corrupt_download_and_never_mixes_copies() {
         .unwrap();
     assert_eq!(body.as_ref(), hub.weights.as_slice());
     assert_eq!(hub.cdn_hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn rejects_unknown_host_names() {
+    let hub = fake_hub(1000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |c| {
+        c.hf_token = Some("mirror-secret".into());
+        c.allowed_hosts = vec!["hf.example.com".into()];
+    })
+    .await;
+    let get = |host: &'static str| {
+        let url = format!("{base}/api/models/org/model");
+        async move {
+            client()
+                .get(url)
+                .header(header::HOST, host)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+    // DNS rebinding: a web page served from the attacker's domain, now resolving to the mirror.
+    assert_eq!(get("attacker.example:8080").await, 421);
+    assert_eq!(get("192.168.1.5.nip.io").await, 421);
+    for ok in [
+        "192.168.1.5:8080",
+        "mirror.lan:8080",
+        "mirror",
+        "hf.example.com",
+    ] {
+        assert_eq!(get(ok).await, 200, "{ok}");
+    }
+}
+
+#[tokio::test]
+async fn private_files_fetched_with_a_client_token_are_not_served_to_others() {
+    let hub = fake_hub(1000).await;
+    let dir = tempfile::tempdir().unwrap();
+    // A long TTL so the in-memory revision cache would be used if it were shared.
+    let base = mirror(&hub, dir.path(), |c| c.revision_ttl_secs = 3600).await;
+    let by_branch = format!("{base}/org/private/resolve/main/secret.bin");
+    let by_commit = format!("{base}/org/private/resolve/{COMMIT}/secret.bin");
+
+    for url in [&by_branch, &by_commit] {
+        let resp = client().get(url).bearer_auth("alice").send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), SECRET);
+    }
+    // Now cached; still invisible to anyone else, by branch, commit, HEAD or GET.
+    for url in [&by_branch, &by_commit] {
+        for req in [
+            client().get(url),
+            client().head(url),
+            client().get(url).bearer_auth("bob"),
+        ] {
+            let resp = req.send().await.unwrap();
+            assert_eq!(resp.status(), 401, "{url}");
+        }
+    }
+    // Carol can read it too; her fetch must not evict alice's copy of the metadata.
+    let resp = client()
+        .get(&by_branch)
+        .bearer_auth("carol")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    // Offline fallback doesn't leak it either, but both keep their offline access.
+    hub.down.store(true, Ordering::SeqCst);
+    let base2 = mirror(&hub, dir.path(), |_| {}).await;
+    for path in ["main", COMMIT] {
+        let url = format!("{base2}/org/private/resolve/{path}/secret.bin");
+        assert_eq!(client().get(&url).send().await.unwrap().status(), 504);
+        let bob = client().get(&url).bearer_auth("bob").send().await.unwrap();
+        assert_eq!(bob.status(), 504);
+        for token in ["alice", "carol"] {
+            let resp = client().get(&url).bearer_auth(token).send().await.unwrap();
+            assert_eq!(resp.status(), 200, "{token} {path}");
+            assert_eq!(resp.bytes().await.unwrap().as_ref(), SECRET);
+        }
+    }
+}
+
+#[tokio::test]
+async fn files_without_a_verifiable_etag_are_refused() {
+    let hub = fake_hub(1000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |_| {}).await;
+    let resp = client()
+        .get(format!("{base}/org/model/resolve/main/unverifiable.bin"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("blobs")).unwrap().count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_tokens_own_branch_view_follows_upstream_when_offline() {
+    let hub = fake_hub(1000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |_| {}).await;
+    let url = format!("{base}/org/private/resolve/main/secret.bin");
+    let commit_of = |resp: &reqwest::Response| resp.headers()["x-repo-commit"].clone();
+
+    let resp = client()
+        .get(&url)
+        .bearer_auth("alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(commit_of(&resp), COMMIT);
+    hub.private_advanced.store(true, Ordering::SeqCst);
+    let resp = client()
+        .get(&url)
+        .bearer_auth("alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(commit_of(&resp), COMMIT2);
+
+    hub.down.store(true, Ordering::SeqCst);
+    let base2 = mirror(&hub, dir.path(), |_| {}).await;
+    let url = format!("{base2}/org/private/resolve/main/secret.bin");
+    let resp = client()
+        .get(&url)
+        .bearer_auth("alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(commit_of(&resp), COMMIT2);
+    assert_eq!(client().get(&url).send().await.unwrap().status(), 504);
 }

@@ -73,11 +73,21 @@ pub const SEGMENT: &AsciiSet = &CONTROLS
 
 pub fn parse_resolve(path: &str) -> Option<ResolvePath> {
     let path = path.trim_start_matches('/');
+    // `Datasets/x/resolve/...` would be a model repo here but might be a dataset upstream.
+    let first = path.split('/').next().unwrap_or_default();
+    if is_type_prefix(first) && first != "datasets" && first != "spaces" {
+        return None;
+    }
     let (repo_type, rest) = split_repo_type(path);
     let segments: Vec<&str> = rest.split('/').collect();
     // Repo ids have one (legacy) or two segments.
     let idx = segments.iter().position(|s| *s == "resolve")?;
     if !(1..=2).contains(&idx) || segments.len() < idx + 3 {
+        return None;
+    }
+    // `org/resolve/resolve/...`: legacy repo `org` at revision `resolve`, or repo
+    // `org/resolve`? The Hub may read it differently than we would, so refuse it.
+    if idx == 1 && segments[2] == "resolve" {
         return None;
     }
     let repo_segments = &segments[..idx];
@@ -117,8 +127,9 @@ pub fn parse_resolve(path: &str) -> Option<ResolvePath> {
 pub enum ApiTarget {
     /// Not tied to one repo (`/api/models?search=`, `/api/whoami-v2`, ...).
     Global,
-    /// `/api/{models,datasets,spaces}/{org}/{name}[/...]`
-    Repo(RepoType, String),
+    /// `/api/{models,datasets,spaces}/{org}/{name}[/...]`. Usually one repo id; two when the
+    /// path can be read both ways (`gpt2/tree/main`: legacy `gpt2`, or `gpt2/tree`).
+    Repo(RepoType, Vec<String>),
     /// Looks repo-scoped but the repo id is malformed (encoded slashes, `..`, ...). Rejected,
     /// so an odd spelling can never slip past a deny rule.
     Invalid,
@@ -162,31 +173,72 @@ pub fn api_target(path: &str) -> ApiTarget {
         Some(d) => d == "." || d == ".." || d.contains(['\\', '\0']),
         None => true,
     };
-    if rest.split('/').any(unsafe_segment) {
+    let all: Vec<&str> = rest.split('/').collect();
+    if all.iter().any(|s| unsafe_segment(s)) {
         return ApiTarget::Invalid;
     }
-    let (repo_type, rest) = if let Some(r) = rest.strip_prefix("models/") {
-        (RepoType::Model, r)
-    } else if let Some(r) = rest.strip_prefix("datasets/") {
-        (RepoType::Dataset, r)
-    } else if let Some(r) = rest.strip_prefix("spaces/") {
-        (RepoType::Space, r)
-    } else {
-        return ApiTarget::Global;
+    // Empty segments (`/api//models/x`) are merged by many servers and proxies; refuse them
+    // rather than guess. A single trailing slash is fine.
+    if all[..all.len() - 1].iter().any(|s| s.is_empty()) {
+        return ApiTarget::Invalid;
+    }
+    // The type segment must be spelled exactly: `MODELS`, `models%2F...` or `%6Dodels` could
+    // be routed upstream as `models` while looking global here.
+    let (kind, rest) = rest.split_once('/').unwrap_or((rest, ""));
+    let repo_type = match kind {
+        "models" => RepoType::Model,
+        "datasets" => RepoType::Dataset,
+        "spaces" => RepoType::Space,
+        other => {
+            let decoded = decode(other).unwrap_or_default();
+            if is_type_prefix(&decoded) || decoded.contains('/') {
+                return ApiTarget::Invalid;
+            }
+            return ApiTarget::Global;
+        }
     };
     let segs: Vec<&str> = rest.split('/').collect();
-    let take = match segs.as_slice() {
+    let valid = |ids: &[&str]| ids.iter().all(|s| is_valid_repo_segment(s));
+    let repos = match segs.as_slice() {
         [] | [""] => return ApiTarget::Global,
-        [_] => 1,
-        // A legacy single-name repo followed by an action looks like `gpt2/revision/main`.
-        [_, action, ..] if REPO_ACTIONS.contains(action) => 1,
-        _ => 2,
+        [one] | [one, ""] => vec![one.to_string()],
+        // A legacy single-name repo followed by an action looks like `gpt2/revision/main`,
+        // but `org/tree` is also a valid repo name: check both readings.
+        [a, action, ..] if REPO_ACTIONS.iter().any(|x| x.eq_ignore_ascii_case(action)) => {
+            if !valid(&[a]) {
+                return ApiTarget::Invalid;
+            }
+            let mut repos = vec![a.to_string()];
+            if valid(&[a, action]) {
+                repos.push(format!("{a}/{action}"));
+            }
+            repos
+        }
+        [a, b, ..] => {
+            if !valid(&[a, b]) {
+                return ApiTarget::Invalid;
+            }
+            vec![format!("{a}/{b}")]
+        }
     };
-    let repo = &segs[..take];
-    if !repo.iter().all(|s| is_valid_repo_segment(s)) {
-        return ApiTarget::Invalid;
-    }
-    ApiTarget::Repo(repo_type, repo.join("/"))
+    ApiTarget::Repo(repo_type, repos)
+}
+
+fn is_type_prefix(s: &str) -> bool {
+    ["models", "datasets", "spaces"]
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(s))
+}
+
+/// A file path inside a repo, as listed by the Hub: relative, no empty / `.` / `..` segments,
+/// no backslashes or control characters. Anything else could make the upstream URL normalize
+/// to a different endpoint.
+pub fn is_safe_file_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.chars().any(|c| c == '\\' || c.is_control())
+        && path
+            .split('/')
+            .all(|s| !s.is_empty() && s != "." && s != "..")
 }
 
 fn split_repo_type(path: &str) -> (RepoType, &str) {
@@ -286,15 +338,15 @@ mod tests {
         use ApiTarget::*;
         assert_eq!(
             api_target("/api/models/org/name/revision/main"),
-            Repo(RepoType::Model, "org/name".into())
+            Repo(RepoType::Model, vec!["org/name".into()])
         );
         assert_eq!(
             api_target("/api/datasets/org/name"),
-            Repo(RepoType::Dataset, "org/name".into())
+            Repo(RepoType::Dataset, vec!["org/name".into()])
         );
         assert_eq!(
             api_target("/api/models/gpt2"),
-            Repo(RepoType::Model, "gpt2".into())
+            Repo(RepoType::Model, vec!["gpt2".into()])
         );
         assert_eq!(api_target("/api/models"), Global);
         assert_eq!(api_target("/api/models/"), Global);
@@ -307,7 +359,7 @@ mod tests {
         assert_eq!(api_target("/api/models/org/../x"), Invalid);
         assert_eq!(
             api_target("/api/models/gpt2/revision/main"),
-            Repo(RepoType::Model, "gpt2".into())
+            Repo(RepoType::Model, vec!["gpt2".into(), "gpt2/revision".into()])
         );
         assert_eq!(api_target("/api/models/ok/repo/../../evil/model"), Invalid);
         assert_eq!(
@@ -316,6 +368,61 @@ mod tests {
         );
         assert_eq!(api_target("/api/whoami-v2/../models/evil/model"), Invalid);
         assert_eq!(api_target("/api/models/ok/repo/a%5Cb"), Invalid);
+    }
+
+    #[test]
+    fn api_targets_cannot_hide_the_repo() {
+        use ApiTarget::*;
+        // Spellings a server or proxy could normalize to /api/models/evil/model.
+        for bad in [
+            "/api//models/evil/model",
+            "/api/MODELS/evil/model",
+            "/api/Datasets/evil/data",
+            "/api/models%2Fevil%2Fmodel",
+            "/api/%6Dodels/evil/model",
+            "/api/models/evil//model",
+        ] {
+            assert_eq!(api_target(bad), Invalid, "{bad}");
+        }
+        // Repo named like an action: both readings are checked.
+        assert_eq!(
+            api_target("/api/models/evil/tree/main"),
+            Repo(RepoType::Model, vec!["evil".into(), "evil/tree".into()])
+        );
+        assert_eq!(
+            api_target("/api/models/evil/TREE"),
+            Repo(RepoType::Model, vec!["evil".into(), "evil/TREE".into()])
+        );
+        assert_eq!(
+            api_target("/api/models/org/name/"),
+            Repo(RepoType::Model, vec!["org/name".into()])
+        );
+        assert_eq!(api_target("/api/whoami-v2"), Global);
+        assert_eq!(api_target("/api/models?search=x"), Global);
+    }
+
+    #[test]
+    fn ambiguous_resolve_paths_are_refused() {
+        assert!(parse_resolve("/evil/resolve/resolve/main/f").is_none());
+        assert!(parse_resolve("/Datasets/name/resolve/main/f").is_none());
+        assert!(parse_resolve("/SPACES/name/resolve/main/f").is_none());
+        assert!(parse_resolve("/org/resolve-x/resolve/main/f").is_some());
+    }
+
+    #[test]
+    fn safe_file_paths() {
+        assert!(is_safe_file_path("a/b.bin"));
+        for bad in [
+            "",
+            "../x",
+            "a/../../api/whoami-v2",
+            "a//b",
+            "/abs",
+            "a\\b",
+            "./a",
+        ] {
+            assert!(!is_safe_file_path(bad), "{bad}");
+        }
     }
 
     #[test]

@@ -243,17 +243,45 @@ async fn upstream_listing(
                 format!("tree listing returned {}", resp.status()),
             ));
         }
-        url = next_link(resp.headers());
+        url = match next_link(resp.headers()) {
+            Some(next) => Some(same_origin(&state.config.upstream, &next).ok_or_else(|| {
+                OpError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream pagination link points to another host",
+                )
+            })?),
+            None => None,
+        };
         let entries: Vec<Value> = resp.json().await.map_err(upstream_err)?;
         for e in entries {
             if e["type"] == "file" {
                 if let Some(path) = e["path"].as_str() {
+                    if !crate::hub::is_safe_file_path(path) {
+                        warn!("skipping unsafe path {path:?} listed in {repo}");
+                        continue;
+                    }
                     files.push((path.to_string(), e["size"].as_u64().unwrap_or(0)));
                 }
             }
         }
     }
     Ok((commit, files))
+}
+
+/// The pagination URL to follow, only if it stays on the upstream Hub: it is fetched with the
+/// mirror's token. Relative links are resolved against `upstream`.
+fn same_origin(upstream: &str, link: &str) -> Option<String> {
+    if link.starts_with('/') && !link.starts_with("//") {
+        return Some(format!("{upstream}{link}"));
+    }
+    let base = reqwest::Url::parse(upstream).ok()?;
+    let url = reqwest::Url::parse(link).ok()?;
+    (url.scheme() == base.scheme()
+        && url.host_str() == base.host_str()
+        && url.port_or_known_default() == base.port_or_known_default()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then(|| url.to_string())
 }
 
 /// `Link: <https://…?cursor=…>; rel="next"` pagination used by the Hub's tree API.
@@ -728,4 +756,33 @@ pub fn routes() -> Router<SharedState> {
                 respond(search(&s, &q.q, t, q.limit.unwrap_or(10)).await)
             }),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pagination_stays_on_upstream() {
+        let up = "https://huggingface.co";
+        assert_eq!(
+            same_origin(up, "https://huggingface.co/api/models/a/b/tree/x?cursor=1").as_deref(),
+            Some("https://huggingface.co/api/models/a/b/tree/x?cursor=1")
+        );
+        assert_eq!(
+            same_origin(up, "/api/models/a/b/tree/x?cursor=1").as_deref(),
+            Some("https://huggingface.co/api/models/a/b/tree/x?cursor=1")
+        );
+        for bad in [
+            "https://evil.example/steal",
+            "//evil.example/steal",
+            "http://huggingface.co/api",
+            "https://huggingface.co:8443/api",
+            "https://huggingface.co.evil.example/api",
+            "https://user@huggingface.co/api",
+            "not a url",
+        ] {
+            assert!(same_origin(up, bad).is_none(), "{bad}");
+        }
+    }
 }

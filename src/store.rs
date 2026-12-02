@@ -45,6 +45,10 @@ pub struct FileMeta {
     pub size: Option<u64>,
     #[serde(default)]
     pub file: String,
+    /// Set when this was learned with a client's own token (hash of its `Authorization`):
+    /// only that client may reuse it without asking upstream. `None`: visible to everyone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 pub struct Store {
@@ -56,7 +60,13 @@ pub struct Store {
 impl Store {
     pub fn new(root: impl Into<PathBuf>) -> anyhow::Result<Self> {
         let root = root.into();
-        for dir in ["blobs", "meta/refs", "meta/files", "meta/api"] {
+        for dir in [
+            "blobs",
+            "meta/refs",
+            "meta/refs-scoped",
+            "meta/files",
+            "meta/api",
+        ] {
             std::fs::create_dir_all(root.join(dir))
                 .map_err(|e| anyhow::anyhow!("cannot create {}: {e}", root.join(dir).display()))?;
         }
@@ -85,45 +95,96 @@ impl Store {
         ))
     }
 
-    fn ref_path(&self, rp: &ResolvePath) -> PathBuf {
+    /// Shared refs in `meta/refs/<repo>/`; refs learned with a client's own token in
+    /// `meta/refs-scoped/<scope>/<repo>/`, so each token follows its own view of a branch.
+    fn ref_path(&self, rp: &ResolvePath, scope: Option<&str>) -> Option<PathBuf> {
         let rev = percent_encoding::utf8_percent_encode(&rp.revision, SEGMENT).to_string();
-        self.repo_dir("refs", rp).join(rev)
+        let dir = match scope {
+            None => self.repo_dir("refs", rp),
+            Some(s) if is_hex(s, 64) => {
+                let shared = self.repo_dir("refs", rp);
+                self.root
+                    .join("meta/refs-scoped")
+                    .join(s)
+                    .join(shared.file_name()?)
+            }
+            Some(_) => return None,
+        };
+        Some(dir.join(rev))
     }
 
-    fn meta_path(&self, rp: &ResolvePath, commit: &str) -> Option<PathBuf> {
-        is_commit(commit).then(|| {
-            self.repo_dir("files", rp)
-                .join(commit)
-                .join(format!("{}.json", sha256_hex(rp.file.as_bytes())))
-        })
+    /// Shared metadata lives in `<commit>/`, metadata learned with a client's own token in
+    /// `<commit>/scoped/<scope>/`, one copy per token, so tokens never evict each other.
+    fn meta_path(&self, rp: &ResolvePath, commit: &str, scope: Option<&str>) -> Option<PathBuf> {
+        if !is_commit(commit) || scope.is_some_and(|s| !is_hex(s, 64)) {
+            return None;
+        }
+        let mut dir = self.repo_dir("files", rp).join(commit);
+        if let Some(scope) = scope {
+            dir = dir.join("scoped").join(scope);
+        }
+        Some(dir.join(format!("{}.json", sha256_hex(rp.file.as_bytes()))))
     }
 
     /// Commit id the given revision pointed to last time we asked upstream.
-    pub async fn read_ref(&self, rp: &ResolvePath) -> Option<String> {
+    /// `scope`: `None` for the shared ref, or a token's own ref (see `ref_path`).
+    pub async fn read_ref(&self, rp: &ResolvePath, scope: Option<&str>) -> Option<String> {
         if is_commit(&rp.revision) {
             return Some(rp.revision.clone());
         }
-        let commit = tokio::fs::read_to_string(self.ref_path(rp)).await.ok()?;
+        let commit = tokio::fs::read_to_string(self.ref_path(rp, scope)?)
+            .await
+            .ok()?;
         let commit = commit.trim();
         is_commit(commit).then(|| commit.to_string())
     }
 
-    pub async fn write_ref(&self, rp: &ResolvePath, commit: &str) {
+    pub async fn write_ref(&self, rp: &ResolvePath, commit: &str, scope: Option<&str>) {
         if is_commit(&rp.revision) || !is_commit(commit) {
             return;
         }
-        self.write_atomic(&self.ref_path(rp), commit.as_bytes())
-            .await;
+        if let Some(path) = self.ref_path(rp, scope) {
+            self.write_atomic(&path, commit.as_bytes()).await;
+        }
     }
 
+    /// Shared (unscoped) metadata only.
     pub async fn read_meta(&self, rp: &ResolvePath, commit: &str) -> Option<FileMeta> {
-        let data = tokio::fs::read(self.meta_path(rp, commit)?).await.ok()?;
-        serde_json::from_slice(&data).ok()
+        self.read_meta_file(rp, commit, None).await
+    }
+
+    /// Metadata a caller with `scope` may use: the shared copy, else its own scoped copy.
+    pub async fn read_meta_for(
+        &self,
+        rp: &ResolvePath,
+        commit: &str,
+        scope: Option<&str>,
+    ) -> Option<FileMeta> {
+        if let Some(meta) = self.read_meta(rp, commit).await {
+            return Some(meta);
+        }
+        self.read_meta_file(rp, commit, Some(scope?)).await
+    }
+
+    async fn read_meta_file(
+        &self,
+        rp: &ResolvePath,
+        commit: &str,
+        scope: Option<&str>,
+    ) -> Option<FileMeta> {
+        let data = tokio::fs::read(self.meta_path(rp, commit, scope)?)
+            .await
+            .ok()?;
+        let meta: FileMeta = serde_json::from_slice(&data).ok()?;
+        // Older versions cached files whose etag isn't a checksum without verifying them:
+        // ignore such entries, so the file goes back through upstream (which now refuses it).
+        let verifiable = is_hex(&meta.etag, 64) || is_hex(&meta.etag, 40);
+        (verifiable && meta.scope.as_deref() == scope).then_some(meta)
     }
 
     pub async fn write_meta(&self, rp: &ResolvePath, meta: &FileMeta) {
-        if let (Some(path), Ok(json)) = (self.meta_path(rp, &meta.commit), serde_json::to_vec(meta))
-        {
+        let path = self.meta_path(rp, &meta.commit, meta.scope.as_deref());
+        if let (Some(path), Ok(json)) = (path, serde_json::to_vec(meta)) {
             self.write_atomic(&path, &json).await;
         }
     }
@@ -448,14 +509,23 @@ impl Download {
         let actual = hash_file(&self.part, &self.meta.etag, self.meta.size)
             .await
             .map_err(|e| format!("hash {}: {e}", self.part.display()))?;
-        if let Some(actual) = actual {
-            if actual != self.meta.etag {
+        match actual {
+            Some(actual) if actual == self.meta.etag => {}
+            Some(actual) => {
                 return Err(self
                     .fail_integrity(format!(
                         "checksum mismatch: expected {}, got {actual}",
                         self.meta.etag
                     ))
-                    .await);
+                    .await)
+            }
+            None => {
+                return Err(self
+                    .fail_integrity(format!(
+                        "cannot verify etag {:?}: not a sha256 or git sha1",
+                        self.meta.etag
+                    ))
+                    .await)
             }
         }
         self.file.sync_all().await.map_err(|e| e.to_string())?;
@@ -826,8 +896,19 @@ fn scan_catalog(root: &Path) -> Vec<CachedRepo> {
                 commit,
                 ..Default::default()
             };
-            for e in std::fs::read_dir(cpath).into_iter().flatten().flatten() {
-                let Ok(data) = std::fs::read(e.path()) else {
+            // Shared metadata, plus per-token copies in `scoped/<scope>/`, each file once.
+            let mut files: std::collections::BTreeMap<std::ffi::OsString, PathBuf> =
+                Default::default();
+            for (_, scope_dir) in dirs(cpath.join("scoped")) {
+                for e in std::fs::read_dir(scope_dir).into_iter().flatten().flatten() {
+                    files.insert(e.file_name(), e.path());
+                }
+            }
+            for e in std::fs::read_dir(&cpath).into_iter().flatten().flatten() {
+                files.insert(e.file_name(), e.path());
+            }
+            for path in files.into_values() {
+                let Ok(data) = std::fs::read(path) else {
                     continue;
                 };
                 let Ok(meta) = serde_json::from_slice::<FileMeta>(&data) else {
@@ -964,17 +1045,73 @@ mod tests {
         let store = Store::new(dir.path()).unwrap();
         let rp = crate::hub::parse_resolve("/org/name/resolve/main/a/b.bin").unwrap();
         let commit = "0123456789abcdef0123456789abcdef01234567";
-        assert!(store.read_ref(&rp).await.is_none());
-        store.write_ref(&rp, commit).await;
-        assert_eq!(store.read_ref(&rp).await.as_deref(), Some(commit));
+        assert!(store.read_ref(&rp, None).await.is_none());
+        store.write_ref(&rp, commit, None).await;
+        assert_eq!(store.read_ref(&rp, None).await.as_deref(), Some(commit));
+        // A token's own ref is separate from the shared one.
+        let newer = "1123456789abcdef0123456789abcdef01234567";
+        let scope = "d".repeat(64);
+        store.write_ref(&rp, newer, Some(&scope)).await;
+        assert_eq!(
+            store.read_ref(&rp, Some(&scope)).await.as_deref(),
+            Some(newer)
+        );
+        assert_eq!(store.read_ref(&rp, None).await.as_deref(), Some(commit));
+        assert!(store.read_ref(&rp, Some("../x")).await.is_none());
         let meta = FileMeta {
             commit: commit.into(),
-            etag: "e".into(),
+            etag: "e".repeat(64),
             size: Some(3),
             file: rp.file.clone(),
+            scope: None,
         };
         store.write_meta(&rp, &meta).await;
-        assert_eq!(store.read_meta(&rp, commit).await, Some(meta));
+        assert_eq!(store.read_meta(&rp, commit).await, Some(meta.clone()));
+        // Scoped copies are per token and invisible to other callers.
+        let alice = "a".repeat(64);
+        let bob = "b".repeat(64);
+        let other = crate::hub::parse_resolve("/org/name/resolve/main/private.bin").unwrap();
+        for scope in [&alice, &bob] {
+            let m = FileMeta {
+                file: other.file.clone(),
+                scope: Some(scope.clone()),
+                ..meta.clone()
+            };
+            store.write_meta(&other, &m).await;
+        }
+        assert!(store.read_meta(&other, commit).await.is_none());
+        assert!(store.read_meta_for(&other, commit, None).await.is_none());
+        for scope in [&alice, &bob] {
+            let got = store.read_meta_for(&other, commit, Some(scope)).await;
+            assert_eq!(got.unwrap().scope.as_deref(), Some(scope.as_str()));
+        }
+        assert!(store
+            .read_meta_for(&other, commit, Some(&"c".repeat(64)))
+            .await
+            .is_none());
+        // The shared copy is visible to everyone.
+        assert!(store
+            .read_meta_for(&rp, commit, Some(&alice))
+            .await
+            .is_some());
+        // The catalog counts each file once, shared or scoped.
+        let catalog = store.catalog().await;
+        let repo = catalog.iter().find(|r| r.repo == "org/name").unwrap();
+        assert_eq!(repo.revisions.len(), 1);
+        assert_eq!(repo.revisions[0].files_known, 2);
+        // Legacy entries with an unverifiable etag are ignored.
+        let legacy = crate::hub::parse_resolve("/org/name/resolve/main/legacy.bin").unwrap();
+        store
+            .write_meta(
+                &legacy,
+                &FileMeta {
+                    etag: "not-a-hash".into(),
+                    file: legacy.file.clone(),
+                    ..meta.clone()
+                },
+            )
+            .await;
+        assert!(store.read_meta(&legacy, commit).await.is_none());
         // Non-commit ids are never used as paths.
         assert!(store.read_meta(&rp, "../x").await.is_none());
     }

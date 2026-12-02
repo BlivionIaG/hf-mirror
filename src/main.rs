@@ -26,6 +26,9 @@ struct Cli {
     /// Enables the admin API (/_mirror/*) and MCP endpoint (/mcp), protected by this token.
     #[arg(long, env = "HF_MIRROR_ADMIN_TOKEN", hide_env_values = true)]
     admin_token: Option<String>,
+    /// Extra host names clients use to reach the mirror (comma-separated), e.g. `hf.example.com`.
+    #[arg(long, env = "HF_MIRROR_ALLOWED_HOSTS", value_delimiter = ',')]
+    allowed_hosts: Vec<String>,
     /// Serve only from cache, never contact upstream.
     #[arg(long, env = "HF_MIRROR_OFFLINE")]
     offline: bool,
@@ -60,6 +63,16 @@ async fn main() -> anyhow::Result<()> {
     config.offline |= cli.offline;
     if cli.admin_token.is_some() {
         config.admin_token = cli.admin_token;
+    }
+    // Like every other flag/env var, replaces the config file's value.
+    let hosts: Vec<String> = cli
+        .allowed_hosts
+        .into_iter()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .collect();
+    if !hosts.is_empty() {
+        config.allowed_hosts = hosts;
     }
     match &config.admin_token {
         Some(t) if t.len() < 16 => anyhow::bail!("admin token must be at least 16 characters"),

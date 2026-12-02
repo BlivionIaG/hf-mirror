@@ -36,11 +36,14 @@ const X_LINKED_SIZE: &str = "x-linked-size";
 /// API responses larger than this are streamed through without caching.
 const MAX_CACHED_API_BODY: usize = 32 << 20;
 const DOWNLOAD_ATTEMPTS: usize = 4;
+/// Upper bound on remembered branch/tag resolutions; expired entries are pruned past it.
+const MAX_REVISION_ENTRIES: usize = 50_000;
 
 pub struct AppState {
     pub config: Config,
     pub store: Store,
     pub access: AccessControl,
+    hosts: crate::hosts::HostPolicy,
     pub metrics: Metrics,
     /// Client for metadata/API calls: never follows redirects (they're relayed to the client).
     pub(crate) api_client: reqwest::Client,
@@ -64,6 +67,10 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         .merge(crate::admin::routes())
         .merge(crate::mcp::routes())
         .fallback(dispatch)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            check_host,
+        ))
         .with_state(state))
 }
 
@@ -84,6 +91,7 @@ impl AppState {
         Ok(Self {
             store: Store::new(&config.cache_dir)?,
             access: AccessControl::new(&config.access)?,
+            hosts: crate::hosts::HostPolicy::new(&config.allowed_hosts),
             metrics: Metrics::default(),
             api_client,
             download_client,
@@ -111,6 +119,17 @@ impl AppState {
         })
     }
 
+    /// Who file metadata obtained with these request headers may be shown to: `None` when it
+    /// came from the anonymous Hub or the mirror's own token (every LAN client gets those), or
+    /// a hash of the client's own credential, which may unlock private repos nobody else can see.
+    pub(crate) fn auth_scope(&self, headers: &HeaderMap) -> Option<String> {
+        let own = headers.get(header::AUTHORIZATION)?;
+        if self.upstream_auth(&HeaderMap::new(), true).as_ref() == Some(own) {
+            return None;
+        }
+        Some(crate::store::sha256_hex(own.as_bytes()))
+    }
+
     pub(crate) fn check_access(&self, repo_type: RepoType, repo: &str) -> Result<(), Response> {
         let reason = match self.access.check(repo_type, repo) {
             Decision::Allowed => return Ok(()),
@@ -125,6 +144,32 @@ impl AppState {
             "Repository access denied by mirror policy",
         ))
     }
+}
+
+/// Refuse requests addressed to a host name the mirror doesn't know (DNS rebinding).
+async fn check_host(
+    State(state): State<SharedState>,
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| req.uri().authority().map(|a| a.as_str()));
+    if state.hosts.allows(host) {
+        return next.run(req).await;
+    }
+    warn!(
+        "refused request for host {:?}: add it to allowed_hosts (HF_MIRROR_ALLOWED_HOSTS) if \
+         clients legitimately use this name",
+        host.unwrap_or_default()
+    );
+    error(
+        StatusCode::MISDIRECTED_REQUEST,
+        "HostNotAllowed",
+        "Unknown host name; add it to the mirror's allowed_hosts",
+    )
 }
 
 async fn metrics(State(state): State<SharedState>) -> impl IntoResponse {
@@ -296,20 +341,28 @@ async fn file_meta(
     rp: &ResolvePath,
     headers: &HeaderMap,
 ) -> Result<FileMeta, Response> {
+    // Metadata learned with someone's own token is only reused for that same token: it may
+    // describe a private repo the mirror's token (or anonymous access) can't see.
+    let scope = state.auth_scope(headers);
+    let visible = |meta: &FileMeta| meta.scope.is_none() || meta.scope == scope;
     // Pinned commits are immutable: the cache is authoritative.
     if is_commit(&rp.revision) {
-        if let Some(meta) = state.store.read_meta(rp, &rp.revision).await {
+        if let Some(meta) = state
+            .store
+            .read_meta_for(rp, &rp.revision, scope.as_deref())
+            .await
+        {
             return Ok(meta);
         }
     }
     let ttl = Duration::from_secs(state.config.revision_ttl_secs);
     if let Some((meta, at)) = state.revisions.lock().unwrap().get(rp) {
-        if at.elapsed() < ttl {
+        if at.elapsed() < ttl && visible(meta) {
             return Ok(meta.clone());
         }
     }
     if state.config.offline {
-        return cached_meta(state, rp).await;
+        return cached_meta(state, rp, scope.as_deref()).await;
     }
 
     let url = rp.upstream_url(&state.config.upstream, &rp.revision);
@@ -324,7 +377,7 @@ async fn file_meta(
         Ok(resp) => resp,
         Err(e) => {
             warn!("upstream unreachable for {url}: {e}");
-            return cached_meta(state, rp).await;
+            return cached_meta(state, rp, scope.as_deref()).await;
         }
     };
     let status = resp.status();
@@ -340,12 +393,15 @@ async fn file_meta(
             .get(X_LINKED_ETAG)
             .or_else(|| h.get(header::ETAG))
             .and_then(|v| v.to_str().ok())
-            .map(normalize_etag);
-        let Some(etag) = etag.filter(|e| !e.is_empty()) else {
+            .map(|e| normalize_etag(e).to_ascii_lowercase());
+        // Only a sha256 or git sha1 lets us verify the content; refuse anything else rather
+        // than cache bytes nobody checked.
+        let Some(etag) = etag.filter(|e| is_verifiable_etag(e)) else {
+            warn!("upstream sent no verifiable ETag for {url}");
             return Err(error(
                 StatusCode::BAD_GATEWAY,
                 "UpstreamError",
-                "Upstream sent no ETag",
+                "Upstream sent no verifiable ETag",
             ));
         };
         let size_header = if status.is_success() {
@@ -359,19 +415,29 @@ async fn file_meta(
             etag,
             size: size_header.and_then(|v| v.to_str().ok()?.parse().ok()),
             file: rp.file.clone(),
+            scope: scope.clone(),
         };
-        state.store.write_ref(rp, &meta.commit).await;
-        state.store.write_meta(rp, &meta).await;
+        // A scoped (own-token) answer goes to that token's own ref: it must not move what
+        // everyone else relies on, e.g. to a commit only that token can see.
         state
-            .revisions
-            .lock()
-            .unwrap()
-            .insert(rp.clone(), (meta.clone(), Instant::now()));
+            .store
+            .write_ref(rp, &meta.commit, scope.as_deref())
+            .await;
+        // Scoped metadata goes to that token's own copy (see `Store::meta_path`).
+        state.store.write_meta(rp, &meta).await;
+        let mut revisions = state.revisions.lock().unwrap();
+        if revisions.len() >= MAX_REVISION_ENTRIES {
+            revisions.retain(|_, (_, at)| at.elapsed() < ttl);
+            if revisions.len() >= MAX_REVISION_ENTRIES {
+                revisions.clear();
+            }
+        }
+        revisions.insert(rp.clone(), (meta.clone(), Instant::now()));
         return Ok(meta);
     }
     if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
         warn!("upstream returned {status} for {url}");
-        return cached_meta(state, rp).await;
+        return cached_meta(state, rp, scope.as_deref()).await;
     }
     // 4xx (not found, gated, auth...) or a repo-rename redirect: relay as-is.
     debug!("relaying upstream {status} for {url}");
@@ -384,9 +450,21 @@ async fn file_meta(
     Err(builder.body(Body::empty()).unwrap_or_else(internal))
 }
 
-async fn cached_meta(state: &SharedState, rp: &ResolvePath) -> Result<FileMeta, Response> {
-    if let Some(commit) = state.store.read_ref(rp).await {
-        if let Some(meta) = state.store.read_meta(rp, &commit).await {
+async fn cached_meta(
+    state: &SharedState,
+    rp: &ResolvePath,
+    scope: Option<&str>,
+) -> Result<FileMeta, Response> {
+    // The caller's own latest view of the branch first, then the shared one.
+    let ref_scopes = match scope {
+        Some(_) => vec![scope, None],
+        None => vec![None],
+    };
+    for ref_scope in ref_scopes {
+        let Some(commit) = state.store.read_ref(rp, ref_scope).await else {
+            continue;
+        };
+        if let Some(meta) = state.store.read_meta_for(rp, &commit, scope).await {
             Metrics::inc(&state.metrics.offline_fallbacks);
             return Ok(meta);
         }
@@ -529,9 +607,13 @@ async fn api(state: SharedState, req: Request) -> Response {
     let path = req.uri().path().to_string();
     let repo_scoped = match hub::api_target(&path) {
         ApiTarget::Global => false,
-        ApiTarget::Repo(repo_type, repo) => {
-            if let Err(resp) = state.check_access(repo_type, &repo) {
-                return resp;
+        ApiTarget::Repo(repo_type, repos) => {
+            // Several candidates when the path is ambiguous (`gpt2/tree/main` could be the
+            // legacy repo `gpt2` or `gpt2/tree`): every reading must pass.
+            for repo in &repos {
+                if let Err(resp) = state.check_access(repo_type, repo) {
+                    return resp;
+                }
             }
             true
         }
@@ -694,6 +776,10 @@ fn is_forwarded_request_header(name: &HeaderName) -> bool {
         name.as_str(),
         "accept" | "content-type" | "content-length" | "user-agent" | "if-none-match"
     )
+}
+
+fn is_verifiable_etag(etag: &str) -> bool {
+    (etag.len() == 40 || etag.len() == 64) && etag.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn hv(s: &str) -> HeaderValue {
