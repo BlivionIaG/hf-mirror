@@ -103,13 +103,23 @@ pub async fn run(state: &SharedState) -> OpResult {
         for p in &parts {
             let base = dir.join(&p.name);
             let lock = dir.join(format!("{}.lock", p.name));
-            if age(p.mtime) > STALE_PART && !state.store.lease_alive(&lock).await {
-                let part = dir.join(format!("{}.part", p.name));
-                if tokio::fs::remove_file(&part).await.is_ok() {
-                    info!("evicted abandoned partial download {}", base.display());
-                    used = used.saturating_sub(p.size);
-                    freed += p.size;
-                }
+            if age(p.mtime) <= STALE_PART {
+                continue;
+            }
+            // Hold the download lock while deleting, so no download can start resuming this
+            // part in between (downloaders take the same lock before touching it).
+            let Ok(Some(_lock)) = state.store.try_lease(&lock).await else {
+                continue;
+            };
+            let part = dir.join(format!("{}.part", p.name));
+            let still_stale = tokio::fs::metadata(&part)
+                .await
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| age(t) > STALE_PART);
+            if still_stale && tokio::fs::remove_file(&part).await.is_ok() {
+                info!("evicted abandoned partial download {}", base.display());
+                used = used.saturating_sub(p.size);
+                freed += p.size;
             }
         }
     }
