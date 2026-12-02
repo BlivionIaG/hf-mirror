@@ -637,6 +637,12 @@ pub fn job_status(state: &SharedState, id: Option<u64>) -> OpResult {
 
 pub async fn stats(state: &SharedState) -> OpResult {
     let (blobs, bytes, partial) = state.store.blob_stats().await;
+    // statvfs can block on a slow or unreachable network mount: keep it off the runtime.
+    let root = state.store.root().to_path_buf();
+    let space = tokio::task::spawn_blocking(move || crate::usage::filesystem_space(&root))
+        .await
+        .ok()
+        .flatten();
     let m = &state.metrics;
     let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
     Ok(json!({
@@ -657,7 +663,7 @@ pub async fn stats(state: &SharedState) -> OpResult {
             "evicted_bytes": load(&m.evicted_bytes),
         },
         "eviction": crate::evict::status(state).await,
-        "filesystem": crate::usage::filesystem_space(state.store.root())
+        "filesystem": space
             .map(|(total, free)| json!({ "total_bytes": total, "free_bytes": free })),
     }))
 }

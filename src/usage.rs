@@ -42,11 +42,21 @@ struct Blob {
     mtime: u64,
 }
 
+#[derive(Default)]
+struct RepoUsage {
+    repo_type: String,
+    repo: String,
+    blobs: HashSet<String>,
+    /// "commit/path" of each cached file: two identical files share one blob.
+    paths: HashSet<String>,
+    revisions: usize,
+}
+
 struct Scan {
     blobs: HashMap<String, Blob>,
     partial_bytes: u64,
-    /// "type:repo" -> (type, repo, blob names, revisions)
-    repos: BTreeMap<String, (String, String, HashSet<String>, usize)>,
+    /// "type:repo" (lowercase) -> usage
+    repos: BTreeMap<String, RepoUsage>,
 }
 
 fn secs(t: SystemTime) -> u64 {
@@ -95,6 +105,7 @@ fn scan(root: &Path) -> Scan {
         };
         let t = t.plural().trim_end_matches('s').to_string();
         let mut etags = HashSet::new();
+        let mut paths = HashSet::new();
         let commits = dirs(&path);
         for (_, cpath) in &commits {
             let mut files: Vec<std::path::PathBuf> = Vec::new();
@@ -119,6 +130,9 @@ fn scan(root: &Path) -> Scan {
                     continue;
                 };
                 if let Ok(meta) = serde_json::from_slice::<FileMeta>(&data) {
+                    if blobs.contains_key(&meta.etag) {
+                        paths.insert((meta.commit.clone(), meta.file.clone()));
+                    }
                     etags.insert(meta.etag);
                 }
             }
@@ -127,9 +141,16 @@ fn scan(root: &Path) -> Scan {
         // cached under two directories. Merge them.
         let entry = repos
             .entry(format!("{t}:{}", repo.to_lowercase()))
-            .or_insert_with(|| (t, repo, HashSet::new(), 0));
-        entry.2.extend(etags);
-        entry.3 += commits.len();
+            .or_insert_with(|| RepoUsage {
+                repo_type: t,
+                repo,
+                ..Default::default()
+            });
+        entry.blobs.extend(etags);
+        entry
+            .paths
+            .extend(paths.into_iter().map(|(c, p)| format!("{c}/{p}")));
+        entry.revisions += commits.len();
     }
     Scan {
         blobs,
@@ -171,12 +192,14 @@ pub async fn disk_usage(state: &SharedState, limit: usize, repo: Option<&str>) -
 
     let mut attributed = HashSet::new();
     let mut repos: Vec<Value> = Vec::new();
-    for (t, name, etags, revisions) in scan.repos.values() {
-        let (mut bytes, mut files, mut pinned_b, mut last_used) = (0u64, 0u64, 0u64, 0u64);
+    for r in scan.repos.values() {
+        let (t, name, etags, paths, revisions) =
+            (&r.repo_type, &r.repo, &r.blobs, &r.paths, r.revisions);
+        let (mut bytes, mut blobs, mut pinned_b, mut last_used) = (0u64, 0u64, 0u64, 0u64);
         for etag in etags {
             if let Some(b) = scan.blobs.get(etag) {
                 bytes += b.size;
-                files += 1;
+                blobs += 1;
                 last_used = last_used.max(b.mtime);
                 attributed.insert(etag.as_str());
                 if pinned.contains_key(etag) {
@@ -184,7 +207,7 @@ pub async fn disk_usage(state: &SharedState, limit: usize, repo: Option<&str>) -
                 }
             }
         }
-        if files == 0 {
+        if blobs == 0 {
             continue;
         }
         if let Some(filter) = repo {
@@ -196,7 +219,8 @@ pub async fn disk_usage(state: &SharedState, limit: usize, repo: Option<&str>) -
             "repo_type": t,
             "repo": name,
             "bytes": bytes,
-            "files": files,
+            "files": paths.len(),
+            "blobs": blobs,
             "revisions": revisions,
             "pinned_bytes": pinned_b,
             "evictable_bytes": bytes - pinned_b,
