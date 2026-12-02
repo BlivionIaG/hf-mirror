@@ -1,11 +1,15 @@
 services:
   hf-mirror:
-    build:
-      context: ..
+    # Distroless image (static binary, no shell, runs as uid 10001), built for
+    # amd64 and arm64 by .github/workflows/docker.yml. Pin a version tag or
+    # sha-<commit> instead of latest for reproducible deploys.
+    # To build it yourself instead: docker build -t ghcr.io/blivioniag/hf-mirror:latest .
+    image: ghcr.io/blivioniag/hf-mirror:latest
     ports:
       - "8080:8080"
     volumes:
       # Point this at your ZFS dataset (or NFS mount shared by several nodes).
+      # It must be writable by uid 10001: chown 10001:10001 <dir>
       - ${HF_MIRROR_DATA:-../hf-cache}:/var/lib/hf-mirror
       # Optional: allow/deny lists and other settings.
       # - ../config.toml:/etc/hf-mirror/config.toml:ro
