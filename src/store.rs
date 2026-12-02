@@ -212,7 +212,8 @@ impl Store {
     }
 
     /// Best-effort atomic write; metadata is a cache, so failures are only logged.
-    pub(crate) async fn write_atomic(&self, path: &Path, data: &[u8]) {
+    /// Returns whether the write succeeded.
+    pub(crate) async fn write_atomic(&self, path: &Path, data: &[u8]) -> bool {
         let n = self.tmp_counter.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_extension(format!("tmp.{}.{n}", self.tmp_prefix));
         let result = async {
@@ -223,9 +224,13 @@ impl Store {
             tokio::fs::rename(&tmp, path).await
         }
         .await;
-        if let Err(e) = result {
-            tracing::warn!("failed to write {}: {e}", path.display());
-            let _ = tokio::fs::remove_file(&tmp).await;
+        match result {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("failed to write {}: {e}", path.display());
+                let _ = tokio::fs::remove_file(&tmp).await;
+                false
+            }
         }
     }
 

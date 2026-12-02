@@ -245,7 +245,7 @@ A sync, manual or scheduled:
 1. takes `projects/<name>/sync.lock` with the same lease mechanism as downloads, so only one node runs a given project at a time;
 2. resolves and lists every repo (the prefetch listing code), applying include patterns;
 3. checks the quota on the listed sizes, in repo order: a repo that doesn't fit is marked `over_quota` and not downloaded (sizes are summed per repo, so a file shared by two repos counts twice: the check is conservative);
-4. downloads each remaining repo as a prefetch job tagged with the project (`GET /_mirror/jobs` shows them), through `ensure_cached`, with one shared `RateLimit` for the whole project and at most half of `max_concurrent_downloads` in parallel. Past the window's end, files that haven't started are skipped (`stopped`); in-flight ones finish, and `.part` files resume next time;
+4. downloads each remaining repo as a prefetch job tagged with the project (`GET /_mirror/jobs` shows them), through `ensure_cached`, with one shared `RateLimit` for the whole project and at most half of `max_concurrent_downloads` in parallel, shared by every project syncing on the node. Past the window's end, files that haven't started are skipped (`stopped`); in-flight ones finish, and `.part` files resume next time;
 5. updates `pins.json`: a repo synced completely replaces its pinned file list (old revision released), an incomplete one only adds to it;
 6. writes `state.json` (also at the start, so other nodes see `running`; if the lock is gone they report `interrupted`).
 
