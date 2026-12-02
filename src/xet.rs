@@ -1453,11 +1453,12 @@ pub async fn verify_file(state: &SharedState, file: &str) {
     }
 }
 
-/// Size of the XET chunk cache: (ranges, bytes including their `.hashes`/`.verified`).
-pub async fn stats(cache_dir: &Path) -> (u64, u64) {
+/// Size of the XET chunk cache: (ranges, bytes including their `.hashes`/`.verified`, bytes of
+/// ranges still downloading).
+pub async fn stats(cache_dir: &Path) -> (u64, u64, u64) {
     let root = cache_dir.join("xet/xorbs");
     tokio::task::spawn_blocking(move || {
-        let (mut count, mut bytes) = (0, 0);
+        let (mut count, mut bytes, mut partial) = (0, 0, 0);
         let dirs = |p: &Path| {
             std::fs::read_dir(p)
                 .into_iter()
@@ -1474,7 +1475,12 @@ pub async fn stats(cache_dir: &Path) -> (u64, u64) {
                         .unwrap_or_default()
                         .to_string_lossy()
                         .to_string();
-                    if parse_range_name(&name).is_some() {
+                    if name
+                        .strip_suffix(".part")
+                        .is_some_and(|base| parse_range_name(base).is_some())
+                    {
+                        partial += f.metadata().map(|m| m.len()).unwrap_or(0);
+                    } else if parse_range_name(&name).is_some() {
                         count += 1;
                         // With its `.hashes`/`.verified`: what evicting it would free.
                         for p in [f.clone(), hashes_path(&f), verified_path(&f)] {
@@ -1484,7 +1490,7 @@ pub async fn stats(cache_dir: &Path) -> (u64, u64) {
                 }
             }
         }
-        (count, bytes)
+        (count, bytes, partial)
     })
     .await
     .unwrap_or_default()

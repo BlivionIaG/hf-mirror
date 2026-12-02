@@ -173,10 +173,11 @@ pub async fn disk_usage(state: &SharedState, limit: usize, repo: Option<&str>) -
                 message: e.to_string(),
             })?;
     let pinned = state.projects.pinned().await;
-    let (xet_ranges, xet_bytes) = crate::xet::stats(&root).await;
+    let (xet_ranges, xet_bytes, xet_partial) = crate::xet::stats(&root).await;
 
     let blob_bytes: u64 = scan.blobs.values().map(|b| b.size).sum();
-    let used = blob_bytes + scan.partial_bytes + xet_bytes;
+    let partial_bytes = scan.partial_bytes + xet_partial;
+    let used = blob_bytes + partial_bytes + xet_bytes;
     let pinned_bytes: u64 = scan
         .blobs
         .iter()
@@ -268,7 +269,7 @@ pub async fn disk_usage(state: &SharedState, limit: usize, repo: Option<&str>) -
             "used_bytes": used,
             "blob_bytes": blob_bytes,
             "blobs": scan.blobs.len(),
-            "partial_bytes": scan.partial_bytes,
+            "partial_bytes": partial_bytes,
             "max_cache_size": max,
             "remaining_bytes": remaining,
             "pinned_bytes": pinned_bytes,

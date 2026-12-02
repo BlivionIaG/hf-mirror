@@ -1506,10 +1506,13 @@ async fn eviction_covers_xet_ranges_with_their_siblings() {
         assert!(dir.path().join(keep).exists(), "{keep}");
     }
 
+    // A range still downloading counts as partial bytes.
+    std::fs::write(xdir.join("20-30.part"), vec![0u8; 70]).unwrap();
     let (_, usage) = admin_json(reqwest::Method::GET, format!("{base}/_mirror/usage"), None).await;
     assert_eq!(usage["cache"]["xet_ranges"], 1, "{usage}");
     assert_eq!(usage["cache"]["xet_bytes"], 300, "{usage}");
-    assert_eq!(usage["cache"]["used_bytes"], 600, "{usage}");
+    assert_eq!(usage["cache"]["partial_bytes"], 70, "{usage}");
+    assert_eq!(usage["cache"]["used_bytes"], 670, "{usage}");
 }
 
 #[tokio::test]
