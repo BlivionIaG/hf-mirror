@@ -1359,3 +1359,138 @@ async fn project_bandwidth_limit_throttles_sync() {
     assert_eq!(projects[0]["name"], "slow", "{resp}");
     assert_eq!(projects[0]["pinned_files"], 1);
 }
+
+fn age_file(path: &std::path::Path, secs: u64) {
+    let t = std::time::SystemTime::now() - Duration::from_secs(secs);
+    std::fs::File::open(path).unwrap().set_modified(t).unwrap();
+}
+
+#[tokio::test]
+async fn eviction_removes_least_recently_used_unpinned_blobs() {
+    let hub = fake_hub(1000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |c| {
+        c.admin_token = Some(ADMIN.into());
+        c.max_cache_size = Some(hf_mirror::projects::ByteSize(1000));
+    })
+    .await;
+    let blobs = dir.path().join("blobs");
+    let name = |c: char| c.to_string().repeat(64);
+    // a: oldest, b, c: older than the grace period, d: just used.
+    for (c, age) in [('a', 3 * 3600), ('b', 2 * 3600), ('c', 1800), ('d', 0)] {
+        let p = blobs.join(name(c));
+        std::fs::write(&p, vec![0u8; 400]).unwrap();
+        age_file(&p, age);
+    }
+    // `b` has a lock left behind by a crashed node: stale, so it doesn't protect it.
+    let stale_lock = blobs.join(format!("{}.lock", name('b')));
+    std::fs::write(&stale_lock, "dead-node\n").unwrap();
+    age_file(&stale_lock, 3600);
+    // An abandoned partial download, and one in progress.
+    std::fs::write(blobs.join(format!("{}.part", name('e'))), vec![0u8; 100]).unwrap();
+    age_file(&blobs.join(format!("{}.part", name('e'))), 3 * 86400);
+    std::fs::write(blobs.join(format!("{}.part", name('f'))), vec![0u8; 50]).unwrap();
+
+    // `a` is pinned by a project.
+    let (status, _) = admin_json(
+        reqwest::Method::PUT,
+        format!("{base}/_mirror/projects/keep"),
+        Some(serde_json::json!({ "repos": [{ "repo": "org/model" }] })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    std::fs::write(
+        dir.path().join("projects/keep/pins.json"),
+        serde_json::json!({ "repos": { "model:org/model@main": {
+            "commit": COMMIT, "synced_at": 0,
+            "files": [{ "path": "x", "etag": name('a'), "size": 400 }]
+        }},
+        // Left by a sync that died (no live sync.lock): must not pin `c`.
+        "pending": [{ "path": "y", "etag": name('c'), "size": 400 }]})
+        .to_string(),
+    )
+    .unwrap();
+
+    let (status, report) =
+        admin_json(reqwest::Method::POST, format!("{base}/_mirror/evict"), None).await;
+    assert_eq!(status, 200, "{report}");
+    // 1750 bytes: drop the stale part (100), then b and c: 850 left, under 90% of 1000.
+    assert_eq!(report["bytes_before"], 1750, "{report}");
+    assert_eq!(report["evicted_blobs"], 2, "{report}");
+    assert_eq!(report["bytes_after"], 850, "{report}");
+    assert_eq!(report["pinned_bytes"], 400);
+    assert!(blobs.join(name('a')).exists(), "pinned");
+    assert!(!blobs.join(name('b')).exists());
+    assert!(!blobs.join(name('c')).exists());
+    assert!(blobs.join(name('d')).exists(), "recently used");
+    assert!(!blobs.join(format!("{}.part", name('e'))).exists());
+    assert!(blobs.join(format!("{}.part", name('f'))).exists());
+
+    let metrics = client()
+        .get(format!("{base}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics.contains("hfmirror_evicted_blobs_total 2"),
+        "{metrics}"
+    );
+
+    // Still over the limit with only pinned / recent data: reported, nothing more deleted.
+    std::fs::write(blobs.join(name('g')), vec![0u8; 400]).unwrap();
+    let (_, report) =
+        admin_json(reqwest::Method::POST, format!("{base}/_mirror/evict"), None).await;
+    assert_eq!(report["evicted_blobs"], 0, "{report}");
+    assert_eq!(report["over_limit"], true);
+    assert_eq!(report["kept_recently_used"], 2);
+}
+
+#[tokio::test]
+async fn serving_a_blob_marks_it_recently_used_and_evicted_files_come_back() {
+    let hub = fake_hub(300_000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |c| {
+        c.admin_token = Some(ADMIN.into());
+        c.max_cache_size = Some(hf_mirror::projects::ByteSize(100_000));
+    })
+    .await;
+    let url = format!("{base}/org/model/resolve/main/weights.bin");
+    let get = || async {
+        client()
+            .get(&url)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+    };
+    assert_eq!(get().await.as_ref(), hub.weights.as_slice());
+    let blob = dir.path().join("blobs").join(hub.sha());
+    let mtime = || std::fs::metadata(&blob).unwrap().modified().unwrap();
+
+    age_file(&blob, 2 * 3600);
+    let aged = mtime();
+    assert_eq!(get().await.as_ref(), hub.weights.as_slice());
+    assert!(
+        mtime() > aged,
+        "a cache hit refreshes the blob's last-used time"
+    );
+
+    age_file(&blob, 2 * 3600);
+    let (_, report) =
+        admin_json(reqwest::Method::POST, format!("{base}/_mirror/evict"), None).await;
+    assert_eq!(report["evicted_blobs"], 1, "{report}");
+    assert!(!blob.exists());
+
+    // The next request downloads it again.
+    let hits = hub.cdn_hits.load(Ordering::SeqCst);
+    assert_eq!(get().await.as_ref(), hub.weights.as_slice());
+    assert_eq!(hub.cdn_hits.load(Ordering::SeqCst), hits + 1);
+
+    let (_, stats) = admin_json(reqwest::Method::GET, format!("{base}/_mirror/stats"), None).await;
+    assert_eq!(stats["eviction"]["max_cache_size"], 100_000, "{stats}");
+}

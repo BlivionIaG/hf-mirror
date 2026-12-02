@@ -36,6 +36,9 @@ use crate::server::SharedState;
 
 /// How often the scheduler checks whether a project's sync window has opened.
 const SCHEDULER_TICK: Duration = Duration::from_secs(30);
+/// How often a running sync records the files it fetched as pinned. Must stay well under
+/// the eviction grace period (`evict::GRACE`).
+const PENDING_PIN_FLUSH: Duration = Duration::from_secs(10);
 
 // ---- definitions --------------------------------------------------------------------------
 
@@ -330,6 +333,10 @@ struct RepoRecord {
 struct Pins {
     #[serde(default)]
     repos: BTreeMap<String, PinnedRepo>,
+    /// Files fetched by the sync in progress, pinned right away so eviction can't remove
+    /// them before the sync ends. Folded into `repos` (and cleared) when it does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending: Vec<FetchedFile>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -473,12 +480,21 @@ impl Projects {
     }
 
     async fn pinned_files(&self, spec: &ProjectSpec) -> HashMap<String, Option<u64>> {
-        let pins: Pins = self.read_json(&spec.name, "pins.json").await;
+        let mut pins: Pins = self.read_json(&spec.name, "pins.json").await;
         let wanted: HashSet<String> = spec.repos.iter().map(RepoSpec::key).collect();
+        // Pending pins only count while their sync is alive; a sync that died leaves them
+        // behind until the next one clears them.
+        let lock = self.dir(&spec.name).join("sync.lock");
+        let sync_alive = tokio::fs::try_exists(&lock).await.unwrap_or(false)
+            && !crate::store::lock_is_stale(&lock).await;
+        if !sync_alive {
+            pins.pending.clear();
+        }
         pins.repos
             .into_iter()
             .filter(|(k, _)| wanted.contains(k))
             .flat_map(|(_, r)| r.files)
+            .chain(pins.pending)
             .map(|f| (f.etag, f.size))
             .collect()
     }
@@ -691,6 +707,12 @@ async fn start(
         }
     };
 
+    // Pending pins left by a sync that died are stale: this run starts its own list.
+    let mut pins: Pins = p.read_json(&spec.name, "pins.json").await;
+    if !pins.pending.is_empty() {
+        pins.pending.clear();
+        write_json(state, &spec.name, "pins.json", &pins).await;
+    }
     let mut sync_state: SyncState = p.read_json(&spec.name, "state.json").await;
     if let Some((day, _)) = window {
         // Another node may have run this window already.
@@ -841,6 +863,22 @@ async fn run_sync(
     // slots (`download_slots`), so a throttled sync never starves clients.
     let limit = spec.bandwidth_limit.map(|b| Arc::new(RateLimit::new(b.0)));
     let concurrency = (state.config.max_concurrent_downloads / 2).max(1);
+    let sink: Arc<Mutex<Vec<FetchedFile>>> = Default::default();
+    let (stop_flusher, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    let flusher = {
+        let (state, name, sink) = (state.clone(), spec.name.clone(), sink.clone());
+        let lease = lease.watch();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(PENDING_PIN_FLUSH) => {
+                        flush_pending(&state, &name, &sink, &lease).await;
+                    }
+                    _ = &mut stopped => return,
+                }
+            }
+        })
+    };
     let mut results: Vec<Option<(String, Vec<FetchedFile>, bool)>> = Vec::new();
     for (i, l) in listings.into_iter().enumerate() {
         let Some((t, commit, files, _)) = l else {
@@ -868,6 +906,7 @@ async fn run_sync(
             concurrency,
             limit: limit.clone(),
             deadline,
+            sink: Some(sink.clone()),
             slots: Some(state.projects.download_slots.clone()),
         };
         let fetched = admin::fetch_files(state, &job, &commit, files, opts).await;
@@ -884,7 +923,10 @@ async fn run_sync(
 
     // 4. Pins: a complete sync replaces the repo's pins; an incomplete one adds to them, so
     // nothing pinned before is released until a newer revision is fully in.
+    let _ = stop_flusher.send(());
+    let _ = flusher.await;
     let mut pins: Pins = state.projects.read_json(&spec.name, "pins.json").await;
+    pins.pending.clear();
     let keys: HashSet<String> = spec.repos.iter().map(RepoSpec::key).collect();
     pins.repos.retain(|k, _| keys.contains(k));
     let before = pins.repos.clone();
@@ -983,6 +1025,29 @@ async fn run_sync(
     .into();
     record.finished_at = Some(now());
     info!("project '{}': sync {}", spec.name, record.status);
+}
+
+/// Add the files fetched since the last flush to `pins.json`'s pending list. Only while this
+/// node holds the sync lease (another node may own `pins.json` now); a failed write keeps the
+/// batch for the next flush.
+async fn flush_pending(
+    state: &SharedState,
+    name: &str,
+    sink: &Mutex<Vec<FetchedFile>>,
+    lease: &crate::store::LeaseWatch,
+) {
+    if sink.lock().unwrap().is_empty() || !lease.held().await {
+        return;
+    }
+    let new: Vec<FetchedFile> = std::mem::take(&mut *sink.lock().unwrap());
+    let mut pins: Pins = state.projects.read_json(name, "pins.json").await;
+    pins.pending.extend(new.iter().cloned());
+    if !write_json(state, name, "pins.json", &pins).await {
+        warn!("project '{name}': cannot save pending pins, will retry");
+        let mut sink = sink.lock().unwrap();
+        let later = std::mem::replace(&mut *sink, new);
+        sink.extend(later);
+    }
 }
 
 /// Bytes pinned, each blob counted once.

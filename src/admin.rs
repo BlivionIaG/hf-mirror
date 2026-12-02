@@ -10,6 +10,7 @@
 //! | `POST /_mirror/prefetch` `{repo, type?, revision?, include?}` | start a background download |
 //! | `GET  /_mirror/jobs`, `GET /_mirror/jobs/{id}` | prefetch progress |
 //! | `GET  /_mirror/stats` | disk usage + counters |
+//! | `POST /_mirror/evict` | run an eviction pass now (needs `max_cache_size`) |
 //! | `GET  /_mirror/search?q=&type=&limit=` | Hub search, filtered by access rules |
 
 #![allow(clippy::result_large_err)] // Err(Response) is the natural shape for handlers
@@ -496,6 +497,8 @@ pub(crate) struct FetchOptions {
     pub limit: Option<Arc<RateLimit>>,
     /// Don't start new files after this (local time); in-flight files finish.
     pub deadline: Option<chrono::NaiveDateTime>,
+    /// Also receives each fetched file as soon as it is in the store.
+    pub sink: Option<Arc<Mutex<Vec<FetchedFile>>>>,
     /// Shared budget: one permit per file in flight (across every job using it).
     pub slots: Option<Arc<tokio::sync::Semaphore>>,
 }
@@ -530,7 +533,12 @@ pub(crate) async fn fetch_files(
     };
     futures_util::stream::iter(files)
         .for_each_concurrent(opts.concurrency.max(1), |(path, size)| {
-            let (fetched, limit, slots) = (&fetched, opts.limit.clone(), opts.slots.clone());
+            let (fetched, limit, sink, slots) = (
+                &fetched,
+                opts.limit.clone(),
+                opts.sink.clone(),
+                opts.slots.clone(),
+            );
             async move {
                 let _permit = match slots {
                     Some(slots) => slots.acquire_owned().await.ok(),
@@ -553,11 +561,15 @@ pub(crate) async fn fetch_files(
                         }
                         job.files_done.fetch_add(1, Ordering::Relaxed);
                         job.bytes_done.fetch_add(size, Ordering::Relaxed);
-                        fetched.lock().unwrap().push(FetchedFile {
+                        let file = FetchedFile {
                             path,
                             etag: meta.etag,
                             size: meta.size,
-                        });
+                        };
+                        if let Some(sink) = &sink {
+                            sink.lock().unwrap().push(file.clone());
+                        }
+                        fetched.lock().unwrap().push(file);
                     }
                     Err(e) => job.set(|s| s.failures.push(json!({ "path": path, "error": e }))),
                 }
@@ -605,6 +617,7 @@ async fn run_prefetch(state: SharedState, job: Arc<Job>, patterns: Vec<regex::Re
         concurrency: state.config.max_concurrent_downloads,
         limit: None,
         deadline: None,
+        sink: None,
         slots: None,
     };
     fetch_files(&state, &job, &commit, files, opts).await;
@@ -639,7 +652,10 @@ pub async fn stats(state: &SharedState) -> OpResult {
             "upstream_bytes": load(&m.upstream_bytes),
             "offline_fallbacks": load(&m.offline_fallbacks),
             "access_denied": load(&m.access_denied),
+            "evicted_blobs": load(&m.evicted_blobs),
+            "evicted_bytes": load(&m.evicted_bytes),
         },
+        "eviction": crate::evict::status(state).await,
     }))
 }
 
@@ -845,6 +861,15 @@ pub fn routes() -> Router<SharedState> {
                     return r;
                 }
                 respond(stats(&s).await)
+            }),
+        )
+        .route(
+            "/_mirror/evict",
+            post(|State(s): State<SharedState>, h: HeaderMap| async move {
+                if let Err(r) = authorize(&s, &h) {
+                    return r;
+                }
+                respond(crate::evict::run(&s).await)
             }),
         )
         .route(

@@ -29,6 +29,9 @@ struct Cli {
     /// Extra host names clients use to reach the mirror (comma-separated), e.g. `hf.example.com`.
     #[arg(long, env = "HF_MIRROR_ALLOWED_HOSTS", value_delimiter = ',')]
     allowed_hosts: Vec<String>,
+    /// Evict least recently used, unpinned files past this size (e.g. `2TB`).
+    #[arg(long, env = "HF_MIRROR_MAX_CACHE_SIZE", value_parser = hf_mirror::projects::ByteSize::parse)]
+    max_cache_size: Option<hf_mirror::projects::ByteSize>,
     /// Serve only from cache, never contact upstream.
     #[arg(long, env = "HF_MIRROR_OFFLINE")]
     offline: bool,
@@ -61,6 +64,9 @@ async fn main() -> anyhow::Result<()> {
         config.hf_token = cli.hf_token;
     }
     config.offline |= cli.offline;
+    if cli.max_cache_size.is_some() {
+        config.max_cache_size = cli.max_cache_size;
+    }
     if cli.admin_token.is_some() {
         config.admin_token = cli.admin_token;
     }
@@ -88,6 +94,13 @@ async fn main() -> anyhow::Result<()> {
         config.upstream,
         if config.offline { " (offline)" } else { "" }
     );
+    match config.max_cache_size {
+        Some(max) => info!(
+            "cache size limit: {} bytes (LRU eviction of unpinned files)",
+            max.0
+        ),
+        None => info!("no cache size limit (set HF_MIRROR_MAX_CACHE_SIZE to enable eviction)"),
+    }
     if config.access.allow.is_empty() && config.access.deny.is_empty() {
         info!("access control: all repos allowed (no allow/deny rules)");
     } else {

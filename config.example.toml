@@ -17,6 +17,11 @@ offline = false
 # asking upstream again. Pinned commit hashes never need upstream once cached.
 revision_ttl_secs = 60
 
+# Keep cached files under this size (e.g. "2TB", "500GiB"): least recently
+# used files not pinned by a replication project are evicted past it.
+# Unset = no limit. Env: HF_MIRROR_MAX_CACHE_SIZE.
+# max_cache_size = "2TB"
+
 # Parallel upstream downloads on this node.
 max_concurrent_downloads = 8
 

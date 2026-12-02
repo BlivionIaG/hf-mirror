@@ -11,6 +11,8 @@ pub struct Metrics {
     pub upstream_bytes: AtomicU64,
     pub offline_fallbacks: AtomicU64,
     pub access_denied: AtomicU64,
+    pub evicted_blobs: AtomicU64,
+    pub evicted_bytes: AtomicU64,
 }
 
 impl Metrics {
@@ -54,6 +56,16 @@ impl Metrics {
                 "hfmirror_access_denied_total",
                 "Requests rejected by the allow/deny lists",
                 &self.access_denied,
+            ),
+            (
+                "hfmirror_evicted_blobs_total",
+                "Cached files deleted to stay under max_cache_size",
+                &self.evicted_blobs,
+            ),
+            (
+                "hfmirror_evicted_bytes_total",
+                "Bytes freed by eviction",
+                &self.evicted_bytes,
             ),
         ];
         let mut out = String::new();

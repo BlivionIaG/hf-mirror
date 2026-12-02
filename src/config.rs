@@ -31,6 +31,9 @@ pub struct Config {
     /// where a web page in a LAN browser talks to the mirror under the attacker's domain.
     pub allowed_hosts: Vec<String>,
     pub access: AccessConfig,
+    /// Upper bound on the size of `blobs/`. Least recently used blobs that no replication
+    /// project pins are evicted past it (see `evict.rs`). Unset: no limit.
+    pub max_cache_size: Option<crate::projects::ByteSize>,
     /// Replication projects: repo sets kept in sync and pinned (see `projects.rs`).
     pub projects: Vec<crate::projects::ProjectSpec>,
 }
@@ -59,6 +62,7 @@ impl Default for Config {
             admin_token: None,
             allowed_hosts: Vec::new(),
             access: AccessConfig::default(),
+            max_cache_size: None,
             projects: Vec::new(),
         }
     }

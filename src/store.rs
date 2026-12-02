@@ -37,6 +37,10 @@ const TAIL_POLL: Duration = Duration::from_millis(50);
 /// Writer flushes to disk (and becomes visible to readers) at least every this many bytes.
 const WRITE_BATCH: usize = 1 << 20;
 const READ_CHUNK: usize = 256 * 1024;
+/// Minimum time between two "last used" updates of a blob (see `touch_if_old`). Must stay
+/// below the eviction grace period (`evict::GRACE`) so a blob served recently is never
+/// eligible for eviction.
+pub(crate) const TOUCH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileMeta {
@@ -264,14 +268,32 @@ impl Store {
         let mut fetch = Some(fetch);
 
         for _ in 0..20 {
+            // A blob not used for a while may be about to be evicted (possibly by another node,
+            // which on NFS would leave us reading a stale handle): record the hit under the
+            // blob's lock, which eviction takes before deleting. A fresh mtime already keeps
+            // eviction away.
+            let needs_touch = tokio::fs::metadata(&blob)
+                .await
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| {
+                    SystemTime::now().duration_since(t).unwrap_or_default() > TOUCH_INTERVAL
+                });
+            // If evicted meanwhile, the open below fails and we download it again. If the lock
+            // stayed busy (eviction on a slow filesystem), don't open a blob that may be
+            // deleted under us: try again.
+            if needs_touch && !self.hold_blob(&meta.etag).await && self.has_blob(&meta.etag).await {
+                continue;
+            }
             if let Ok(file) = tokio::fs::File::open(&blob).await {
-                let len = file.metadata().await.map_err(BlobError::Io)?.len();
+                let m = file.metadata().await.map_err(BlobError::Io)?;
+                let len = m.len();
                 return Ok(BlobReader {
                     file,
                     blob,
                     lock,
                     size: Some(len),
                     complete: true,
+                    touched: None,
                 });
             }
 
@@ -316,6 +338,7 @@ impl Store {
                         lock,
                         size: meta.size,
                         complete: false,
+                        touched: None,
                     });
                 }
                 Ok(false) => {
@@ -356,6 +379,7 @@ impl Store {
                     lock: lock.to_path_buf(),
                     size,
                     complete: false,
+                    touched: None,
                 }));
             }
             if !tokio::fs::try_exists(lock).await.unwrap_or(false) || lock_is_stale(lock).await {
@@ -440,6 +464,34 @@ impl Store {
     /// Whether someone (any node) holds a live lease on `path`.
     pub async fn lease_alive(&self, path: &Path) -> bool {
         tokio::fs::try_exists(path).await.unwrap_or(false) && !lock_is_stale(path).await
+    }
+
+    /// Mark a cached blob as recently used (for LRU eviction).
+    pub async fn touch_blob(&self, etag: &str) {
+        let blob = self.blob_path(etag);
+        if let Ok(mtime) = tokio::fs::metadata(&blob).await.and_then(|m| m.modified()) {
+            touch_if_old(&blob, mtime).await;
+        }
+    }
+
+    /// Record a cache hit for a blob without serving it: under the blob's lock (which eviction
+    /// also takes before deleting), bump its last-used time and check it is still there. True
+    /// means the blob is cached and protected from eviction for at least `evict::GRACE`.
+    pub async fn hold_blob(&self, etag: &str) -> bool {
+        let blob = self.blob_path(etag);
+        let lock = Self::sibling(&blob, ".lock");
+        // The lock is held briefly by eviction, or by a download that just published.
+        for _ in 0..50 {
+            if !self.has_blob(etag).await {
+                return false;
+            }
+            if let Ok(Some(_lease)) = self.try_lease(&lock).await {
+                self.touch_blob(etag).await;
+                return self.has_blob(etag).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
     }
 
     /// Whether the blob is fully cached.
@@ -600,6 +652,21 @@ async fn flush(file: &mut tokio::fs::File, buf: &mut Vec<u8>) -> std::io::Result
     Ok(n)
 }
 
+/// A blob's mtime is its "last used" time for LRU eviction (atime is often disabled, e.g. on
+/// ZFS). Bumped at most once per `TOUCH_INTERVAL` to keep reads cheap.
+async fn touch_if_old(blob: &Path, mtime: SystemTime) {
+    let stale = SystemTime::now()
+        .duration_since(mtime)
+        .is_ok_and(|age| age > TOUCH_INTERVAL);
+    if stale {
+        let blob = blob.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            std::fs::File::open(&blob).and_then(|f| f.set_modified(SystemTime::now()))
+        })
+        .await;
+    }
+}
+
 /// Remove a stale lock without risking removing a fresh one created meanwhile by another
 /// node that took it over first: move it aside atomically, check that what we moved is still
 /// the stale lock we looked at, and put it back (without overwriting) otherwise.
@@ -627,14 +694,38 @@ async fn take_over_stale_lock(path: &Path) {
 pub struct Lease(LockGuard);
 
 impl Lease {
+    /// A handle that can check `held()` from another task.
+    pub fn watch(&self) -> LeaseWatch {
+        LeaseWatch {
+            path: self.0.path.clone(),
+            token: self.0.token.clone(),
+            lost: self.0.lost.clone(),
+        }
+    }
+
+    /// Whether the lock is still ours; see `LeaseWatch::held`.
+    pub async fn held(&self) -> bool {
+        self.watch().held().await
+    }
+}
+
+/// Checks whether a `Lease` is still held, without owning it.
+#[derive(Clone)]
+pub struct LeaseWatch {
+    path: PathBuf,
+    token: String,
+    lost: Arc<AtomicBool>,
+}
+
+impl LeaseWatch {
     /// Whether the lock is still ours. A lease can be lost if this node stalled past the lease
     /// and another node took over, or in the rare race where a takeover cannot put back a lock
     /// it moved aside: work done under it must not be committed then.
     pub async fn held(&self) -> bool {
-        if self.0.lost.load(Ordering::Relaxed) {
+        if self.lost.load(Ordering::Relaxed) {
             return false;
         }
-        let (p, t) = (self.0.path.clone(), self.0.token.clone());
+        let (p, t) = (self.path.clone(), self.token.clone());
         tokio::task::spawn_blocking(move || owns_lock(&p, &t))
             .await
             .unwrap_or(false)
@@ -734,7 +825,7 @@ async fn try_create_lock(path: &Path, token: &str) -> std::io::Result<bool> {
     }
 }
 
-async fn lock_is_stale(path: &Path) -> bool {
+pub(crate) async fn lock_is_stale(path: &Path) -> bool {
     match tokio::fs::metadata(path).await.and_then(|m| m.modified()) {
         Ok(mtime) => SystemTime::now()
             .duration_since(mtime)
@@ -753,6 +844,8 @@ pub struct BlobReader {
     lock: PathBuf,
     size: Option<u64>,
     complete: bool,
+    /// Last "used" bump while streaming, so a long transfer keeps its blob from eviction.
+    touched: Option<std::time::Instant>,
 }
 
 impl BlobReader {
@@ -854,6 +947,24 @@ impl BlobReader {
                                     return Some((Err(e), (r, pos, end, true)));
                                 }
                                 r.complete = true;
+                            }
+                            // A transfer outlasting eviction's grace period keeps its blob.
+                            if r.complete {
+                                let now = std::time::Instant::now();
+                                match r.touched {
+                                    // Opening the blob already counted as a use.
+                                    None => r.touched = Some(now),
+                                    Some(t) if now - t > TOUCH_INTERVAL => {
+                                        r.touched = Some(now);
+                                        if let Ok(mtime) = tokio::fs::metadata(&r.blob)
+                                            .await
+                                            .and_then(|m| m.modified())
+                                        {
+                                            touch_if_old(&r.blob, mtime).await;
+                                        }
+                                    }
+                                    _ => {}
+                                }
                             }
                             return Some((Ok(Bytes::from(buf)), (r, pos + n as u64, end, false)));
                         }
