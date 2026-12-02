@@ -20,7 +20,7 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 ARG TARGETARCH
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/app/target,id=hf-mirror-target-${TARGETARCH} \
     case "$TARGETARCH" in \
       amd64) target=x86_64-unknown-linux-musl ;; \
