@@ -1404,7 +1404,9 @@ async fn eviction_removes_least_recently_used_unpinned_blobs() {
         serde_json::json!({ "repos": { "model:org/model@main": {
             "commit": COMMIT, "synced_at": 0,
             "files": [{ "path": "x", "etag": name('a'), "size": 400 }]
-        }}})
+        }},
+        // Left by a sync that died (no live sync.lock): must not pin `c`.
+        "pending": [{ "path": "y", "etag": name('c'), "size": 400 }]})
         .to_string(),
     )
     .unwrap();

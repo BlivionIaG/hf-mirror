@@ -473,8 +473,16 @@ impl Projects {
     }
 
     async fn pinned_files(&self, spec: &ProjectSpec) -> HashMap<String, Option<u64>> {
-        let pins: Pins = self.read_json(&spec.name, "pins.json").await;
+        let mut pins: Pins = self.read_json(&spec.name, "pins.json").await;
         let wanted: HashSet<String> = spec.repos.iter().map(RepoSpec::key).collect();
+        // Pending pins only count while their sync is alive; a sync that died leaves them
+        // behind until the next one clears them.
+        let lock = self.dir(&spec.name).join("sync.lock");
+        let sync_alive = tokio::fs::try_exists(&lock).await.unwrap_or(false)
+            && !crate::store::lock_is_stale(&lock).await;
+        if !sync_alive {
+            pins.pending.clear();
+        }
         pins.repos
             .into_iter()
             .filter(|(k, _)| wanted.contains(k))
@@ -667,6 +675,12 @@ async fn start(
             ))
         })?;
 
+    // Pending pins left by a sync that died are stale: this run starts its own list.
+    let mut pins: Pins = p.read_json(&spec.name, "pins.json").await;
+    if !pins.pending.is_empty() {
+        pins.pending.clear();
+        write_json(state, &spec.name, "pins.json", &pins).await;
+    }
     let mut sync_state: SyncState = p.read_json(&spec.name, "state.json").await;
     if let Some((day, _)) = window {
         // Another node may have run this window already.

@@ -253,14 +253,14 @@ The scheduler checks every 30 s on each node. When a project's window is open an
 
 **Pins** are what eviction must keep: `Projects::pinned()` returns every etag in `pins.json` whose repo is still listed in its project, so removing a repo from a project (or deleting the project) releases its files without touching the blobs.
 
-While a sync runs, every fetched file is also appended to `pins.json`'s `pending` list (flushed every 10 s), so eviction can't remove it before the sync ends; the end of the sync folds them into the repo entries and clears the list.
+While a sync runs, every fetched file is also appended to `pins.json`'s `pending` list (flushed every 10 s), so eviction can't remove it before the sync ends; the end of the sync folds them into the repo entries and clears the list. Pending entries only count while the project's `sync.lock` lease is alive, and the next sync clears what a dead one left behind.
 
 ## Eviction
 
 With `max_cache_size` set, `src/evict.rs` runs a pass every minute on each node. A pass takes `meta/evict.lock` (lease), so only one node evicts at a time, then:
 
 1. scans `blobs/`: complete blobs, `.part` files and `.lock` names. Usage counts blobs and parts;
-2. if usage is over the limit: deletes `.part` files with no live lock that nobody has written for 24 h, then sorts unpinned blobs without a live lock (a stale lock left by a crash is ignored) by mtime and deletes the oldest until usage is under 90% of the limit. Each blob's mtime is checked again just before deleting it, and blobs used in the last 10 minutes are kept.
+2. if usage is over the limit: deletes `.part` files with no live lock that nobody has written for 24 h, then sorts unpinned blobs without a live lock (a stale lock left by a crash is ignored) by mtime and deletes the oldest until usage is under 90% of the limit. Each blob's mtime is checked again just before deleting it, and blobs used in the last 10 minutes are kept (the check allows for the 5-minute touch interval).
 
 **Last used = mtime.** `atime` is usually off (and is off in the recommended ZFS setup), so the mirror bumps a blob's mtime itself when it serves it or a prefetch finds it cached, at most every 5 minutes per blob. A freshly downloaded blob's mtime is its download time. Nothing else depends on blob mtimes (integrity is the content hash, and readers compare inode numbers).
 

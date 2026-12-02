@@ -147,7 +147,9 @@ pub async fn run(state: &SharedState) -> OpResult {
                 Ok(t) => t,
                 Err(_) => continue,
             };
-            if age(mtime) < GRACE {
+            // A hit within TOUCH_INTERVAL of the last bump leaves mtime unchanged, so allow
+            // for it: any use in the last GRACE keeps the blob.
+            if age(mtime) < GRACE + crate::store::TOUCH_INTERVAL {
                 kept_recent += 1;
                 continue;
             }

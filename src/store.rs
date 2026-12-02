@@ -741,7 +741,7 @@ async fn try_create_lock(path: &Path, token: &str) -> std::io::Result<bool> {
     }
 }
 
-async fn lock_is_stale(path: &Path) -> bool {
+pub(crate) async fn lock_is_stale(path: &Path) -> bool {
     match tokio::fs::metadata(path).await.and_then(|m| m.modified()) {
         Ok(mtime) => SystemTime::now()
             .duration_since(mtime)
