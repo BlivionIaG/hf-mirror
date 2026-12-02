@@ -95,16 +95,35 @@ Then ask things like "is Qwen3-32B in the mirror?" or "prefetch the Q4_K_M GGUF 
 
 ## How it works
 
+```mermaid
+flowchart TD
+    C["Your machines<br/>HF_ENDPOINT set to the mirror"] -->|request| A{"Repo allowed?<br/>deny list, allow list"}
+    A -->|no| X["403, nothing fetched"]
+    A -->|yes| H{"File already<br/>on disk?"}
+    H -->|"hit"| S
+    H -->|"miss"| L["Take the .lock:<br/>one download per file,<br/>whichever node asks"]
+    L --> U["Hugging Face<br/>CDN or XET bridge"]
+    U -->|bytes| P
+    subgraph disk["Shared storage (ZFS or NFS)"]
+        P["blobs/….part<br/>other clients read it<br/>while it downloads"] --> V{"sha256 / sha1<br/>matches?"}
+        V -->|yes| R["Rename into<br/>blobs/&lt;sha256&gt;"]
+        R --> S["Serve from disk"]
+    end
+    V -->|"no: discard, retry"| U
+    S -->|"file at LAN speed"| C
 ```
-clients ──HF_ENDPOINT──▶ hf-mirror ──(miss)──▶ huggingface.co ─▶ CDN / XET bridge
-                            │
-                            ▼
-                       cache_dir/
-                         blobs/<sha256|sha1>              file contents (verified)
-                         blobs/<…>.part / .lock            in-progress download + owner lease
-                         meta/refs/…                       branch -> commit
-                         meta/files/…                      (commit, path) -> etag, size
-                         meta/api/…                        cached /api JSON
+
+The second machine that asks for a model gets it from disk at LAN speed. Only a miss uses your internet link, and only once.
+
+Storage layout:
+
+```
+cache_dir/
+  blobs/<sha256|sha1>      file contents, verified
+  blobs/<…>.part / .lock   in-progress download + owner lease
+  meta/refs/…              branch -> commit
+  meta/files/…             (commit, path) -> etag, size
+  meta/api/…               cached /api JSON
 ```
 
 1. `HEAD /{repo}/resolve/{rev}/{file}`: the mirror asks the Hub (or its cache, for pinned commits and when offline) for the commit, etag and size. It answers with the headers `huggingface_hub` expects and drops the XET ones.
