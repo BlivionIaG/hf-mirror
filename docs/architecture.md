@@ -262,9 +262,9 @@ While a sync runs, every fetched file is also appended to `pins.json`'s `pending
 With `max_cache_size` set, `src/evict.rs` runs a pass every minute on each node. A pass takes `meta/evict.lock` (lease), so only one node evicts at a time, then:
 
 1. scans `blobs/`: complete blobs, `.part` files and `.lock` names. Usage counts blobs and parts;
-2. if usage is over the limit: deletes `.part` files with no live lock that nobody has written for 24 h, then sorts unpinned blobs without a live lock (a stale lock left by a crash is ignored) by mtime and deletes the oldest until usage is under 90% of the limit. Each blob's mtime is checked again just before deleting it, and blobs used in the last 10 minutes are kept (the check allows for the 5-minute touch interval).
+2. if usage is over the limit: deletes `.part` files with no live lock that nobody has written for 24 h, then sorts unpinned blobs without a live lock (a stale lock left by a crash is ignored) by mtime and deletes the oldest until usage is under 90% of the limit. Each blob is deleted while holding its `.lock` lease, with its mtime checked again first, and blobs used in the last 10 minutes are kept (the check allows for the 5-minute touch interval).
 
-**Last used = mtime.** `atime` is usually off (and is off in the recommended ZFS setup), so the mirror bumps a blob's mtime itself when it serves it or a prefetch finds it cached, at most every 5 minutes per blob. A freshly downloaded blob's mtime is its download time. Nothing else depends on blob mtimes (integrity is the content hash, and readers compare inode numbers).
+**Last used = mtime.** `atime` is usually off (and is off in the recommended ZFS setup), so the mirror bumps a blob's mtime itself when it serves it or a prefetch finds it cached, at most every 5 minutes per blob, and again every 5 minutes during a long transfer. When the mtime is old, the bump happens under the blob's `.lock` lease, the one eviction takes, so a node never starts reading (or pins) a blob another node is deleting at that moment. A freshly downloaded blob's mtime is its download time. Nothing else depends on blob mtimes (integrity is the content hash, and readers compare inode numbers).
 
 **Why it's safe with in-flight work:**
 - a download in progress is a `.part` plus a live `.lock`, never a candidate;

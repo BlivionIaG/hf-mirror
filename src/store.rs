@@ -268,18 +268,29 @@ impl Store {
         let mut fetch = Some(fetch);
 
         for _ in 0..20 {
+            // A blob not used for a while may be about to be evicted (possibly by another node,
+            // which on NFS would leave us reading a stale handle): record the hit under the
+            // blob's lock, which eviction takes before deleting. A fresh mtime already keeps
+            // eviction away.
+            let needs_touch = tokio::fs::metadata(&blob)
+                .await
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| {
+                    SystemTime::now().duration_since(t).unwrap_or_default() > TOUCH_INTERVAL
+                });
+            if needs_touch {
+                self.hold_blob(&meta.etag).await; // if evicted meanwhile, the open below fails
+            }
             if let Ok(file) = tokio::fs::File::open(&blob).await {
                 let m = file.metadata().await.map_err(BlobError::Io)?;
                 let len = m.len();
-                if let Ok(mtime) = m.modified() {
-                    touch_if_old(&blob, mtime).await;
-                }
                 return Ok(BlobReader {
                     file,
                     blob,
                     lock,
                     size: Some(len),
                     complete: true,
+                    touched: None,
                 });
             }
 
@@ -324,6 +335,7 @@ impl Store {
                         lock,
                         size: meta.size,
                         complete: false,
+                        touched: None,
                     });
                 }
                 Ok(false) => {
@@ -364,6 +376,7 @@ impl Store {
                     lock: lock.to_path_buf(),
                     size,
                     complete: false,
+                    touched: None,
                 }));
             }
             if !tokio::fs::try_exists(lock).await.unwrap_or(false) || lock_is_stale(lock).await {
@@ -828,6 +841,8 @@ pub struct BlobReader {
     lock: PathBuf,
     size: Option<u64>,
     complete: bool,
+    /// Last "used" bump while streaming, so a long transfer keeps its blob from eviction.
+    touched: Option<std::time::Instant>,
 }
 
 impl BlobReader {
@@ -929,6 +944,24 @@ impl BlobReader {
                                     return Some((Err(e), (r, pos, end, true)));
                                 }
                                 r.complete = true;
+                            }
+                            // A transfer outlasting eviction's grace period keeps its blob.
+                            if r.complete {
+                                let now = std::time::Instant::now();
+                                match r.touched {
+                                    // Opening the blob already counted as a use.
+                                    None => r.touched = Some(now),
+                                    Some(t) if now - t > TOUCH_INTERVAL => {
+                                        r.touched = Some(now);
+                                        if let Ok(mtime) = tokio::fs::metadata(&r.blob)
+                                            .await
+                                            .and_then(|m| m.modified())
+                                        {
+                                            touch_if_old(&r.blob, mtime).await;
+                                        }
+                                    }
+                                    _ => {}
+                                }
                             }
                             return Some((Ok(Bytes::from(buf)), (r, pos + n as u64, end, false)));
                         }
