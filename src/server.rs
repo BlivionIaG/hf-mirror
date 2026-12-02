@@ -24,9 +24,9 @@ use futures_util::StreamExt;
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
-use crate::access::AccessControl;
+use crate::access::{AccessControl, Decision};
 use crate::config::Config;
-use crate::hub::{self, is_commit, ResolvePath};
+use crate::hub::{self, is_commit, ApiTarget, RepoType, ResolvePath};
 use crate::metrics::Metrics;
 use crate::store::{normalize_etag, Download, FileMeta, Store};
 
@@ -91,27 +91,31 @@ impl AppState {
     }
 
     /// `Authorization` to send upstream: the client's own, else the configured token.
-    fn upstream_auth(&self, headers: &HeaderMap) -> Option<HeaderValue> {
+    /// The mirror's token is only lent for repo-scoped reads (that passed the access check),
+    /// never for account-level endpoints such as `/api/whoami-v2`.
+    fn upstream_auth(&self, headers: &HeaderMap, lend_token: bool) -> Option<HeaderValue> {
         headers.get(header::AUTHORIZATION).cloned().or_else(|| {
             self.config
                 .hf_token
                 .as_ref()
+                .filter(|_| lend_token)
                 .and_then(|t| HeaderValue::from_str(&format!("Bearer {t}")).ok())
         })
     }
 
-    fn check_access(&self, repo: &str) -> Result<(), Response> {
-        if self.access.is_allowed(repo) {
-            Ok(())
-        } else {
-            Metrics::inc(&self.metrics.access_denied);
-            warn!("access denied for {repo}");
-            Err(error(
-                StatusCode::FORBIDDEN,
-                "RepoNotAllowed",
-                "Repository access denied by mirror policy",
-            ))
-        }
+    fn check_access(&self, repo_type: RepoType, repo: &str) -> Result<(), Response> {
+        let reason = match self.access.check(repo_type, repo) {
+            Decision::Allowed => return Ok(()),
+            Decision::Denied(rule) => format!("matches deny rule '{rule}'"),
+            Decision::NotAllowed => "matches no allow rule".to_string(),
+        };
+        Metrics::inc(&self.metrics.access_denied);
+        warn!("access denied: {} {repo} {reason}", repo_type.plural());
+        Err(error(
+            StatusCode::FORBIDDEN,
+            "RepoNotAllowed",
+            "Repository access denied by mirror policy",
+        ))
     }
 }
 
@@ -147,7 +151,7 @@ async fn resolve(
     headers: HeaderMap,
     rp: ResolvePath,
 ) -> Response {
-    if let Err(resp) = state.check_access(&rp.repo) {
+    if let Err(resp) = state.check_access(rp.repo_type, &rp.repo) {
         return resp;
     }
     let meta = match file_meta(&state, &rp, &headers).await {
@@ -194,7 +198,7 @@ async fn resolve(
             .unwrap_or_else(internal);
     }
 
-    let auth = state.upstream_auth(&headers);
+    let auth = state.upstream_auth(&headers, true);
     if state.config.offline && !state.store.has_blob(&meta.etag).await {
         return error(
             StatusCode::GATEWAY_TIMEOUT,
@@ -272,7 +276,7 @@ async fn file_meta(
         .api_client
         .head(&url)
         .header(header::ACCEPT_ENCODING, "identity");
-    if let Some(auth) = state.upstream_auth(headers) {
+    if let Some(auth) = state.upstream_auth(headers, true) {
         req = req.header(header::AUTHORIZATION, auth);
     }
     let resp = match req.send().await {
@@ -482,10 +486,33 @@ fn parse_range(value: &str, size: Option<u64>) -> Result<Option<(u64, u64)>, ()>
 
 async fn api(state: SharedState, req: Request) -> Response {
     let path = req.uri().path().to_string();
-    if let Some(repo) = hub::api_repo(&path) {
-        if let Err(resp) = state.check_access(&repo) {
-            return resp;
+    let repo_scoped = match hub::api_target(&path) {
+        ApiTarget::Global => false,
+        ApiTarget::Repo(repo_type, repo) => {
+            if let Err(resp) = state.check_access(repo_type, &repo) {
+                return resp;
+            }
+            true
         }
+        ApiTarget::Invalid => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "InvalidRepoId",
+                "Invalid repository id",
+            );
+        }
+    };
+    // The mirror is read-only: no uploads, commits, repo creation, settings changes...
+    // (they would run with the mirror's token, on behalf of whoever can reach it).
+    // `paths-info` is a read that happens to use POST.
+    let read_only = matches!(*req.method(), Method::GET | Method::HEAD)
+        || (req.method() == Method::POST && repo_scoped && path.contains("/paths-info/"));
+    if !read_only {
+        return error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "MirrorReadOnly",
+            "This mirror is read-only; send writes to the Hub directly",
+        );
     }
     let path_and_query = req
         .uri()
@@ -496,7 +523,7 @@ async fn api(state: SharedState, req: Request) -> Response {
     // Cached API responses are partitioned by caller identity: auth-dependent answers
     // (whoami, private/gated repo info) must never be replayed to a different caller.
     let identity = state
-        .upstream_auth(req.headers())
+        .upstream_auth(req.headers(), repo_scoped)
         .map(|v| crate::store::sha256_hex(v.as_bytes()))
         .unwrap_or_else(|| "anonymous".to_string());
     let cache_key = format!("{identity} {path_and_query}");
@@ -520,7 +547,7 @@ async fn api(state: SharedState, req: Request) -> Response {
             upstream = upstream.header(k, v);
         }
     }
-    if let Some(auth) = state.upstream_auth(&parts.headers) {
+    if let Some(auth) = state.upstream_auth(&parts.headers, repo_scoped) {
         upstream = upstream.header(header::AUTHORIZATION, auth);
     }
     upstream = upstream.header(header::ACCEPT_ENCODING, "identity");

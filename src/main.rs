@@ -64,6 +64,14 @@ async fn main() -> anyhow::Result<()> {
         config.upstream,
         if config.offline { " (offline)" } else { "" }
     );
+    if config.access.allow.is_empty() && config.access.deny.is_empty() {
+        info!("access control: all repos allowed (no allow/deny rules)");
+    } else {
+        info!(
+            "access control: allow {:?}, deny {:?}",
+            config.access.allow, config.access.deny
+        );
+    }
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     let app = hf_mirror::server::router(config)?;
     axum::serve(listener, app)

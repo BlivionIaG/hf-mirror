@@ -21,7 +21,12 @@ revision_ttl_secs = 60
 max_concurrent_downloads = 8
 
 [access]
-# Empty allow list = every repo is allowed. `*` is a wildcard.
+# Glob patterns on repo ids (`*` = anything). Case-insensitive, like the Hub.
+# Prefix with models/, datasets/ or spaces/ to target one repo type; without a
+# prefix a rule applies to all three. Deny is checked first and always wins.
+# An empty allow list allows every repo that isn't denied.
+# Applies to file downloads and to every repo-scoped /api call, cached or not.
 allow = []
-# Deny wins over allow.
+# allow = ["meta-llama/*", "Qwen/*", "mistralai/*", "datasets/HuggingFaceFW/*"]
 deny = []
+# deny = ["*/private-*", "spaces/*"]

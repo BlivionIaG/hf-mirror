@@ -41,13 +41,24 @@ Everything works without a config file. Settings come from flags, environment va
 | `--offline` | `HF_MIRROR_OFFLINE` | `false` | Serve from cache only |
 | `--config` | `HF_MIRROR_CONFIG` | none | TOML file: also `revision_ttl_secs`, `max_concurrent_downloads`, `[access]` |
 
-Allow/deny lists in the config file (`*` is a wildcard; deny wins; an empty allow list allows everything):
+### Access control (allow/deny lists)
+
+Restrict which repos the mirror will fetch and serve, in the config file:
 
 ```toml
 [access]
-allow = ["meta-llama/*", "Qwen/*"]
-deny = ["*/private-*"]
+allow = ["meta-llama/*", "Qwen/*", "datasets/HuggingFaceFW/*"]
+deny  = ["*/private-*", "spaces/*"]
 ```
+
+- Patterns are globs on `org/name` (`*` matches anything) and are anchored: `microsoft/*` doesn't match `not-microsoft/x`.
+- Matching is **case-insensitive**, like the Hub, so `Meta-Llama/…` can't slip past a `meta-llama/*` rule.
+- Optional `models/`, `datasets/` or `spaces/` prefixes limit a rule to one repo type. A rule without a prefix applies to all types.
+- **Deny wins.** An empty allow list means "everything not denied".
+- Rules apply to file downloads (`resolve`) **and** every repo-scoped `/api` call, before any cache lookup, so a denied repo isn't served even if it's already cached. Malformed repo ids (encoded slashes, `..`, `--`) are rejected outright, and any URL shape the mirror doesn't know returns 404.
+- Denials return `403` with `X-Error-Code: RepoNotAllowed`, are logged with the rule that matched, and are counted in `hfmirror_access_denied_total`.
+
+The mirror is also **read-only**: uploads, commits, repo creation and settings changes are refused with `405`. Your `HF_TOKEN` is only used for reading repos that pass the rules, never for account endpoints like `whoami`.
 
 > **Note:** the mirror is meant for a trusted home or lab network. Anything it has cached, including gated models fetched with your `HF_TOKEN`, is served to anyone who can reach it. Don't expose it to the internet.
 

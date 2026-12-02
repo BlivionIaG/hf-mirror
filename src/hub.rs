@@ -105,18 +105,44 @@ pub fn parse_resolve(path: &str) -> Option<ResolvePath> {
     })
 }
 
-/// Repo id referenced by an `/api/{models,datasets,spaces}/{org}/{name}...` path, if any.
-pub fn api_repo(path: &str) -> Option<String> {
-    let rest = path.strip_prefix("/api/")?;
-    let rest = ["models/", "datasets/", "spaces/"]
-        .iter()
-        .find_map(|p| rest.strip_prefix(p))?;
-    let mut segs = rest.split('/').filter(|s| !s.is_empty());
-    let first = decode(segs.next()?)?;
-    match segs.next().and_then(decode) {
-        Some(second) => Some(format!("{first}/{second}")),
-        None => Some(first),
+/// What an `/api/...` path refers to, for access control.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ApiTarget {
+    /// Not tied to one repo (`/api/models?search=`, `/api/whoami-v2`, ...).
+    Global,
+    /// `/api/{models,datasets,spaces}/{org}/{name}[/...]`
+    Repo(RepoType, String),
+    /// Looks repo-scoped but the repo id is malformed (encoded slashes, `..`, ...). Rejected,
+    /// so an odd spelling can never slip past a deny rule.
+    Invalid,
+}
+
+pub fn api_target(path: &str) -> ApiTarget {
+    let Some(rest) = path.strip_prefix("/api/") else {
+        return ApiTarget::Global;
+    };
+    let (repo_type, rest) = if let Some(r) = rest.strip_prefix("models/") {
+        (RepoType::Model, r)
+    } else if let Some(r) = rest.strip_prefix("datasets/") {
+        (RepoType::Dataset, r)
+    } else if let Some(r) = rest.strip_prefix("spaces/") {
+        (RepoType::Space, r)
+    } else {
+        return ApiTarget::Global;
+    };
+    let segs: Vec<&str> = rest.split('/').collect();
+    let take = match segs.as_slice() {
+        [] | [""] => return ApiTarget::Global,
+        [_] => 1,
+        // A legacy single-name repo followed by an action looks like `gpt2/revision/main`;
+        // anything else is `org/name/...`.
+        _ => 2,
+    };
+    let repo = &segs[..take];
+    if !repo.iter().all(|s| is_valid_repo_segment(s)) {
+        return ApiTarget::Invalid;
     }
+    ApiTarget::Repo(repo_type, repo.join("/"))
 }
 
 fn split_repo_type(path: &str) -> (RepoType, &str) {
@@ -203,18 +229,29 @@ mod tests {
     }
 
     #[test]
-    fn api_repo_extraction() {
+    fn api_targets() {
+        use ApiTarget::*;
         assert_eq!(
-            api_repo("/api/models/org/name/revision/main").as_deref(),
-            Some("org/name")
+            api_target("/api/models/org/name/revision/main"),
+            Repo(RepoType::Model, "org/name".into())
         );
         assert_eq!(
-            api_repo("/api/datasets/org/name").as_deref(),
-            Some("org/name")
+            api_target("/api/datasets/org/name"),
+            Repo(RepoType::Dataset, "org/name".into())
         );
-        assert_eq!(api_repo("/api/models/gpt2").as_deref(), Some("gpt2"));
-        assert_eq!(api_repo("/api/models"), None);
-        assert_eq!(api_repo("/api/whoami-v2"), None);
+        assert_eq!(
+            api_target("/api/models/gpt2"),
+            Repo(RepoType::Model, "gpt2".into())
+        );
+        assert_eq!(api_target("/api/models"), Global);
+        assert_eq!(api_target("/api/models/"), Global);
+        assert_eq!(api_target("/api/whoami-v2"), Global);
+        assert_eq!(
+            api_target("/api/models/evil%2Fmodel/revision/main"),
+            Invalid
+        );
+        assert_eq!(api_target("/api/models//evil/model"), Invalid);
+        assert_eq!(api_target("/api/models/org/../x"), Invalid);
     }
 
     #[test]

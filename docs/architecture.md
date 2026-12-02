@@ -30,7 +30,7 @@ flowchart LR
 | `src/hub.rs` | Parsing and validating Hub URLs (`/{repo}/resolve/{rev}/{file}`, `/api/{type}s/{repo}`), building upstream URLs |
 | `src/server.rs` | HTTP handlers: resolve metadata, serve files, background downloads, `/api` proxy and cache, error format |
 | `src/store.rs` | On-disk layout, metadata and API cache, blob locking, checksum verification, readers that follow an in-progress download |
-| `src/access.rs` | Allow/deny glob lists on repo ids |
+| `src/access.rs` | Allow/deny rules on repo ids (case-insensitive globs, optional repo-type prefix) |
 | `src/metrics.rs` | Prometheus counters for `/metrics` |
 
 ## Cache layout
@@ -120,6 +120,32 @@ sequenceDiagram
 Proxied to upstream, with the request body streamed and no redirect following. A successful JSON `GET` up to 32 MiB is saved to `meta/api/`. When upstream answers 5xx or 429, can't be reached, or `--offline` is set, the saved copy is served with `X-Mirror-Cache: stale`. This is what lets `snapshot_download` work offline: it calls `/api/models/{repo}/revision/{rev}` and `/tree/…` before downloading files.
 
 Other paths return 404. The mirror doesn't proxy the Hub website.
+
+## Access control
+
+`src/access.rs`, applied in `src/server.rs` before anything else:
+
+```mermaid
+flowchart LR
+    R["request"] --> K{"known shape?<br/>resolve / /api/..."}
+    K -- no --> N404["404"]
+    K -- "malformed repo id" --> N400["400"]
+    K -- yes --> D{"matches a deny rule?"}
+    D -- yes --> F403["403 RepoNotAllowed"]
+    D -- no --> A{"allow list empty<br/>or matches?"}
+    A -- no --> F403
+    A -- yes --> W{"write method?"}
+    W -- yes --> F405["405 MirrorReadOnly"]
+    W -- no --> OK["metadata / cache / upstream"]
+```
+
+- **Inputs:** the repo type plus `org/name`, from `parse_resolve` (file routes) or `api_target` (`/api/{models,datasets,spaces}/{org}/{name}/…`). Both validate every segment against the Hub's repo-id rules before any decision, so `%2F`, `..`, `--` and empty segments are rejected instead of being interpreted.
+- **Matching:** anchored, case-insensitive globs, with an optional `models/`, `datasets/` or `spaces/` prefix. Deny rules first, then allow rules.
+- **Fail-closed routing:** only `resolve` and `/api/*` are proxied. Website paths (`/org/name`, `/blob/`, `/tree/`, `/raw/`) aren't, so there's no unchecked route to a repo.
+- **Before the cache:** the check runs before any lookup in memory or on disk, so changing the rules takes effect immediately for already-cached repos (after a restart, since config is read at startup).
+- **Read-only:** `/api` only accepts `GET`/`HEAD`, plus `POST …/paths-info/…`, which is a read. A home client can never use the mirror (and its token) to push, delete or create repos.
+- **Token lending:** the configured `HF_TOKEN` is attached only to file downloads and repo-scoped `/api` reads that passed the check. Global endpoints (`/api/whoami-v2`, …) only ever see the client's own token.
+- Repo renames are relayed as redirects, and the client's follow-up request for the new name is checked again.
 
 ## XET handling
 

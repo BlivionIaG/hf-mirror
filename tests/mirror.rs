@@ -127,6 +127,18 @@ async fn hub_handler(State(hub): State<Arc<Hub>>, req: Request) -> Response {
             .body(Body::empty())
             .unwrap();
     }
+    if path == "/api/whoami-v2" || path.starts_with("/api/repos/") {
+        let auth = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("none")
+            .to_string();
+        return Response::builder()
+            .header("content-type", "application/json")
+            .body(Body::from(format!("{{\"auth\":\"{auth}\"}}")))
+            .unwrap();
+    }
     if path == "/api/models/org/model" {
         return Response::builder()
             .header("content-type", "application/json")
@@ -506,4 +518,100 @@ async fn cached_api_responses_are_not_shared_between_callers() {
     );
     let anon = client().get(&url).send().await.unwrap();
     assert_ne!(anon.status(), 200);
+}
+
+#[tokio::test]
+async fn access_rules_cannot_be_bypassed() {
+    let hub = fake_hub(1000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |c| {
+        c.access.allow = vec!["org/*".into(), "Good/*".into()];
+        c.access.deny = vec!["org/secret*".into(), "datasets/*".into()];
+    })
+    .await;
+    let status = |path: &'static str| {
+        let url = format!("{base}{path}");
+        async move { client().get(url).send().await.unwrap().status().as_u16() }
+    };
+    // Allowed.
+    assert_eq!(status("/api/models/org/model").await, 200);
+    // Deny rule, any casing, files and API alike.
+    for p in [
+        "/org/secret-model/resolve/main/x",
+        "/ORG/Secret-Model/resolve/main/x",
+        "/api/models/org/secret-model",
+        "/api/models/Org/SECRET-model/revision/main",
+    ] {
+        assert_eq!(status(p).await, 403, "{p}");
+    }
+    // Not in the allow list.
+    assert_eq!(status("/other/model/resolve/main/x").await, 403);
+    assert_eq!(status("/api/spaces/other/app").await, 403);
+    // Typed deny rule: datasets blocked even for an allowed org.
+    assert_eq!(status("/datasets/org/data/resolve/main/x").await, 403);
+    assert_eq!(status("/api/datasets/org/data").await, 403);
+    // Odd spellings are rejected rather than parsed loosely.
+    assert_eq!(
+        status("/api/models/org%2Fsecret-model/revision/main").await,
+        400
+    );
+    assert_eq!(status("/api/models//org/secret-model").await, 400);
+    assert_eq!(status("/org%2Fsecret-model/resolve/main/x").await, 404);
+    // Website / unknown paths are never proxied.
+    assert_eq!(status("/org/secret-model/blob/main/x").await, 404);
+    assert_eq!(status("/org/secret-model").await, 404);
+}
+
+#[tokio::test]
+async fn mirror_is_read_only_and_does_not_lend_its_token_to_account_endpoints() {
+    let hub = fake_hub(1000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |c| {
+        c.hf_token = Some("mirror-secret".into())
+    })
+    .await;
+
+    for (method, path) in [
+        (Method::POST, "/api/repos/create"),
+        (Method::DELETE, "/api/repos/delete"),
+        (Method::POST, "/api/models/org/model/commit/main"),
+        (Method::PUT, "/api/models/org/model/settings"),
+    ] {
+        let resp = client()
+            .request(method.clone(), format!("{base}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 405, "{method} {path}");
+    }
+    // Read-only POST is fine.
+    let resp = client()
+        .post(format!("{base}/api/models/org/model/paths-info/main"))
+        .body("paths=config.json")
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(resp.status(), 405);
+
+    // Account endpoint: the mirror's token is not used...
+    let body = client()
+        .get(format!("{base}/api/whoami-v2"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("\"none\""), "{body}");
+    // ...but a client's own token is forwarded.
+    let body = client()
+        .get(format!("{base}/api/whoami-v2"))
+        .bearer_auth("client-token")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("client-token"), "{body}");
 }
