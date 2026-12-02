@@ -271,6 +271,13 @@ pub(crate) async fn upstream_listing(
             }
         }
     }
+    if url.is_some() {
+        // Never treat a cut-off listing as the whole repo (a project would pin a subset).
+        return Err(OpError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("{repo} has more than {MAX_TREE_PAGES} pages of files; listing incomplete"),
+        ));
+    }
     Ok((commit, files))
 }
 
@@ -489,6 +496,8 @@ pub(crate) struct FetchOptions {
     pub limit: Option<Arc<RateLimit>>,
     /// Don't start new files after this (local time); in-flight files finish.
     pub deadline: Option<chrono::NaiveDateTime>,
+    /// Shared budget: one permit per file in flight (across every job using it).
+    pub slots: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 /// A file a job made sure is in the blob store.
@@ -521,8 +530,12 @@ pub(crate) async fn fetch_files(
     };
     futures_util::stream::iter(files)
         .for_each_concurrent(opts.concurrency.max(1), |(path, size)| {
-            let (fetched, limit) = (&fetched, opts.limit.clone());
+            let (fetched, limit, slots) = (&fetched, opts.limit.clone(), opts.slots.clone());
             async move {
+                let _permit = match slots {
+                    Some(slots) => slots.acquire_owned().await.ok(),
+                    None => None,
+                };
                 if past_deadline() {
                     job.files_skipped.fetch_add(1, Ordering::Relaxed);
                     return;
@@ -592,6 +605,7 @@ async fn run_prefetch(state: SharedState, job: Arc<Job>, patterns: Vec<regex::Re
         concurrency: state.config.max_concurrent_downloads,
         limit: None,
         deadline: None,
+        slots: None,
     };
     fetch_files(&state, &job, &commit, files, opts).await;
 }

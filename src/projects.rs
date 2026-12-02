@@ -343,6 +343,9 @@ pub struct Projects {
     root: PathBuf,
     from_config: Vec<ProjectSpec>,
     running: Mutex<HashMap<String, Arc<Run>>>,
+    /// Files all project syncs on this node may download at once: half the download slots,
+    /// so clients always keep the other half however many projects sync together.
+    download_slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// A sync in progress on this node.
@@ -382,6 +385,9 @@ impl Projects {
             root: config.cache_dir.join("projects"),
             from_config: config.projects.clone(),
             running: Mutex::new(HashMap::new()),
+            download_slots: Arc::new(tokio::sync::Semaphore::new(
+                (config.max_concurrent_downloads / 2).max(1),
+            )),
         })
     }
 
@@ -571,8 +577,7 @@ pub async fn put(state: &SharedState, mut spec: ProjectSpec) -> OpResult {
     }
     let json = serde_json::to_vec_pretty(&spec).map_err(|e| bad(e.to_string()))?;
     let path = p.dir(&spec.name).join("project.json");
-    state.store.write_atomic(&path, &json).await;
-    if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
+    if !state.store.write_atomic(&path, &json).await {
         return Err(OpError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("cannot write {}", path.display()),
@@ -796,8 +801,8 @@ async fn run_sync(
     }
     run.record.lock().unwrap().bytes_planned = planned;
 
-    // 3. Download. One limiter for the whole project; half the download slots at most, so
-    // a throttled sync never starves clients.
+    // 3. Download. One limiter for the whole project; all syncs share half the download
+    // slots (`download_slots`), so a throttled sync never starves clients.
     let limit = spec.bandwidth_limit.map(|b| Arc::new(RateLimit::new(b.0)));
     let concurrency = (state.config.max_concurrent_downloads / 2).max(1);
     let mut results: Vec<Option<(String, Vec<FetchedFile>, bool)>> = Vec::new();
@@ -824,6 +829,7 @@ async fn run_sync(
             concurrency,
             limit: limit.clone(),
             deadline,
+            slots: Some(state.projects.download_slots.clone()),
         };
         let fetched = admin::fetch_files(state, &job, &commit, files, opts).await;
         let status = job.status();
