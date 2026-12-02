@@ -875,6 +875,8 @@ async fn run_sync(
     pins.pending.clear();
     let keys: HashSet<String> = spec.repos.iter().map(RepoSpec::key).collect();
     pins.repos.retain(|k, _| keys.contains(k));
+    let before = pins.repos.clone();
+    let mut incomplete = Vec::new();
     for (i, result) in results.into_iter().enumerate() {
         let Some((commit, fetched, complete)) = result else {
             continue;
@@ -888,6 +890,7 @@ async fn run_sync(
                 files: fetched,
             };
         } else {
+            incomplete.push(spec.repos[i].key());
             let known: HashSet<String> = entry.files.iter().map(|f| f.etag.clone()).collect();
             entry
                 .files
@@ -895,6 +898,23 @@ async fn run_sync(
             if entry.commit.is_empty() {
                 entry.commit = commit;
             }
+        }
+    }
+    // An incomplete sync keeps the old revision's files pinned next to the new ones; together
+    // they may not fit the quota. Then pin only the old revision until a complete sync.
+    if let Some(quota) = spec.quota {
+        if pinned_bytes(&pins) > quota.0 {
+            for key in &incomplete {
+                match before.get(key) {
+                    Some(old) => pins.repos.insert(key.clone(), old.clone()),
+                    None => pins.repos.remove(key),
+                };
+            }
+            warn!(
+                "project '{}': partially synced files left unpinned: old and new revisions \
+                 together exceed the quota",
+                spec.name
+            );
         }
     }
     write_json(state, &spec.name, "pins.json", &pins).await;
@@ -922,6 +942,17 @@ async fn flush_pending(state: &SharedState, name: &str, sink: &Mutex<Vec<Fetched
     let mut pins: Pins = state.projects.read_json(name, "pins.json").await;
     pins.pending.extend(new);
     write_json(state, name, "pins.json", &pins).await;
+}
+
+/// Bytes pinned, each blob counted once.
+fn pinned_bytes(pins: &Pins) -> u64 {
+    let mut seen = HashSet::new();
+    pins.repos
+        .values()
+        .flat_map(|r| &r.files)
+        .filter(|f| seen.insert(f.etag.as_str()))
+        .map(|f| f.size.unwrap_or(0))
+        .sum()
 }
 
 // ---- scheduler ----------------------------------------------------------------------------

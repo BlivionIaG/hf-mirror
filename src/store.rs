@@ -439,8 +439,7 @@ impl Store {
             if !lock_is_stale(path).await {
                 return Ok(None);
             }
-            tracing::warn!("removing stale lock {}", path.display());
-            let _ = tokio::fs::remove_file(path).await;
+            take_over_stale_lock(path).await;
         }
         Ok(None)
     }
@@ -629,6 +628,27 @@ async fn touch_if_old(blob: &Path, mtime: SystemTime) {
         })
         .await;
     }
+}
+
+/// Remove a stale lock without risking removing a fresh one created meanwhile by another
+/// node that took it over first: move it aside atomically, check that what we moved is still
+/// the stale lock we looked at, and put it back (without overwriting) otherwise.
+async fn take_over_stale_lock(path: &Path) {
+    let Ok(stale_token) = tokio::fs::read_to_string(path).await else {
+        return;
+    };
+    let aside = Store::sibling(path, &format!(".stale.{}", lock_token()));
+    if tokio::fs::rename(path, &aside).await.is_err() {
+        return; // someone else moved or removed it
+    }
+    let same = tokio::fs::read_to_string(&aside).await.ok().as_deref() == Some(&stale_token)
+        && lock_is_stale(&aside).await;
+    if same {
+        tracing::warn!("removed stale lock {}", path.display());
+    } else if tokio::fs::hard_link(&aside, path).await.is_err() {
+        tracing::warn!("lock {} changed hands during takeover", path.display());
+    }
+    let _ = tokio::fs::remove_file(&aside).await;
 }
 
 /// An exclusive lock held until dropped; see `Store::try_lease`.
@@ -1101,6 +1121,31 @@ mod tests {
         assert!(try_create_lock(&lock, &token).await.unwrap());
         drop(LockGuard::new(lock.clone(), token));
         assert!(!lock.exists());
+    }
+
+    #[tokio::test]
+    async fn leases_take_over_only_stale_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path()).unwrap();
+        let lock = dir.path().join("p/sync.lock");
+        let held = store.try_lease(&lock).await.unwrap().unwrap();
+        assert!(store.try_lease(&lock).await.unwrap().is_none());
+        assert!(store.lease_alive(&lock).await);
+        drop(held);
+        assert!(!lock.exists());
+        // A lock left by a dead node is taken over once its lease expired.
+        std::fs::write(&lock, "dead\n").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(120);
+        std::fs::File::open(&lock)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let taken = store.try_lease(&lock).await.unwrap();
+        assert!(taken.is_some());
+        assert_ne!(std::fs::read_to_string(&lock).unwrap(), "dead\n");
+        // Nothing but the lock is left behind.
+        let names: Vec<_> = std::fs::read_dir(dir.path().join("p")).unwrap().collect();
+        assert_eq!(names.len(), 1);
     }
 
     #[tokio::test]
