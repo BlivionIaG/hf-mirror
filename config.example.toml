@@ -1,26 +1,32 @@
+# All settings are optional; these are the defaults.
+# CLI flags / env vars (HF_MIRROR_LISTEN, HF_MIRROR_CACHE_DIR, HF_MIRROR_UPSTREAM,
+# HF_TOKEN, HF_MIRROR_OFFLINE) override this file.
+
 listen = "0.0.0.0:8080"
 cache_dir = "/var/lib/hf-mirror"
 upstream = "https://huggingface.co"
 
-# Run in passthrough mode (no local caching)
-# Can be overridden with --passthrough CLI flag
-passthrough = false
+# Token used for gated/private repos when a client doesn't send its own.
+# Prefer the HF_TOKEN env var over writing it here.
+# hf_token = "hf_..."
+
+# Never contact upstream; serve only what is cached.
+offline = false
+
+# Seconds a branch name (e.g. "main") stays resolved to the same commit before
+# asking upstream again. Pinned commit hashes never need upstream once cached.
+revision_ttl_secs = 60
+
+# Parallel upstream downloads on this node.
+max_concurrent_downloads = 8
 
 [access]
-whitelist = [
-    "meta-llama/*",
-    "microsoft/*",
-    "google/*",
-]
-blacklist = [
-    "*/private-*",
-    "banned-org/*",
-]
-
-# P2P swarm (optional). When enabled, the mirror also acts as a tracker + seed
-# so client nodes can fetch a file as verified chunks from each other.
-# See docs/p2p-swarm.md.
-[swarm]
-enabled = false
-chunk_size = 4194304        # 4 MiB shards; must match across the cluster
-regen_from_upstream = true  # download from HF on a manifest miss, then seed
+# Glob patterns on repo ids (`*` = anything). Case-insensitive, like the Hub.
+# Prefix with models/, datasets/ or spaces/ to target one repo type; without a
+# prefix a rule applies to all three. Deny is checked first and always wins.
+# An empty allow list allows every repo that isn't denied.
+# Applies to file downloads and to every repo-scoped /api call, cached or not.
+allow = []
+# allow = ["meta-llama/*", "Qwen/*", "mistralai/*", "datasets/HuggingFaceFW/*"]
+deny = []
+# deny = ["*/private-*", "spaces/*"]

@@ -1,0 +1,703 @@
+//! HTTP front: speaks the subset of the Hub protocol that `huggingface_hub` and friends use
+//! when pointed at the mirror with `HF_ENDPOINT`.
+//!
+//! * `HEAD|GET /{repo}/resolve/{rev}/{file}` (also `/datasets/...`, `/spaces/...`): resolved to a
+//!   commit + etag via upstream (or the local cache when offline), served from the blob store,
+//!   downloading and verifying it on first use. XET headers are dropped so XET-aware clients
+//!   download through the mirror instead of going straight to the XET CAS.
+//! * `/api/*`: proxied; successful JSON `GET`s are cached and served when upstream is down.
+
+#![allow(clippy::result_large_err)] // Err(Response) is the natural shape for handlers
+
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use futures_util::StreamExt;
+use tokio::sync::Semaphore;
+use tracing::{debug, info, warn};
+
+use crate::access::{AccessControl, Decision};
+use crate::config::Config;
+use crate::hub::{self, is_commit, ApiTarget, RepoType, ResolvePath};
+use crate::metrics::Metrics;
+use crate::store::{normalize_etag, Download, FileMeta, Store};
+
+const X_REPO_COMMIT: &str = "x-repo-commit";
+const X_LINKED_ETAG: &str = "x-linked-etag";
+const X_LINKED_SIZE: &str = "x-linked-size";
+/// API responses larger than this are streamed through without caching.
+const MAX_CACHED_API_BODY: usize = 32 << 20;
+const DOWNLOAD_ATTEMPTS: usize = 4;
+
+pub struct AppState {
+    pub config: Config,
+    pub store: Store,
+    pub access: AccessControl,
+    pub metrics: Metrics,
+    /// Client for metadata/API calls: never follows redirects (they're relayed to the client).
+    api_client: reqwest::Client,
+    /// Client for file downloads: follows the Hub's redirects to its CDN / XET bridge.
+    download_client: reqwest::Client,
+    download_slots: Semaphore,
+    revisions: Mutex<HashMap<ResolvePath, (FileMeta, Instant)>>,
+}
+
+pub type SharedState = Arc<AppState>;
+
+pub fn router(config: Config) -> anyhow::Result<Router> {
+    let state = Arc::new(AppState::new(config)?);
+    Ok(Router::new()
+        .route(
+            "/health",
+            get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
+        )
+        .route("/metrics", get(metrics))
+        .fallback(dispatch)
+        .with_state(state))
+}
+
+impl AppState {
+    pub fn new(config: Config) -> anyhow::Result<Self> {
+        let user_agent = concat!("hf-mirror/", env!("CARGO_PKG_VERSION"));
+        let api_client = reqwest::Client::builder()
+            .user_agent(user_agent)
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(60))
+            .build()?;
+        let download_client = reqwest::Client::builder()
+            .user_agent(user_agent)
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(120))
+            .build()?;
+        Ok(Self {
+            store: Store::new(&config.cache_dir)?,
+            access: AccessControl::new(&config.access)?,
+            metrics: Metrics::default(),
+            api_client,
+            download_client,
+            download_slots: Semaphore::new(config.max_concurrent_downloads.max(1)),
+            revisions: Mutex::new(HashMap::new()),
+            config,
+        })
+    }
+
+    /// `Authorization` to send upstream: the client's own, else the configured token.
+    /// The mirror's token is only lent for repo-scoped reads (that passed the access check),
+    /// never for account-level endpoints such as `/api/whoami-v2`.
+    fn upstream_auth(&self, headers: &HeaderMap, lend_token: bool) -> Option<HeaderValue> {
+        headers.get(header::AUTHORIZATION).cloned().or_else(|| {
+            self.config
+                .hf_token
+                .as_ref()
+                .filter(|_| lend_token)
+                .and_then(|t| HeaderValue::from_str(&format!("Bearer {t}")).ok())
+        })
+    }
+
+    fn check_access(&self, repo_type: RepoType, repo: &str) -> Result<(), Response> {
+        let reason = match self.access.check(repo_type, repo) {
+            Decision::Allowed => return Ok(()),
+            Decision::Denied(rule) => format!("matches deny rule '{rule}'"),
+            Decision::NotAllowed => "matches no allow rule".to_string(),
+        };
+        Metrics::inc(&self.metrics.access_denied);
+        warn!("access denied: {} {repo} {reason}", repo_type.plural());
+        Err(error(
+            StatusCode::FORBIDDEN,
+            "RepoNotAllowed",
+            "Repository access denied by mirror policy",
+        ))
+    }
+}
+
+async fn metrics(State(state): State<SharedState>) -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+        state.metrics.render(),
+    )
+}
+
+async fn dispatch(State(state): State<SharedState>, req: Request) -> Response {
+    let path = req.uri().path().to_string();
+    if matches!(*req.method(), Method::GET | Method::HEAD) {
+        if let Some(rp) = hub::parse_resolve(&path) {
+            return resolve(state, req.method().clone(), req.headers().clone(), rp).await;
+        }
+    }
+    if path.starts_with("/api/") {
+        return api(state, req).await;
+    }
+    error(
+        StatusCode::NOT_FOUND,
+        "NotFound",
+        "Not served by this mirror",
+    )
+}
+
+// ---- file downloads -----------------------------------------------------------------------
+
+async fn resolve(
+    state: SharedState,
+    method: Method,
+    headers: HeaderMap,
+    rp: ResolvePath,
+) -> Response {
+    if let Err(resp) = state.check_access(rp.repo_type, &rp.repo) {
+        return resp;
+    }
+    let meta = match file_meta(&state, &rp, &headers).await {
+        Ok(meta) => meta,
+        Err(resp) => return resp,
+    };
+
+    let range = match headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        Some(r) => match parse_range(r, meta.size) {
+            Ok(range) => range,
+            Err(()) => {
+                let mut resp = error(
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    "InvalidRange",
+                    "Invalid range",
+                );
+                if let Some(size) = meta.size {
+                    resp.headers_mut()
+                        .insert(header::CONTENT_RANGE, hv(&format!("bytes */{size}")));
+                }
+                return resp;
+            }
+        },
+        None => None,
+    };
+
+    let mut builder = Response::builder()
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(X_REPO_COMMIT, hv(&meta.commit))
+        .header(header::ETAG, hv(&format!("\"{}\"", meta.etag)))
+        .header(X_LINKED_ETAG, hv(&format!("\"{}\"", meta.etag)));
+    if let Some(size) = meta.size {
+        builder = builder.header(X_LINKED_SIZE, size);
+    }
+
+    if method == Method::HEAD {
+        if let Some(size) = meta.size {
+            builder = builder.header(header::CONTENT_LENGTH, size);
+        }
+        return builder
+            .status(StatusCode::OK)
+            .body(Body::empty())
+            .unwrap_or_else(internal);
+    }
+
+    let auth = state.upstream_auth(&headers, true);
+    if state.config.offline && !state.store.has_blob(&meta.etag).await {
+        return error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "OfflineCacheMiss",
+            "File not cached and mirror is offline",
+        );
+    }
+    let dl_state = state.clone();
+    let dl_rp = rp.clone();
+    let reader = match state
+        .store
+        .open_blob(&meta, move |dl| download(dl_state, dl_rp, auth, dl))
+        .await
+    {
+        Ok(reader) => reader,
+        Err(e) => {
+            warn!("cannot open blob for {}/{}: {e}", rp.repo, rp.file);
+            return error(StatusCode::BAD_GATEWAY, "CacheError", &e.to_string());
+        }
+    };
+    Metrics::inc(if reader.is_complete() {
+        &state.metrics.cache_hits
+    } else {
+        &state.metrics.cache_misses
+    });
+
+    let (start, end) = range.unwrap_or((0, meta.size.unwrap_or(u64::MAX)));
+    let end = (end != u64::MAX).then_some(end);
+    if let Some(end) = end {
+        builder = builder.header(header::CONTENT_LENGTH, end - start);
+    }
+    if let (Some((s, e)), Some(size)) = (range, meta.size) {
+        builder = builder
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_RANGE, format!("bytes {s}-{}/{size}", e - 1));
+    } else {
+        builder = builder.status(StatusCode::OK);
+    }
+    match reader.stream(start, end).await {
+        Ok(stream) => builder
+            .body(Body::from_stream(stream))
+            .unwrap_or_else(internal),
+        Err(e) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "CacheError",
+            &e.to_string(),
+        ),
+    }
+}
+
+/// Resolve `rp` to (commit, etag, size), from memory, disk or upstream.
+async fn file_meta(
+    state: &SharedState,
+    rp: &ResolvePath,
+    headers: &HeaderMap,
+) -> Result<FileMeta, Response> {
+    // Pinned commits are immutable: the cache is authoritative.
+    if is_commit(&rp.revision) {
+        if let Some(meta) = state.store.read_meta(rp, &rp.revision).await {
+            return Ok(meta);
+        }
+    }
+    let ttl = Duration::from_secs(state.config.revision_ttl_secs);
+    if let Some((meta, at)) = state.revisions.lock().unwrap().get(rp) {
+        if at.elapsed() < ttl {
+            return Ok(meta.clone());
+        }
+    }
+    if state.config.offline {
+        return cached_meta(state, rp).await;
+    }
+
+    let url = rp.upstream_url(&state.config.upstream, &rp.revision);
+    let mut req = state
+        .api_client
+        .head(&url)
+        .header(header::ACCEPT_ENCODING, "identity");
+    if let Some(auth) = state.upstream_auth(headers, true) {
+        req = req.header(header::AUTHORIZATION, auth);
+    }
+    let resp = match req.send().await {
+        Ok(resp) => resp,
+        Err(e) => {
+            warn!("upstream unreachable for {url}: {e}");
+            return cached_meta(state, rp).await;
+        }
+    };
+    let status = resp.status();
+    let h = resp.headers();
+    let commit = h
+        .get(X_REPO_COMMIT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    if (status.is_success() || status.is_redirection()) && commit.as_deref().is_some_and(is_commit)
+    {
+        let etag = h
+            .get(X_LINKED_ETAG)
+            .or_else(|| h.get(header::ETAG))
+            .and_then(|v| v.to_str().ok())
+            .map(normalize_etag);
+        let Some(etag) = etag.filter(|e| !e.is_empty()) else {
+            return Err(error(
+                StatusCode::BAD_GATEWAY,
+                "UpstreamError",
+                "Upstream sent no ETag",
+            ));
+        };
+        let size_header = if status.is_success() {
+            h.get(X_LINKED_SIZE)
+                .or_else(|| h.get(header::CONTENT_LENGTH))
+        } else {
+            h.get(X_LINKED_SIZE)
+        };
+        let meta = FileMeta {
+            commit: commit.unwrap_or_default(),
+            etag,
+            size: size_header.and_then(|v| v.to_str().ok()?.parse().ok()),
+            file: rp.file.clone(),
+        };
+        state.store.write_ref(rp, &meta.commit).await;
+        state.store.write_meta(rp, &meta).await;
+        state
+            .revisions
+            .lock()
+            .unwrap()
+            .insert(rp.clone(), (meta.clone(), Instant::now()));
+        return Ok(meta);
+    }
+    if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+        warn!("upstream returned {status} for {url}");
+        return cached_meta(state, rp).await;
+    }
+    // 4xx (not found, gated, auth...) or a repo-rename redirect: relay as-is.
+    debug!("relaying upstream {status} for {url}");
+    let mut builder = Response::builder().status(status.as_u16());
+    for (k, v) in h {
+        if is_relayed_header(k.as_str()) {
+            builder = builder.header(k.as_str(), v.as_bytes());
+        }
+    }
+    Err(builder.body(Body::empty()).unwrap_or_else(internal))
+}
+
+async fn cached_meta(state: &SharedState, rp: &ResolvePath) -> Result<FileMeta, Response> {
+    if let Some(commit) = state.store.read_ref(rp).await {
+        if let Some(meta) = state.store.read_meta(rp, &commit).await {
+            Metrics::inc(&state.metrics.offline_fallbacks);
+            return Ok(meta);
+        }
+    }
+    Err(error(
+        StatusCode::GATEWAY_TIMEOUT,
+        "OfflineCacheMiss",
+        "Upstream unreachable and file metadata not cached",
+    ))
+}
+
+/// Background download into the blob store. Runs to completion even if the client goes away,
+/// resuming from the partial file on transient errors.
+async fn download(
+    state: SharedState,
+    rp: ResolvePath,
+    auth: Option<HeaderValue>,
+    mut dl: Download,
+) {
+    let Ok(_slot) = state.download_slots.acquire().await else {
+        return;
+    };
+    let url = rp.upstream_url(&state.config.upstream, &dl.meta.commit);
+    let started = Instant::now();
+    info!(
+        "downloading {}/{} ({:?} bytes)",
+        rp.repo, rp.file, dl.meta.size
+    );
+
+    for attempt in 1..=DOWNLOAD_ATTEMPTS {
+        let mut offset = dl.existing_len().await.unwrap_or(0);
+        if dl.meta.size.is_some_and(|s| offset > s) {
+            offset = 0;
+        }
+        let outcome = if dl.meta.size == Some(offset) && offset > 0 {
+            // Already fully downloaded by a previous run: just verify and publish.
+            dl.write_from(
+                offset,
+                futures_util::stream::empty::<Result<bytes::Bytes, String>>(),
+            )
+            .await
+        } else {
+            let mut req = state.download_client.get(&url);
+            if let Some(auth) = &auth {
+                req = req.header(header::AUTHORIZATION, auth.clone());
+            }
+            if offset > 0 {
+                req = req.header(header::RANGE, format!("bytes={offset}-"));
+            }
+            match req.send().await {
+                Ok(resp) if resp.status() == StatusCode::PARTIAL_CONTENT && offset > 0 => {
+                    dl.write_from(offset, counted(&state, resp)).await
+                }
+                Ok(resp) if resp.status() == StatusCode::OK => {
+                    dl.write_from(0, counted(&state, resp)).await
+                }
+                Ok(resp) => Err(format!("upstream returned {}", resp.status())),
+                Err(e) => Err(format!("request failed: {e}")),
+            }
+        };
+        match outcome {
+            Ok(true) => {
+                Metrics::inc(&state.metrics.downloads_completed);
+                info!(
+                    "stored {}/{} in {:.1?}",
+                    rp.repo,
+                    rp.file,
+                    started.elapsed()
+                );
+                return;
+            }
+            Ok(false) => warn!(
+                "download of {}/{} interrupted (attempt {attempt}), resuming",
+                rp.repo, rp.file
+            ),
+            Err(e) => warn!(
+                "download of {}/{} failed (attempt {attempt}): {e}",
+                rp.repo, rp.file
+            ),
+        }
+        tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+    }
+    Metrics::inc(&state.metrics.downloads_failed);
+    warn!("giving up on {}/{}", rp.repo, rp.file);
+    dl.abandon();
+}
+
+fn counted(
+    state: &SharedState,
+    resp: reqwest::Response,
+) -> impl futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin {
+    let state = state.clone();
+    resp.bytes_stream().inspect(move |chunk| {
+        if let Ok(c) = chunk {
+            state
+                .metrics
+                .upstream_bytes
+                .fetch_add(c.len() as u64, Ordering::Relaxed);
+        }
+    })
+}
+
+/// Parse a single-range `Range` header into a half-open `[start, end)` interval.
+/// `Ok(None)` means "ignore and send the whole file" (e.g. multi-range).
+fn parse_range(value: &str, size: Option<u64>) -> Result<Option<(u64, u64)>, ()> {
+    let Some(spec) = value.trim().strip_prefix("bytes=") else {
+        return Ok(None);
+    };
+    if spec.contains(',') {
+        return Ok(None);
+    }
+    let (a, b) = spec.split_once('-').ok_or(())?;
+    let (a, b) = (a.trim(), b.trim());
+    let (start, end) = match (a.is_empty(), b.is_empty()) {
+        (false, _) => {
+            let start: u64 = a.parse().map_err(|_| ())?;
+            let end = if b.is_empty() {
+                size.ok_or(())?
+            } else {
+                b.parse::<u64>().map_err(|_| ())?.saturating_add(1)
+            };
+            (start, size.map_or(end, |s| end.min(s)))
+        }
+        (true, false) => {
+            let size = size.ok_or(())?;
+            let n: u64 = b.parse().map_err(|_| ())?;
+            (size.saturating_sub(n), size)
+        }
+        (true, true) => return Err(()),
+    };
+    if start >= end {
+        return Err(());
+    }
+    Ok(Some((start, end)))
+}
+
+// ---- API ----------------------------------------------------------------------------------
+
+async fn api(state: SharedState, req: Request) -> Response {
+    let path = req.uri().path().to_string();
+    let repo_scoped = match hub::api_target(&path) {
+        ApiTarget::Global => false,
+        ApiTarget::Repo(repo_type, repo) => {
+            if let Err(resp) = state.check_access(repo_type, &repo) {
+                return resp;
+            }
+            true
+        }
+        ApiTarget::Invalid => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "InvalidRepoId",
+                "Invalid repository id",
+            );
+        }
+    };
+    // The mirror is read-only: no uploads, commits, repo creation, settings changes...
+    // (they would run with the mirror's token, on behalf of whoever can reach it).
+    // `paths-info` is a read that happens to use POST.
+    let read_only = matches!(*req.method(), Method::GET | Method::HEAD)
+        || (req.method() == Method::POST && repo_scoped && path.contains("/paths-info/"));
+    if !read_only {
+        return error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "MirrorReadOnly",
+            "This mirror is read-only; send writes to the Hub directly",
+        );
+    }
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map(|p| p.as_str().to_string())
+        .unwrap_or(path);
+    let cacheable = req.method() == Method::GET;
+    // Cached API responses are partitioned by caller identity: auth-dependent answers
+    // (whoami, private/gated repo info) must never be replayed to a different caller.
+    let identity = state
+        .upstream_auth(req.headers(), repo_scoped)
+        .map(|v| crate::store::sha256_hex(v.as_bytes()))
+        .unwrap_or_else(|| "anonymous".to_string());
+    let cache_key = format!("{identity} {path_and_query}");
+
+    if state.config.offline {
+        return match cacheable {
+            true => cached_api(&state, &cache_key).await,
+            false => error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Offline",
+                "Mirror is offline",
+            ),
+        };
+    }
+
+    let url = format!("{}{}", state.config.upstream, path_and_query);
+    let (parts, body) = req.into_parts();
+    let mut upstream = state.api_client.request(parts.method.clone(), &url);
+    for (k, v) in &parts.headers {
+        if is_forwarded_request_header(k) {
+            upstream = upstream.header(k, v);
+        }
+    }
+    if let Some(auth) = state.upstream_auth(&parts.headers, repo_scoped) {
+        upstream = upstream.header(header::AUTHORIZATION, auth);
+    }
+    upstream = upstream.header(header::ACCEPT_ENCODING, "identity");
+    if !cacheable {
+        upstream = upstream.body(reqwest::Body::wrap_stream(body.into_data_stream()));
+    }
+
+    let resp = match upstream.send().await {
+        Ok(resp) => resp,
+        Err(e) => {
+            warn!("upstream unreachable for {url}: {e}");
+            return match cacheable {
+                true => cached_api(&state, &cache_key).await,
+                false => error(StatusCode::BAD_GATEWAY, "UpstreamError", &e.to_string()),
+            };
+        }
+    };
+    let status = resp.status();
+    if cacheable && (status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS) {
+        if let Some((ctype, body)) = state.store.read_api(&cache_key).await {
+            Metrics::inc(&state.metrics.offline_fallbacks);
+            return cached_response(ctype, body);
+        }
+    }
+
+    let mut builder = Response::builder().status(status.as_u16());
+    for (k, v) in resp.headers() {
+        if is_relayed_header(k.as_str()) || k == header::CONTENT_LENGTH {
+            builder = builder.header(k.as_str(), v.as_bytes());
+        }
+    }
+    let ctype = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let small = resp
+        .content_length()
+        .is_some_and(|n| n as usize <= MAX_CACHED_API_BODY);
+    if cacheable && status.is_success() && ctype.contains("json") && small {
+        return match resp.bytes().await {
+            Ok(body) => {
+                state.store.write_api(&cache_key, &ctype, &body).await;
+                builder.body(Body::from(body)).unwrap_or_else(internal)
+            }
+            Err(e) => error(StatusCode::BAD_GATEWAY, "UpstreamError", &e.to_string()),
+        };
+    }
+    builder
+        .body(Body::from_stream(resp.bytes_stream()))
+        .unwrap_or_else(internal)
+}
+
+async fn cached_api(state: &SharedState, key: &str) -> Response {
+    match state.store.read_api(key).await {
+        Some((ctype, body)) => {
+            Metrics::inc(&state.metrics.offline_fallbacks);
+            cached_response(ctype, body)
+        }
+        None => error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "OfflineCacheMiss",
+            "Upstream unreachable and response not cached",
+        ),
+    }
+}
+
+fn cached_response(ctype: String, body: bytes::Bytes) -> Response {
+    let mut resp = Response::new(Body::from(body));
+    resp.headers_mut().insert(header::CONTENT_TYPE, hv(&ctype));
+    resp.headers_mut()
+        .insert("x-mirror-cache", HeaderValue::from_static("stale"));
+    resp
+}
+
+// ---- helpers ------------------------------------------------------------------------------
+
+/// Upstream response headers worth passing to clients. Everything XET-related is dropped on
+/// purpose: without it, `huggingface_hub` downloads over plain HTTP through the mirror.
+fn is_relayed_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    if name.starts_with("x-xet") || name == "link" {
+        return false;
+    }
+    name.starts_with("x-error")
+        || name.starts_with("x-repo")
+        || name.starts_with("x-total")
+        || matches!(
+            name.as_str(),
+            "content-type"
+                | "location"
+                | "etag"
+                | "x-linked-etag"
+                | "x-linked-size"
+                | "www-authenticate"
+                | "retry-after"
+        )
+}
+
+fn is_forwarded_request_header(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "accept" | "content-type" | "content-length" | "user-agent" | "if-none-match"
+    )
+}
+
+fn hv(s: &str) -> HeaderValue {
+    HeaderValue::from_str(s).unwrap_or_else(|_| HeaderValue::from_static("invalid"))
+}
+
+/// JSON error in the shape the Hub uses, with `X-Error-Code` / `X-Error-Message` headers
+/// (that's what `huggingface_hub` inspects to raise the right exception).
+fn error(status: StatusCode, code: &str, message: &str) -> Response {
+    let mut resp = (status, axum::Json(serde_json::json!({ "error": message }))).into_response();
+    resp.headers_mut().insert("x-error-code", hv(code));
+    resp.headers_mut().insert("x-error-message", hv(message));
+    resp
+}
+
+fn internal(e: axum::http::Error) -> Response {
+    error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "InternalError",
+        &e.to_string(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges() {
+        assert_eq!(parse_range("bytes=0-9", Some(100)), Ok(Some((0, 10))));
+        assert_eq!(parse_range("bytes=10-", Some(100)), Ok(Some((10, 100))));
+        assert_eq!(parse_range("bytes=-10", Some(100)), Ok(Some((90, 100))));
+        assert_eq!(parse_range("bytes=50-500", Some(100)), Ok(Some((50, 100))));
+        assert_eq!(parse_range("bytes=0-1,5-6", Some(100)), Ok(None));
+        assert_eq!(parse_range("bytes=100-", Some(100)), Err(()));
+        assert_eq!(parse_range("bytes=5-2", Some(100)), Err(()));
+        assert_eq!(parse_range("bytes=abc", Some(100)), Err(()));
+    }
+
+    #[test]
+    fn xet_headers_are_stripped() {
+        assert!(!is_relayed_header("X-Xet-Hash"));
+        assert!(!is_relayed_header("Link"));
+        assert!(is_relayed_header("X-Error-Code"));
+        assert!(is_relayed_header("X-Repo-Commit"));
+        assert!(!is_relayed_header("set-cookie"));
+    }
+}

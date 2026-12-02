@@ -1,0 +1,813 @@
+//! On-disk cache.
+//!
+//! ```text
+//! cache_dir/
+//!   blobs/<etag>          file contents, content-addressed (sha256 for LFS/XET files, git sha1 otherwise)
+//!   blobs/<etag>.part     download in progress (resumable)
+//!   blobs/<etag>.lock     held by the node downloading it; lease refreshed every few seconds
+//!   meta/refs/<type>--<org>--<name>/<revision>         -> commit id
+//!   meta/files/<type>--<org>--<name>/<commit>/<sha256(path)>.json  -> {etag, size}
+//!   meta/api/<sha256(url)>                               cached Hub API responses
+//! ```
+//!
+//! Everything is written with write-to-temp + rename, and downloads are coordinated with lock
+//! files, so several mirror nodes can share one `cache_dir` (e.g. on NFS behind a VIP).
+
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
+use serde::{Deserialize, Serialize};
+use sha2::Digest;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+
+use crate::hub::{is_commit, ResolvePath, SEGMENT};
+
+/// A download lock older than this (no lease refresh) is considered abandoned.
+const LOCK_LEASE: Duration = Duration::from_secs(30);
+const LOCK_REFRESH: Duration = Duration::from_secs(5);
+/// How often a reader waiting on an in-progress download polls the file.
+const TAIL_POLL: Duration = Duration::from_millis(50);
+/// Writer flushes to disk (and becomes visible to readers) at least every this many bytes.
+const WRITE_BATCH: usize = 1 << 20;
+const READ_CHUNK: usize = 256 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileMeta {
+    pub commit: String,
+    /// Normalized etag: sha256 of the content for LFS/XET files, git blob sha1 for regular files.
+    pub etag: String,
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub file: String,
+}
+
+pub struct Store {
+    root: PathBuf,
+    tmp_prefix: String,
+    tmp_counter: AtomicU64,
+}
+
+impl Store {
+    pub fn new(root: impl Into<PathBuf>) -> anyhow::Result<Self> {
+        let root = root.into();
+        for dir in ["blobs", "meta/refs", "meta/files", "meta/api"] {
+            std::fs::create_dir_all(root.join(dir))
+                .map_err(|e| anyhow::anyhow!("cannot create {}: {e}", root.join(dir).display()))?;
+        }
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        Ok(Self {
+            root,
+            tmp_prefix: format!("{}-{nanos:x}", std::process::id()),
+            tmp_counter: AtomicU64::new(0),
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    // ---- metadata -------------------------------------------------------------------------
+
+    fn repo_dir(&self, kind: &str, rp: &ResolvePath) -> PathBuf {
+        self.root.join("meta").join(kind).join(format!(
+            "{}--{}",
+            rp.repo_type.plural(),
+            rp.repo.replace('/', "--")
+        ))
+    }
+
+    fn ref_path(&self, rp: &ResolvePath) -> PathBuf {
+        let rev = percent_encoding::utf8_percent_encode(&rp.revision, SEGMENT).to_string();
+        self.repo_dir("refs", rp).join(rev)
+    }
+
+    fn meta_path(&self, rp: &ResolvePath, commit: &str) -> Option<PathBuf> {
+        is_commit(commit).then(|| {
+            self.repo_dir("files", rp)
+                .join(commit)
+                .join(format!("{}.json", sha256_hex(rp.file.as_bytes())))
+        })
+    }
+
+    /// Commit id the given revision pointed to last time we asked upstream.
+    pub async fn read_ref(&self, rp: &ResolvePath) -> Option<String> {
+        if is_commit(&rp.revision) {
+            return Some(rp.revision.clone());
+        }
+        let commit = tokio::fs::read_to_string(self.ref_path(rp)).await.ok()?;
+        let commit = commit.trim();
+        is_commit(commit).then(|| commit.to_string())
+    }
+
+    pub async fn write_ref(&self, rp: &ResolvePath, commit: &str) {
+        if is_commit(&rp.revision) || !is_commit(commit) {
+            return;
+        }
+        self.write_atomic(&self.ref_path(rp), commit.as_bytes())
+            .await;
+    }
+
+    pub async fn read_meta(&self, rp: &ResolvePath, commit: &str) -> Option<FileMeta> {
+        let data = tokio::fs::read(self.meta_path(rp, commit)?).await.ok()?;
+        serde_json::from_slice(&data).ok()
+    }
+
+    pub async fn write_meta(&self, rp: &ResolvePath, meta: &FileMeta) {
+        if let (Some(path), Ok(json)) = (self.meta_path(rp, &meta.commit), serde_json::to_vec(meta))
+        {
+            self.write_atomic(&path, &json).await;
+        }
+    }
+
+    fn api_path(&self, key: &str) -> PathBuf {
+        self.root.join("meta/api").join(sha256_hex(key.as_bytes()))
+    }
+
+    /// Cached API response: (content-type, body).
+    pub async fn read_api(&self, key: &str) -> Option<(String, Bytes)> {
+        let data = tokio::fs::read(self.api_path(key)).await.ok()?;
+        let nl = data.iter().position(|b| *b == b'\n')?;
+        let ctype = String::from_utf8(data[..nl].to_vec()).ok()?;
+        Some((ctype, Bytes::from(data).slice(nl + 1..)))
+    }
+
+    pub async fn write_api(&self, key: &str, content_type: &str, body: &[u8]) {
+        let mut data = Vec::with_capacity(content_type.len() + 1 + body.len());
+        data.extend_from_slice(content_type.replace('\n', "").as_bytes());
+        data.push(b'\n');
+        data.extend_from_slice(body);
+        self.write_atomic(&self.api_path(key), &data).await;
+    }
+
+    /// Best-effort atomic write; metadata is a cache, so failures are only logged.
+    async fn write_atomic(&self, path: &Path, data: &[u8]) {
+        let n = self.tmp_counter.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp.{}.{n}", self.tmp_prefix));
+        let result = async {
+            if let Some(parent) = path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            tokio::fs::write(&tmp, data).await?;
+            tokio::fs::rename(&tmp, path).await
+        }
+        .await;
+        if let Err(e) = result {
+            tracing::warn!("failed to write {}: {e}", path.display());
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
+    }
+
+    // ---- blobs ----------------------------------------------------------------------------
+
+    pub fn blob_path(&self, etag: &str) -> PathBuf {
+        self.root.join("blobs").join(blob_name(etag))
+    }
+
+    fn sibling(blob: &Path, ext: &str) -> PathBuf {
+        let mut s = blob.as_os_str().to_owned();
+        s.push(ext);
+        PathBuf::from(s)
+    }
+
+    /// Open a blob for reading, starting a download through `fetch` if it isn't cached yet.
+    ///
+    /// The returned reader streams data as soon as it lands on disk, whether this node or
+    /// another node sharing the cache is the one downloading it.
+    pub async fn open_blob<F, Fut>(
+        &self,
+        meta: &FileMeta,
+        fetch: F,
+    ) -> Result<BlobReader, BlobError>
+    where
+        F: FnOnce(Download) -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let blob = self.blob_path(&meta.etag);
+        let part = Self::sibling(&blob, ".part");
+        let lock = Self::sibling(&blob, ".lock");
+        let mut fetch = Some(fetch);
+
+        for _ in 0..20 {
+            if let Ok(file) = tokio::fs::File::open(&blob).await {
+                let len = file.metadata().await.map_err(BlobError::Io)?.len();
+                return Ok(BlobReader {
+                    file,
+                    blob,
+                    lock,
+                    size: Some(len),
+                    complete: true,
+                });
+            }
+
+            let Some(start_fetch) = fetch.take() else {
+                // Someone else is (or was) downloading; follow along.
+                match self.follow(&blob, &part, &lock, meta.size).await? {
+                    Some(reader) => return Ok(reader),
+                    None => continue,
+                }
+            };
+
+            let token = lock_token();
+            match try_create_lock(&lock, &token).await {
+                Ok(true) => {
+                    // We own the download. Re-check: it may have completed just before.
+                    if tokio::fs::try_exists(&blob).await.unwrap_or(false) {
+                        let _ = tokio::fs::remove_file(&lock).await;
+                        fetch = Some(start_fetch);
+                        continue;
+                    }
+                    // Create the part file now so readers can open it immediately.
+                    let part_file = tokio::fs::OpenOptions::new()
+                        .create(true)
+                        .truncate(false)
+                        .read(true)
+                        .write(true)
+                        .open(&part)
+                        .await
+                        .map_err(BlobError::Io)?;
+                    let reader_file = tokio::fs::File::open(&part).await.map_err(BlobError::Io)?;
+                    let guard = LockGuard::new(lock.clone(), token);
+                    tokio::spawn(start_fetch(Download {
+                        meta: meta.clone(),
+                        part: part.clone(),
+                        blob: blob.clone(),
+                        file: part_file,
+                        guard,
+                    }));
+                    return Ok(BlobReader {
+                        file: reader_file,
+                        blob,
+                        lock,
+                        size: meta.size,
+                        complete: false,
+                    });
+                }
+                Ok(false) => {
+                    fetch = Some(start_fetch);
+                    if lock_is_stale(&lock).await {
+                        tracing::warn!("removing stale download lock {}", lock.display());
+                        let _ = tokio::fs::remove_file(&lock).await;
+                        continue;
+                    }
+                    match self.follow(&blob, &part, &lock, meta.size).await? {
+                        Some(reader) => return Ok(reader),
+                        None => continue,
+                    }
+                }
+                Err(e) => return Err(BlobError::Io(e)),
+            }
+        }
+        Err(BlobError::Failed("could not acquire blob".into()))
+    }
+
+    /// Wait for the part file of a download owned by someone else and open it.
+    /// `None` means the situation changed (finished, failed, lock gone): retry from the top.
+    async fn follow(
+        &self,
+        blob: &Path,
+        part: &Path,
+        lock: &Path,
+        size: Option<u64>,
+    ) -> Result<Option<BlobReader>, BlobError> {
+        loop {
+            if tokio::fs::try_exists(blob).await.unwrap_or(false) {
+                return Ok(None);
+            }
+            if let Ok(file) = tokio::fs::File::open(part).await {
+                return Ok(Some(BlobReader {
+                    file,
+                    blob: blob.to_path_buf(),
+                    lock: lock.to_path_buf(),
+                    size,
+                    complete: false,
+                }));
+            }
+            if !tokio::fs::try_exists(lock).await.unwrap_or(false) || lock_is_stale(lock).await {
+                return Ok(None);
+            }
+            tokio::time::sleep(TAIL_POLL).await;
+        }
+    }
+
+    /// Whether the blob is fully cached.
+    pub async fn has_blob(&self, etag: &str) -> bool {
+        tokio::fs::try_exists(self.blob_path(etag))
+            .await
+            .unwrap_or(false)
+    }
+}
+
+#[derive(Debug)]
+pub enum BlobError {
+    Io(std::io::Error),
+    Failed(String),
+}
+
+impl std::fmt::Display for BlobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BlobError::Io(e) => write!(f, "io error: {e}"),
+            BlobError::Failed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+// ---- downloading --------------------------------------------------------------------------
+
+/// Everything a downloader needs. Dropping it releases the lock (and keeps the `.part` for resume).
+pub struct Download {
+    pub meta: FileMeta,
+    pub part: PathBuf,
+    pub blob: PathBuf,
+    pub file: tokio::fs::File,
+    guard: LockGuard,
+}
+
+impl Download {
+    /// Bytes already present in the part file (resume offset).
+    pub async fn existing_len(&self) -> std::io::Result<u64> {
+        Ok(self.file.metadata().await?.len())
+    }
+
+    /// Stream `body` into the part file starting at `offset` (truncating anything after it),
+    /// verify size + hash once complete, then publish the blob. Returns Ok(false) if the
+    /// stream ended early (resumable), Err on integrity failure.
+    pub async fn write_from<S, E>(&mut self, offset: u64, body: S) -> Result<bool, String>
+    where
+        S: Stream<Item = Result<Bytes, E>> + Unpin,
+        E: std::fmt::Display,
+    {
+        let io = |e: std::io::Error| format!("write {}: {e}", self.part.display());
+        self.file.set_len(offset).await.map_err(io)?;
+        self.file.seek(SeekFrom::Start(offset)).await.map_err(io)?;
+        let mut written = offset;
+        let mut buf = Vec::with_capacity(WRITE_BATCH);
+        let mut body = body;
+        let mut stream_err = None;
+        while let Some(chunk) = body.next().await {
+            match chunk {
+                Ok(chunk) => {
+                    buf.extend_from_slice(&chunk);
+                    if buf.len() >= WRITE_BATCH {
+                        written += flush(&mut self.file, &mut buf).await.map_err(io)?;
+                    }
+                }
+                Err(e) => {
+                    stream_err = Some(e.to_string());
+                    break;
+                }
+            }
+            if let Some(size) = self.meta.size {
+                if written + buf.len() as u64 > size {
+                    return Err(self
+                        .fail_integrity(format!("upstream sent more than {size} bytes"))
+                        .await);
+                }
+            }
+        }
+        written += flush(&mut self.file, &mut buf).await.map_err(io)?;
+
+        if let Some(e) = stream_err {
+            tracing::warn!(
+                "download of {} interrupted at {written} bytes: {e}",
+                self.meta.file
+            );
+            return Ok(false);
+        }
+        if let Some(size) = self.meta.size {
+            if written < size {
+                return Ok(false);
+            }
+        }
+        self.finish().await.map(|_| true)
+    }
+
+    async fn finish(&mut self) -> Result<(), String> {
+        let actual = hash_file(&self.part, &self.meta.etag, self.meta.size)
+            .await
+            .map_err(|e| format!("hash {}: {e}", self.part.display()))?;
+        if let Some(actual) = actual {
+            if actual != self.meta.etag {
+                return Err(self
+                    .fail_integrity(format!(
+                        "checksum mismatch: expected {}, got {actual}",
+                        self.meta.etag
+                    ))
+                    .await);
+            }
+        }
+        self.file.sync_all().await.map_err(|e| e.to_string())?;
+        tokio::fs::rename(&self.part, &self.blob)
+            .await
+            .map_err(|e| format!("publish {}: {e}", self.blob.display()))?;
+        Ok(())
+    }
+
+    /// Throw away the bad data: unlink the part file (readers still holding the old one notice
+    /// it never gets published) and start a fresh, empty one for the next attempt.
+    async fn fail_integrity(&mut self, msg: String) -> String {
+        let _ = tokio::fs::remove_file(&self.part).await;
+        match tokio::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&self.part)
+            .await
+        {
+            Ok(fresh) => self.file = fresh,
+            Err(e) => return format!("{msg}; and cannot recreate part file: {e}"),
+        }
+        msg
+    }
+
+    /// Release the lock without publishing (keeps the part file for a later resume).
+    pub fn abandon(self) {
+        drop(self.guard);
+    }
+}
+
+async fn flush(file: &mut tokio::fs::File, buf: &mut Vec<u8>) -> std::io::Result<u64> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    file.write_all(buf).await?;
+    file.flush().await?;
+    let n = buf.len() as u64;
+    buf.clear();
+    Ok(n)
+}
+
+/// Lock file owned by this process. Its mtime is refreshed while held; removed on drop.
+struct LockGuard {
+    path: PathBuf,
+    /// Unique content written into the lock file, so we only ever touch or remove our own lock
+    /// (another node may have declared it stale and replaced it while we were stalled).
+    token: String,
+    refresher: tokio::task::JoinHandle<()>,
+}
+
+impl LockGuard {
+    fn new(path: PathBuf, token: String) -> Self {
+        let (p, t) = (path.clone(), token.clone());
+        let refresher = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(LOCK_REFRESH).await;
+                let (p2, t2) = (p.clone(), t.clone());
+                let still_ours = tokio::task::spawn_blocking(move || {
+                    if !owns_lock(&p2, &t2) {
+                        return false;
+                    }
+                    let _ = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&p2)
+                        .and_then(|f| f.set_modified(SystemTime::now()));
+                    true
+                })
+                .await
+                .unwrap_or(false);
+                if !still_ours {
+                    tracing::warn!("lost download lock {}", p.display());
+                    return;
+                }
+            }
+        });
+        Self {
+            path,
+            token,
+            refresher,
+        }
+    }
+}
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        self.refresher.abort();
+        if owns_lock(&self.path, &self.token) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn owns_lock(path: &Path, token: &str) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|c| c.trim() == token)
+}
+
+fn lock_token() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!(
+        "{}-{}-{nanos:x}-{}",
+        std::env::var("HOSTNAME").unwrap_or_default(),
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Create the lock file exclusively, writing `token` into it.
+async fn try_create_lock(path: &Path, token: &str) -> std::io::Result<bool> {
+    match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await
+    {
+        Ok(mut f) => {
+            f.write_all(format!("{token}\n").as_bytes()).await?;
+            f.flush().await?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+async fn lock_is_stale(path: &Path) -> bool {
+    match tokio::fs::metadata(path).await.and_then(|m| m.modified()) {
+        Ok(mtime) => SystemTime::now()
+            .duration_since(mtime)
+            .map(|age| age > LOCK_LEASE)
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+// ---- reading ------------------------------------------------------------------------------
+
+/// A blob being read: either complete, or still being written (by this or another node).
+pub struct BlobReader {
+    file: tokio::fs::File,
+    blob: PathBuf,
+    lock: PathBuf,
+    size: Option<u64>,
+    complete: bool,
+}
+
+impl BlobReader {
+    pub fn size(&self) -> Option<u64> {
+        self.size
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    /// Ok(true) once the blob is published *from the file we are reading*. If a different file
+    /// was published (our data failed verification and the download restarted), that's an error:
+    /// what we already streamed came from the rejected copy.
+    async fn published(&self) -> std::io::Result<bool> {
+        let Ok(blob_meta) = tokio::fs::metadata(&self.blob).await else {
+            return Ok(false);
+        };
+        let ours = self.file.metadata().await?;
+        if same_file(&ours, &blob_meta) {
+            Ok(true)
+        } else {
+            Err(std::io::Error::other(
+                "download restarted after a failed integrity check",
+            ))
+        }
+    }
+
+    async fn wait_published(&self) -> std::io::Result<()> {
+        loop {
+            if self.published().await? {
+                return Ok(());
+            }
+            let alive = tokio::fs::try_exists(&self.lock).await.unwrap_or(false)
+                && !lock_is_stale(&self.lock).await;
+            if !alive && !self.published().await? {
+                return Err(std::io::Error::other("download failed"));
+            }
+            tokio::time::sleep(TAIL_POLL).await;
+        }
+    }
+
+    /// Stream bytes `[start, end)` (end = None: until the end of the file).
+    pub async fn stream(
+        mut self,
+        start: u64,
+        end: Option<u64>,
+    ) -> std::io::Result<impl Stream<Item = std::io::Result<Bytes>> + Send + 'static> {
+        self.file.seek(SeekFrom::Start(start)).await?;
+        let end = end.or(self.size);
+        let state = (self, start, end, false);
+        Ok(futures_util::stream::unfold(
+            state,
+            |(mut r, pos, end, done)| async move {
+                if done || end.is_some_and(|e| pos >= e) {
+                    return None;
+                }
+                let want = end.map_or(READ_CHUNK, |e| READ_CHUNK.min((e - pos) as usize));
+                let mut buf = vec![0u8; want];
+                loop {
+                    match r.file.read(&mut buf).await {
+                        Ok(0) => {
+                            if r.complete {
+                                return end.map(|_| (Err(eof_error()), (r, pos, end, true)));
+                            }
+                            // Writer still running? Published? Gone?
+                            match r.published().await {
+                                Ok(true) => {
+                                    r.complete = true; // drain whatever is left, then stop
+                                    continue;
+                                }
+                                Ok(false) => {}
+                                Err(e) => return Some((Err(e), (r, pos, end, true))),
+                            }
+                            let lock_alive = tokio::fs::try_exists(&r.lock).await.unwrap_or(false)
+                                && !lock_is_stale(&r.lock).await;
+                            if !lock_alive {
+                                // Re-check: the blob may have been published between the two checks.
+                                match r.published().await {
+                                    Ok(true) => {
+                                        r.complete = true;
+                                        continue;
+                                    }
+                                    Ok(false) => {}
+                                    Err(e) => return Some((Err(e), (r, pos, end, true))),
+                                }
+                                let err = std::io::Error::other("upstream download failed");
+                                return Some((Err(err), (r, pos, end, true)));
+                            }
+                            tokio::time::sleep(TAIL_POLL).await;
+                        }
+                        Ok(n) => {
+                            buf.truncate(n);
+                            // Hold back the very last bytes of the file until the downloader has
+                            // verified the checksum and published the blob, so a client never
+                            // receives a complete-looking but corrupt file.
+                            if !r.complete && r.size.is_some_and(|s| pos + n as u64 >= s) {
+                                if let Err(e) = r.wait_published().await {
+                                    return Some((Err(e), (r, pos, end, true)));
+                                }
+                                r.complete = true;
+                            }
+                            return Some((Ok(Bytes::from(buf)), (r, pos + n as u64, end, false)));
+                        }
+                        Err(e) => return Some((Err(e), (r, pos, end, true))),
+                    }
+                }
+            },
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    a.len() == b.len()
+}
+
+fn eof_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        "blob shorter than expected",
+    )
+}
+
+// ---- hashing ------------------------------------------------------------------------------
+
+/// Normalize an ETag header value: drop `W/` and quotes.
+pub fn normalize_etag(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches("W/")
+        .trim_matches('"')
+        .to_string()
+}
+
+fn is_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn blob_name(etag: &str) -> String {
+    if is_hex(etag, 64) || is_hex(etag, 40) {
+        etag.to_string()
+    } else {
+        format!("x{}", sha256_hex(etag.as_bytes()))
+    }
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex::encode(sha2::Sha256::digest(data))
+}
+
+/// Hash a file the way the Hub computes its etag: sha256 for LFS/XET files (64 hex chars),
+/// git blob sha1 for regular files (40 hex chars). `None` if the etag is neither.
+async fn hash_file(path: &Path, etag: &str, size: Option<u64>) -> std::io::Result<Option<String>> {
+    enum H {
+        Sha256(sha2::Sha256),
+        Sha1(sha1::Sha1),
+    }
+    let mut h = if is_hex(etag, 64) {
+        H::Sha256(sha2::Sha256::new())
+    } else if is_hex(etag, 40) {
+        let len = match size {
+            Some(s) => s,
+            None => tokio::fs::metadata(path).await?.len(),
+        };
+        let mut h = sha1::Sha1::new();
+        h.update(format!("blob {len}\0").as_bytes());
+        H::Sha1(h)
+    } else {
+        return Ok(None);
+    };
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        match &mut h {
+            H::Sha256(h) => h.update(&buf[..n]),
+            H::Sha1(h) => h.update(&buf[..n]),
+        }
+    }
+    Ok(Some(match h {
+        H::Sha256(h) => hex::encode(h.finalize()),
+        H::Sha1(h) => hex::encode(h.finalize()),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn etag_normalization_and_names() {
+        assert_eq!(normalize_etag("W/\"abc\""), "abc");
+        let sha = "a".repeat(64);
+        assert_eq!(blob_name(&sha), sha);
+        assert!(blob_name("../../etc").starts_with('x'));
+    }
+
+    #[tokio::test]
+    async fn git_sha1_matches_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("f");
+        std::fs::write(&p, b"hello\n").unwrap();
+        // `echo hello | git hash-object --stdin`
+        let etag = "ce013625030ba8dba906f756967f9e9ca394464a";
+        assert_eq!(
+            hash_file(&p, etag, None).await.unwrap().as_deref(),
+            Some(etag)
+        );
+    }
+
+    #[tokio::test]
+    async fn lock_guard_only_removes_its_own_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("x.lock");
+        let token = lock_token();
+        assert!(try_create_lock(&lock, &token).await.unwrap());
+        assert!(!try_create_lock(&lock, "other").await.unwrap());
+        let guard = LockGuard::new(lock.clone(), token);
+        // Another node declared it stale and took over.
+        std::fs::write(&lock, "someone-else\n").unwrap();
+        drop(guard);
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "someone-else\n");
+        // Our own lock is removed on drop.
+        std::fs::remove_file(&lock).unwrap();
+        let token = lock_token();
+        assert!(try_create_lock(&lock, &token).await.unwrap());
+        drop(LockGuard::new(lock.clone(), token));
+        assert!(!lock.exists());
+    }
+
+    #[tokio::test]
+    async fn meta_and_refs_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path()).unwrap();
+        let rp = crate::hub::parse_resolve("/org/name/resolve/main/a/b.bin").unwrap();
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        assert!(store.read_ref(&rp).await.is_none());
+        store.write_ref(&rp, commit).await;
+        assert_eq!(store.read_ref(&rp).await.as_deref(), Some(commit));
+        let meta = FileMeta {
+            commit: commit.into(),
+            etag: "e".into(),
+            size: Some(3),
+            file: rp.file.clone(),
+        };
+        store.write_meta(&rp, &meta).await;
+        assert_eq!(store.read_meta(&rp, commit).await, Some(meta));
+        // Non-commit ids are never used as paths.
+        assert!(store.read_meta(&rp, "../x").await.is_none());
+    }
+}

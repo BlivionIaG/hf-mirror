@@ -1,122 +1,176 @@
-use regex::Regex;
-use tracing::warn;
+//! Allow/deny lists on repositories.
+//!
+//! Patterns are globs (`*` = any characters, everything else literal), anchored, and
+//! case-insensitive (the Hub treats `Meta-Llama/x` and `meta-llama/x` as the same repo, so a
+//! case-sensitive deny rule would be trivially bypassed). A pattern can optionally be prefixed
+//! with a repo type: `models/`, `datasets/` or `spaces/`. Without a prefix it applies to all
+//! three types.
+//!
+//! ```toml
+//! [access]
+//! allow = ["meta-llama/*", "Qwen/*", "datasets/HuggingFaceFW/*"]
+//! deny  = ["*/private-*", "spaces/*"]
+//! ```
+//!
+//! Deny is checked first; an empty allow list allows everything not denied.
 
-pub fn compile_patterns(patterns: &[String]) -> Result<Vec<Regex>, String> {
-    let mut regexes = Vec::new();
-    for p in patterns {
-        let regex_str = glob_pattern_to_regex(p);
-        match Regex::new(&regex_str) {
-            Ok(re) => regexes.push(re),
-            Err(e) => return Err(format!("Invalid access pattern '{}': {}", p, e)),
-        }
-    }
-    Ok(regexes)
-}
+use regex::{Regex, RegexBuilder};
 
-fn glob_pattern_to_regex(pattern: &str) -> String {
-    let mut regex = String::from("^");
-    for part in pattern.split('*') {
-        if !part.is_empty() {
-            regex.push_str(&regex::escape(part));
-        }
-        regex.push_str(".*");
-    }
-    if !pattern.ends_with('*') {
-        regex.truncate(regex.len() - 2);
-    }
-    regex.push('$');
-    regex
+use crate::config::AccessConfig;
+use crate::hub::RepoType;
+
+#[derive(Clone, Default)]
+pub struct AccessControl {
+    allow: Vec<Rule>,
+    deny: Vec<Rule>,
 }
 
 #[derive(Clone)]
-pub struct AccessControl {
-    pub whitelist: Vec<Regex>,
-    pub blacklist: Vec<Regex>,
+struct Rule {
+    pattern: String,
+    repo_type: Option<RepoType>,
+    regex: Regex,
+}
+
+/// Outcome of an access check, with the rule responsible (for logs).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Decision {
+    Allowed,
+    Denied(String),
+    NotAllowed,
 }
 
 impl AccessControl {
-    pub fn is_allowed(&self, repo: &str) -> bool {
-        if !self.blacklist.is_empty() {
-            for pattern in &self.blacklist {
-                if pattern.is_match(repo) {
-                    warn!(
-                        "Repo {} matches blacklist pattern {}",
-                        repo,
-                        pattern.as_str()
-                    );
-                    return false;
-                }
-            }
-        }
-
-        if !self.whitelist.is_empty() {
-            for pattern in &self.whitelist {
-                if pattern.is_match(repo) {
-                    return true;
-                }
-            }
-            warn!("Repo {} does not match any whitelist pattern", repo);
-            return false;
-        }
-
-        true
+    pub fn new(config: &AccessConfig) -> anyhow::Result<Self> {
+        Ok(Self {
+            allow: compile(&config.allow)?,
+            deny: compile(&config.deny)?,
+        })
     }
+
+    /// Whether any rule is configured at all.
+    pub fn is_enabled(&self) -> bool {
+        !self.allow.is_empty() || !self.deny.is_empty()
+    }
+
+    pub fn check(&self, repo_type: RepoType, repo: &str) -> Decision {
+        if let Some(rule) = self.deny.iter().find(|r| r.matches(repo_type, repo)) {
+            return Decision::Denied(rule.pattern.clone());
+        }
+        if self.allow.is_empty() || self.allow.iter().any(|r| r.matches(repo_type, repo)) {
+            Decision::Allowed
+        } else {
+            Decision::NotAllowed
+        }
+    }
+
+    pub fn is_allowed(&self, repo_type: RepoType, repo: &str) -> bool {
+        self.check(repo_type, repo) == Decision::Allowed
+    }
+}
+
+impl Rule {
+    fn matches(&self, repo_type: RepoType, repo: &str) -> bool {
+        self.repo_type.is_none_or(|t| t == repo_type) && self.regex.is_match(repo)
+    }
+}
+
+fn compile(patterns: &[String]) -> anyhow::Result<Vec<Rule>> {
+    patterns
+        .iter()
+        .map(|p| {
+            let trimmed = p.trim();
+            if trimmed.is_empty() {
+                anyhow::bail!("empty access pattern");
+            }
+            let (repo_type, glob) = match trimmed.split_once('/') {
+                Some(("models", rest)) => (Some(RepoType::Model), rest),
+                Some(("datasets", rest)) => (Some(RepoType::Dataset), rest),
+                Some(("spaces", rest)) => (Some(RepoType::Space), rest),
+                _ => (None, trimmed),
+            };
+            let body = glob
+                .split('*')
+                .map(regex::escape)
+                .collect::<Vec<_>>()
+                .join(".*");
+            let regex = RegexBuilder::new(&format!("^{body}$"))
+                .case_insensitive(true)
+                .build()
+                .map_err(|e| anyhow::anyhow!("invalid access pattern '{p}': {e}"))?;
+            Ok(Rule {
+                pattern: trimmed.to_string(),
+                repo_type,
+                regex,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use RepoType::*;
 
-    #[test]
-    fn glob_patterns_are_anchored_and_escaped() {
-        let regexes =
-            compile_patterns(&["org/model.v1".to_string(), "microsoft/*".to_string()]).unwrap();
-
-        assert!(regexes[0].is_match("org/model.v1"));
-        assert!(!regexes[0].is_match("org/modelXv1"));
-        assert!(!regexes[0].is_match("prefix/org/model.v1"));
-
-        assert!(regexes[1].is_match("microsoft/phi-4"));
-        assert!(!regexes[1].is_match("not-microsoft/phi-4"));
-    }
-
-    fn access(whitelist: &[&str], blacklist: &[&str]) -> AccessControl {
-        let to_vec = |patterns: &[&str]| patterns.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        AccessControl {
-            whitelist: compile_patterns(&to_vec(whitelist)).unwrap(),
-            blacklist: compile_patterns(&to_vec(blacklist)).unwrap(),
-        }
+    fn acl(allow: &[&str], deny: &[&str]) -> AccessControl {
+        AccessControl::new(&AccessConfig {
+            allow: allow.iter().map(|s| s.to_string()).collect(),
+            deny: deny.iter().map(|s| s.to_string()).collect(),
+        })
+        .unwrap()
     }
 
     #[test]
-    fn empty_lists_allow_everything() {
-        let ac = access(&[], &[]);
-        assert!(ac.is_allowed("any-org/any-model"));
-        assert!(ac.is_allowed("gpt2"));
+    fn empty_allows_all() {
+        let a = acl(&[], &[]);
+        assert!(!a.is_enabled());
+        assert!(a.is_allowed(Model, "any/thing"));
     }
 
     #[test]
-    fn whitelist_blocks_non_matching_repos() {
-        let ac = access(&["microsoft/*", "gpt2"], &[]);
-        assert!(ac.is_allowed("microsoft/phi-4"));
-        assert!(ac.is_allowed("gpt2"));
-        assert!(!ac.is_allowed("meta-llama/Llama-2-7b"));
-        assert!(!ac.is_allowed("not-microsoft/phi-4"));
+    fn patterns_are_anchored_and_escaped() {
+        let a = acl(&["microsoft/*", "org/model.v1"], &[]);
+        assert!(a.is_allowed(Model, "microsoft/phi-4"));
+        assert!(!a.is_allowed(Model, "not-microsoft/phi-4"));
+        assert!(!a.is_allowed(Model, "microsoft"));
+        assert!(a.is_allowed(Model, "org/model.v1"));
+        assert!(!a.is_allowed(Model, "org/modelXv1"));
     }
 
     #[test]
-    fn blacklist_blocks_matching_repos() {
-        let ac = access(&[], &["banned-org/*", "*/private-*"]);
-        assert!(!ac.is_allowed("banned-org/anything"));
-        assert!(!ac.is_allowed("some-org/private-model"));
-        assert!(ac.is_allowed("good-org/public-model"));
+    fn deny_wins_and_reports_rule() {
+        let a = acl(&["org/*"], &["*/private-*"]);
+        assert!(a.is_allowed(Model, "org/public"));
+        assert_eq!(
+            a.check(Model, "org/private-x"),
+            Decision::Denied("*/private-*".into())
+        );
+        assert_eq!(a.check(Model, "other/x"), Decision::NotAllowed);
     }
 
     #[test]
-    fn blacklist_takes_precedence_over_whitelist() {
-        // A repo matching both lists must be denied (fail-closed).
-        let ac = access(&["microsoft/*"], &["microsoft/secret-*"]);
-        assert!(ac.is_allowed("microsoft/phi-4"));
-        assert!(!ac.is_allowed("microsoft/secret-model"));
+    fn case_insensitive() {
+        let a = acl(&[], &["meta-llama/*"]);
+        assert!(!a.is_allowed(Model, "Meta-Llama/Llama-3.1-8B"));
+        assert!(!a.is_allowed(Model, "META-LLAMA/x"));
+    }
+
+    #[test]
+    fn typed_patterns() {
+        let a = acl(&["Qwen/*", "datasets/HuggingFaceFW/*"], &["spaces/*"]);
+        assert!(a.is_allowed(Model, "Qwen/Qwen3-0.6B"));
+        assert!(a.is_allowed(Dataset, "Qwen/some-data")); // untyped rule: all types
+        assert!(a.is_allowed(Dataset, "HuggingFaceFW/fineweb"));
+        assert!(!a.is_allowed(Model, "HuggingFaceFW/fineweb"));
+        assert!(!a.is_allowed(Space, "Qwen/demo"));
+    }
+
+    #[test]
+    fn rejects_empty_pattern() {
+        assert!(AccessControl::new(&AccessConfig {
+            allow: vec![" ".into()],
+            deny: vec![]
+        })
+        .is_err());
     }
 }

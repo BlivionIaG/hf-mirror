@@ -1,0 +1,99 @@
+# Deployment
+
+## 1. Single Docker host (ZFS)
+
+Create a dataset for the cache. Model weights are already compressed, so ZFS compression gains little; large records help sequential reads.
+
+```bash
+zfs create -o recordsize=1M -o compression=lz4 -o atime=off tank/hf-mirror
+chown 10001 /tank/hf-mirror          # the container runs as uid 10001
+```
+
+Run it:
+
+```bash
+git clone https://github.com/BlivionIaG/hf-mirror && cd hf-mirror
+HF_MIRROR_DATA=/tank/hf-mirror docker compose -f docker/docker-compose.yml up -d --build
+curl http://localhost:8080/health
+```
+
+For gated models (Llama, Gemma, …), accept the license on huggingface.co and set `HF_TOKEN` in the compose file. Clients then don't need their own token.
+
+Without Docker:
+
+```bash
+cargo build --release
+./target/release/hf-mirror --cache-dir /tank/hf-mirror --listen 0.0.0.0:8080
+```
+
+A systemd unit is straightforward: `ExecStart=/usr/local/bin/hf-mirror --cache-dir /tank/hf-mirror`, `Environment=HF_TOKEN=…`, `Restart=always`.
+
+## 2. Clients
+
+Set this once per machine, for example in `~/.bashrc`, `/etc/environment` or the container env:
+
+```bash
+export HF_ENDPOINT=http://mirror.lan:8080
+```
+
+That covers `hf` / `huggingface-cli`, `huggingface_hub`, `transformers`, `diffusers`, `datasets`, `sentence-transformers`, vLLM, TGI, and anything else built on `huggingface_hub`. Nothing else needs to change. `hf_xet` can stay installed, since the mirror makes it fall back to plain HTTP.
+
+Each client still keeps its own `~/.cache/huggingface`. To avoid duplicating weights on the client too, point several tools at the same `HF_HOME`.
+
+Check that a client really goes through the mirror:
+
+```bash
+HF_ENDPOINT=http://mirror.lan:8080 hf download hf-internal-testing/tiny-random-gpt2
+curl -s http://mirror.lan:8080/metrics | grep hfmirror_
+```
+
+## 3. Offline / air-gapped use
+
+- When upstream is down, everything already cached keeps working automatically. That covers pinned commits, branches as last resolved, and API metadata.
+- `--offline` (or `HF_MIRROR_OFFLINE=1`) never contacts upstream, which is useful for a mirror that was filled elsewhere. Copying `cache_dir` between machines is a supported way to seed one.
+
+## 4. Two front nodes + VIP + shared storage (HA)
+
+```
+             clients (HF_ENDPOINT=http://10.0.0.10:8080)
+                         │
+                 VIP 10.0.0.10 (keepalived / VRRP)
+                 ┌───────┴────────┐
+           node-a:8080       node-b:8080     ← identical hf-mirror, no state
+                 └───────┬────────┘
+              NFS export /tank/hf-mirror      ← ZFS on the storage box
+```
+
+1. Export the dataset over NFS (v4 recommended):
+   `zfs set sharenfs="rw=@10.0.0.0/24,no_root_squash" tank/hf-mirror`
+2. On each front node, mount it at the same path and run the same container with `HF_MIRROR_DATA=/mnt/hf-mirror`.
+3. Put keepalived on both nodes for the VIP, with a health check on `GET /health`. An active/active load balancer (HAProxy, Traefik) works too; requests can land on any node.
+
+Nodes coordinate downloads through lock files in the shared directory (see [architecture.md](architecture.md#multi-node--ha)): each file is still downloaded from Hugging Face once. If a node dies mid-download, the other takes over after 30 s and resumes from the partial file.
+
+Notes:
+- Keep node clocks in sync (chrony/NTP). Lock staleness compares mtimes with the local clock.
+- Avoid NFS client attribute caching that is too aggressive (`actimeo` over a few seconds), or followers notice new data and lock changes late.
+
+## 5. Monitoring
+
+`GET /metrics` exposes Prometheus counters:
+
+| Metric | Meaning |
+|---|---|
+| `hfmirror_cache_hits_total` | File requests served from a complete blob |
+| `hfmirror_cache_misses_total` | File requests that needed (or joined) a download |
+| `hfmirror_downloads_completed_total` / `_failed_total` | Upstream downloads verified and stored / given up |
+| `hfmirror_upstream_bytes_total` | Bytes pulled from Hugging Face (your cap) |
+| `hfmirror_offline_fallbacks_total` | Answers served from cache because upstream was down |
+| `hfmirror_access_denied_total` | Requests blocked by allow/deny lists |
+
+Logs go to stdout. Use `RUST_LOG=hf_mirror=debug` for per-request detail.
+
+## 6. Disk usage
+
+There is no automatic eviction yet. Options:
+
+- Watch `du -sh cache_dir/blobs` and set a ZFS quota.
+- Delete blobs you no longer need. If a client asks for one again, it is simply re-downloaded.
+- Remove leftover `*.part` files of abandoned downloads (they are resumed only if the same file is requested again).
