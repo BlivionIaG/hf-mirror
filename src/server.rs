@@ -347,10 +347,12 @@ async fn file_meta(
     let visible = |meta: &FileMeta| meta.scope.is_none() || meta.scope == scope;
     // Pinned commits are immutable: the cache is authoritative.
     if is_commit(&rp.revision) {
-        if let Some(meta) = state.store.read_meta(rp, &rp.revision).await {
-            if visible(&meta) {
-                return Ok(meta);
-            }
+        if let Some(meta) = state
+            .store
+            .read_meta_for(rp, &rp.revision, scope.as_deref())
+            .await
+        {
+            return Ok(meta);
         }
     }
     let ttl = Duration::from_secs(state.config.revision_ttl_secs);
@@ -420,10 +422,8 @@ async fn file_meta(
         if scope.is_none() || state.store.read_ref(rp).await.is_none() {
             state.store.write_ref(rp, &meta.commit).await;
         }
-        let shared = state.store.read_meta(rp, &meta.commit).await;
-        if scope.is_none() || shared.is_none_or(|m| m.scope.is_some()) {
-            state.store.write_meta(rp, &meta).await;
-        }
+        // Scoped metadata goes to that token's own copy (see `Store::meta_path`).
+        state.store.write_meta(rp, &meta).await;
         let mut revisions = state.revisions.lock().unwrap();
         if revisions.len() >= MAX_REVISION_ENTRIES {
             revisions.retain(|_, (_, at)| at.elapsed() < ttl);
@@ -455,12 +455,7 @@ async fn cached_meta(
     scope: Option<&str>,
 ) -> Result<FileMeta, Response> {
     if let Some(commit) = state.store.read_ref(rp).await {
-        if let Some(meta) = state
-            .store
-            .read_meta(rp, &commit)
-            .await
-            .filter(|m| m.scope.is_none() || m.scope.as_deref() == scope)
-        {
+        if let Some(meta) = state.store.read_meta_for(rp, &commit, scope).await {
             Metrics::inc(&state.metrics.offline_fallbacks);
             return Ok(meta);
         }

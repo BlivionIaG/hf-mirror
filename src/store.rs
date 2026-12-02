@@ -94,12 +94,17 @@ impl Store {
         self.repo_dir("refs", rp).join(rev)
     }
 
-    fn meta_path(&self, rp: &ResolvePath, commit: &str) -> Option<PathBuf> {
-        is_commit(commit).then(|| {
-            self.repo_dir("files", rp)
-                .join(commit)
-                .join(format!("{}.json", sha256_hex(rp.file.as_bytes())))
-        })
+    /// Shared metadata lives in `<commit>/`, metadata learned with a client's own token in
+    /// `<commit>/scoped/<scope>/`, one copy per token, so tokens never evict each other.
+    fn meta_path(&self, rp: &ResolvePath, commit: &str, scope: Option<&str>) -> Option<PathBuf> {
+        if !is_commit(commit) || scope.is_some_and(|s| !is_hex(s, 64)) {
+            return None;
+        }
+        let mut dir = self.repo_dir("files", rp).join(commit);
+        if let Some(scope) = scope {
+            dir = dir.join("scoped").join(scope);
+        }
+        Some(dir.join(format!("{}.json", sha256_hex(rp.file.as_bytes()))))
     }
 
     /// Commit id the given revision pointed to last time we asked upstream.
@@ -120,14 +125,40 @@ impl Store {
             .await;
     }
 
+    /// Shared (unscoped) metadata only.
     pub async fn read_meta(&self, rp: &ResolvePath, commit: &str) -> Option<FileMeta> {
-        let data = tokio::fs::read(self.meta_path(rp, commit)?).await.ok()?;
-        serde_json::from_slice(&data).ok()
+        self.read_meta_file(rp, commit, None).await
+    }
+
+    /// Metadata a caller with `scope` may use: the shared copy, else its own scoped copy.
+    pub async fn read_meta_for(
+        &self,
+        rp: &ResolvePath,
+        commit: &str,
+        scope: Option<&str>,
+    ) -> Option<FileMeta> {
+        if let Some(meta) = self.read_meta(rp, commit).await {
+            return Some(meta);
+        }
+        self.read_meta_file(rp, commit, Some(scope?)).await
+    }
+
+    async fn read_meta_file(
+        &self,
+        rp: &ResolvePath,
+        commit: &str,
+        scope: Option<&str>,
+    ) -> Option<FileMeta> {
+        let data = tokio::fs::read(self.meta_path(rp, commit, scope)?)
+            .await
+            .ok()?;
+        let meta: FileMeta = serde_json::from_slice(&data).ok()?;
+        (meta.scope.as_deref() == scope).then_some(meta)
     }
 
     pub async fn write_meta(&self, rp: &ResolvePath, meta: &FileMeta) {
-        if let (Some(path), Ok(json)) = (self.meta_path(rp, &meta.commit), serde_json::to_vec(meta))
-        {
+        let path = self.meta_path(rp, &meta.commit, meta.scope.as_deref());
+        if let (Some(path), Ok(json)) = (path, serde_json::to_vec(meta)) {
             self.write_atomic(&path, &json).await;
         }
     }
@@ -988,7 +1019,34 @@ mod tests {
             scope: None,
         };
         store.write_meta(&rp, &meta).await;
-        assert_eq!(store.read_meta(&rp, commit).await, Some(meta));
+        assert_eq!(store.read_meta(&rp, commit).await, Some(meta.clone()));
+        // Scoped copies are per token and invisible to other callers.
+        let alice = "a".repeat(64);
+        let bob = "b".repeat(64);
+        let other = crate::hub::parse_resolve("/org/name/resolve/main/private.bin").unwrap();
+        for scope in [&alice, &bob] {
+            let m = FileMeta {
+                file: other.file.clone(),
+                scope: Some(scope.clone()),
+                ..meta.clone()
+            };
+            store.write_meta(&other, &m).await;
+        }
+        assert!(store.read_meta(&other, commit).await.is_none());
+        assert!(store.read_meta_for(&other, commit, None).await.is_none());
+        for scope in [&alice, &bob] {
+            let got = store.read_meta_for(&other, commit, Some(scope)).await;
+            assert_eq!(got.unwrap().scope.as_deref(), Some(scope.as_str()));
+        }
+        assert!(store
+            .read_meta_for(&other, commit, Some(&"c".repeat(64)))
+            .await
+            .is_none());
+        // The shared copy is visible to everyone.
+        assert!(store
+            .read_meta_for(&rp, commit, Some(&alice))
+            .await
+            .is_some());
         // Non-commit ids are never used as paths.
         assert!(store.read_meta(&rp, "../x").await.is_none());
     }

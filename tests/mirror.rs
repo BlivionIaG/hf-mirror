@@ -128,7 +128,7 @@ async fn hub_handler(State(hub): State<Arc<Hub>>, req: Request) -> Response {
         let authorized = req
             .headers()
             .get(header::AUTHORIZATION)
-            .is_some_and(|v| v == "Bearer alice");
+            .is_some_and(|v| v == "Bearer alice" || v == "Bearer carol");
         if !authorized {
             return Response::builder()
                 .status(401)
@@ -1059,19 +1059,28 @@ async fn private_files_fetched_with_a_client_token_are_not_served_to_others() {
             assert_eq!(resp.status(), 401, "{url}");
         }
     }
-    // Offline fallback doesn't leak it either, but alice keeps her offline access.
-    hub.down.store(true, Ordering::SeqCst);
-    let base2 = mirror(&hub, dir.path(), |_| {}).await;
-    let url = format!("{base2}/org/private/resolve/main/secret.bin");
-    assert_eq!(client().get(&url).send().await.unwrap().status(), 504);
+    // Carol can read it too; her fetch must not evict alice's copy of the metadata.
     let resp = client()
-        .get(&url)
-        .bearer_auth("alice")
+        .get(&by_branch)
+        .bearer_auth("carol")
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
-    assert_eq!(resp.bytes().await.unwrap().as_ref(), SECRET);
+    // Offline fallback doesn't leak it either, but both keep their offline access.
+    hub.down.store(true, Ordering::SeqCst);
+    let base2 = mirror(&hub, dir.path(), |_| {}).await;
+    for path in ["main", COMMIT] {
+        let url = format!("{base2}/org/private/resolve/{path}/secret.bin");
+        assert_eq!(client().get(&url).send().await.unwrap().status(), 504);
+        let bob = client().get(&url).bearer_auth("bob").send().await.unwrap();
+        assert_eq!(bob.status(), 504);
+        for token in ["alice", "carol"] {
+            let resp = client().get(&url).bearer_auth(token).send().await.unwrap();
+            assert_eq!(resp.status(), 200, "{token} {path}");
+            assert_eq!(resp.bytes().await.unwrap().as_ref(), SECRET);
+        }
+    }
 }
 
 #[tokio::test]

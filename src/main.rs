@@ -64,12 +64,16 @@ async fn main() -> anyhow::Result<()> {
     if cli.admin_token.is_some() {
         config.admin_token = cli.admin_token;
     }
-    config.allowed_hosts.extend(
-        cli.allowed_hosts
-            .into_iter()
-            .map(|h| h.trim().to_string())
-            .filter(|h| !h.is_empty()),
-    );
+    // Like every other flag/env var, replaces the config file's value.
+    let hosts: Vec<String> = cli
+        .allowed_hosts
+        .into_iter()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .collect();
+    if !hosts.is_empty() {
+        config.allowed_hosts = hosts;
+    }
     match &config.admin_token {
         Some(t) if t.len() < 16 => anyhow::bail!("admin token must be at least 16 characters"),
         Some(_) => info!("admin API (/_mirror) and MCP (/mcp) enabled"),
