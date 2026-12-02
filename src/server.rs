@@ -43,11 +43,12 @@ pub struct AppState {
     pub access: AccessControl,
     pub metrics: Metrics,
     /// Client for metadata/API calls: never follows redirects (they're relayed to the client).
-    api_client: reqwest::Client,
+    pub(crate) api_client: reqwest::Client,
     /// Client for file downloads: follows the Hub's redirects to its CDN / XET bridge.
     download_client: reqwest::Client,
     download_slots: Semaphore,
     revisions: Mutex<HashMap<ResolvePath, (FileMeta, Instant)>>,
+    pub(crate) jobs: crate::admin::Jobs,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -60,6 +61,8 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
             get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
         )
         .route("/metrics", get(metrics))
+        .merge(crate::admin::routes())
+        .merge(crate::mcp::routes())
         .fallback(dispatch)
         .with_state(state))
 }
@@ -86,6 +89,7 @@ impl AppState {
             download_client,
             download_slots: Semaphore::new(config.max_concurrent_downloads.max(1)),
             revisions: Mutex::new(HashMap::new()),
+            jobs: crate::admin::Jobs::default(),
             config,
         })
     }
@@ -93,7 +97,11 @@ impl AppState {
     /// `Authorization` to send upstream: the client's own, else the configured token.
     /// The mirror's token is only lent for repo-scoped reads (that passed the access check),
     /// never for account-level endpoints such as `/api/whoami-v2`.
-    fn upstream_auth(&self, headers: &HeaderMap, lend_token: bool) -> Option<HeaderValue> {
+    pub(crate) fn upstream_auth(
+        &self,
+        headers: &HeaderMap,
+        lend_token: bool,
+    ) -> Option<HeaderValue> {
         headers.get(header::AUTHORIZATION).cloned().or_else(|| {
             self.config
                 .hf_token
@@ -103,7 +111,7 @@ impl AppState {
         })
     }
 
-    fn check_access(&self, repo_type: RepoType, repo: &str) -> Result<(), Response> {
+    pub(crate) fn check_access(&self, repo_type: RepoType, repo: &str) -> Result<(), Response> {
         let reason = match self.access.check(repo_type, repo) {
             Decision::Allowed => return Ok(()),
             Decision::Denied(rule) => format!("matches deny rule '{rule}'"),
@@ -247,6 +255,39 @@ async fn resolve(
             &e.to_string(),
         ),
     }
+}
+
+/// Make sure a file is in the blob store (downloading it if needed) without serving it.
+/// Returns its metadata and whether it was already cached. Used by prefetch.
+pub(crate) async fn ensure_cached(
+    state: &SharedState,
+    rp: &ResolvePath,
+) -> Result<(FileMeta, bool), String> {
+    state
+        .check_access(rp.repo_type, &rp.repo)
+        .map_err(|_| "denied by access rules".to_string())?;
+    let meta = file_meta(state, rp, &HeaderMap::new())
+        .await
+        .map_err(|resp| format!("metadata lookup failed ({})", resp.status()))?;
+    if state.store.has_blob(&meta.etag).await {
+        return Ok((meta, true));
+    }
+    if state.config.offline {
+        return Err("not cached and mirror is offline".into());
+    }
+    let auth = state.upstream_auth(&HeaderMap::new(), true);
+    let (dl_state, dl_rp) = (state.clone(), rp.clone());
+    let reader = state
+        .store
+        .open_blob(&meta, move |dl| download(dl_state, dl_rp, auth, dl))
+        .await
+        .map_err(|e| e.to_string())?;
+    let was_complete = reader.is_complete();
+    drop(reader);
+    if !was_complete {
+        state.store.wait_blob(&meta.etag).await?;
+    }
+    Ok((meta, was_complete))
 }
 
 /// Resolve `rp` to (commit, etag, size), from memory, disk or upstream.
@@ -661,7 +702,7 @@ fn hv(s: &str) -> HeaderValue {
 
 /// JSON error in the shape the Hub uses, with `X-Error-Code` / `X-Error-Message` headers
 /// (that's what `huggingface_hub` inspects to raise the right exception).
-fn error(status: StatusCode, code: &str, message: &str) -> Response {
+pub(crate) fn error(status: StatusCode, code: &str, message: &str) -> Response {
     let mut resp = (status, axum::Json(serde_json::json!({ "error": message }))).into_response();
     resp.headers_mut().insert("x-error-code", hv(code));
     resp.headers_mut().insert("x-error-message", hv(message));

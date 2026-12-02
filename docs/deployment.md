@@ -75,7 +75,20 @@ Notes:
 - Keep node clocks in sync (chrony/NTP). Lock staleness compares mtimes with the local clock.
 - Avoid NFS client attribute caching that is too aggressive (`actimeo` over a few seconds), or followers notice new data and lock changes late.
 
-## 5. Monitoring
+## 5. Prefetch and MCP
+
+Generate a token and enable the admin features:
+
+```bash
+openssl rand -hex 24      # put it in HF_MIRROR_ADMIN_TOKEN
+```
+
+- Warm the cache before you need it, for example from cron at night:
+  `curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' -d '{"repo":"Qwen/Qwen3-32B"}' http://mirror.lan:8080/_mirror/prefetch`
+- Add it to an agent as an MCP server (Claude Code: `claude mcp add --transport http hf-mirror http://mirror.lan:8080/mcp --header "Authorization: Bearer $TOKEN"`), then ask what's cached or to prefetch a model.
+- Treat the admin token like a password: anyone holding it can make the mirror download (allowed) repos and spend your bandwidth.
+
+## 6. Monitoring
 
 `GET /metrics` exposes Prometheus counters:
 
@@ -90,7 +103,7 @@ Notes:
 
 Logs go to stdout. Use `RUST_LOG=hf_mirror=debug` for per-request detail.
 
-## 6. Disk usage
+## 7. Disk usage
 
 There is no automatic eviction yet. Options:
 

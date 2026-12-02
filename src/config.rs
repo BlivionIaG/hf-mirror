@@ -21,6 +21,9 @@ pub struct Config {
     pub revision_ttl_secs: u64,
     /// Maximum number of concurrent upstream file downloads on this node.
     pub max_concurrent_downloads: usize,
+    /// Bearer token protecting the admin API (`/_mirror/*`) and the MCP endpoint (`/mcp`).
+    /// Both are disabled while it is unset.
+    pub admin_token: Option<String>,
     pub access: AccessConfig,
 }
 
@@ -45,6 +48,7 @@ impl Default for Config {
             offline: false,
             revision_ttl_secs: 60,
             max_concurrent_downloads: 8,
+            admin_token: None,
             access: AccessConfig::default(),
         }
     }

@@ -32,6 +32,8 @@ flowchart LR
 | `src/store.rs` | On-disk layout, metadata and API cache, blob locking, checksum verification, readers that follow an in-progress download |
 | `src/access.rs` | Allow/deny rules on repo ids (case-insensitive globs, optional repo-type prefix) |
 | `src/metrics.rs` | Prometheus counters for `/metrics` |
+| `src/admin.rs` | Admin operations: catalog, repo status, prefetch jobs, stats, search; `/_mirror/*` routes |
+| `src/mcp.rs` | MCP endpoint (`/mcp`) exposing the admin operations as tools |
 
 ## Cache layout
 
@@ -197,6 +199,25 @@ The worst case is a race at the exact moment a stale lock is taken over. Two nod
 ## Configuration precedence
 
 defaults → TOML file (`--config`) → environment variables → CLI flags. See the table in the README.
+
+## Admin API and MCP
+
+Both are enabled only when `admin_token` is set, and both check it on every request (constant-time comparison). `src/admin.rs` implements each operation once; the HTTP routes and the MCP tools are thin wrappers around it.
+
+| Operation | HTTP | MCP tool | Notes |
+|---|---|---|---|
+| Catalog | `GET /_mirror/cached` | `list_cached` | Scans `meta/` and checks `blobs/`, entirely local |
+| Repo status | `GET /_mirror/repo` | `is_cached` | Uses the Hub's file list when online, so it sees files never requested; otherwise falls back to local metadata |
+| Prefetch | `POST /_mirror/prefetch` | `prefetch` | Background job; see below |
+| Jobs | `GET /_mirror/jobs[/{id}]` | `download_status` | In memory, last 100 jobs, per node |
+| Stats | `GET /_mirror/stats` | `cache_stats` | Blob count/bytes, in-progress downloads, counters |
+| Search | `GET /_mirror/search` | `search_hub` | Hub search with denied repos removed, flagged when cached |
+
+**Prefetch** resolves the revision to a commit (`/api/{type}s/{repo}/revision/{rev}`) and lists files with the paginated `/tree/{commit}?recursive=true` endpoint (following `Link: rel="next"`). It filters by `include` patterns (fnmatch, like `allow_patterns` in `huggingface_hub`) and then runs the same `ensure_cached` path a client download would: access check, metadata, lock, download, verify, publish. Up to `max_concurrent_downloads` files run at once. Prefetching a repo that's already cached costs only metadata calls. An identical prefetch that is still running is returned instead of started twice, and files being downloaded by a client (or another node) are joined, not repeated.
+
+**MCP** uses the streamable HTTP transport with plain JSON responses: `POST /mcp` handles `initialize`, `ping`, `tools/list` and `tools/call`; notifications get `202`; `GET` returns `405` because there is no server-initiated stream. It's stateless, so any node behind the VIP can answer. Tools carry `readOnlyHint` and related annotations.
+
+What MCP deliberately can't do: read file contents (weights belong on HTTP), delete cache data, change allow/deny rules, or touch the Hub on your behalf beyond reads.
 
 ## Out of scope (by design)
 

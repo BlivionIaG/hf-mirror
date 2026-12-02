@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use crate::hub::RepoType;
+
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -294,6 +296,59 @@ impl Store {
             }
             tokio::time::sleep(TAIL_POLL).await;
         }
+    }
+
+    /// Wait until a blob that is being downloaded (by any node) is published.
+    /// Errors if the download stops (lock released or stale) without publishing.
+    pub async fn wait_blob(&self, etag: &str) -> Result<(), String> {
+        let blob = self.blob_path(etag);
+        let lock = Self::sibling(&blob, ".lock");
+        let mut missing_lock_checks = 0;
+        loop {
+            if tokio::fs::try_exists(&blob).await.unwrap_or(false) {
+                return Ok(());
+            }
+            let alive =
+                tokio::fs::try_exists(&lock).await.unwrap_or(false) && !lock_is_stale(&lock).await;
+            if alive {
+                missing_lock_checks = 0;
+            } else {
+                // Tolerate the short window between lock creation and our first look.
+                missing_lock_checks += 1;
+                if missing_lock_checks > 3 {
+                    return Err("download failed".into());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Everything the metadata cache knows about, with how much of it is in `blobs/`.
+    pub async fn catalog(&self) -> Vec<CachedRepo> {
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || scan_catalog(&root))
+            .await
+            .unwrap_or_default()
+    }
+
+    /// (number of complete blobs, their total size, downloads in progress).
+    pub async fn blob_stats(&self) -> (u64, u64, u64) {
+        let dir = self.root.join("blobs");
+        tokio::task::spawn_blocking(move || {
+            let (mut count, mut bytes, mut partial) = (0, 0, 0);
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.ends_with(".part") {
+                    partial += 1;
+                } else if !name.contains('.') {
+                    count += 1;
+                    bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                }
+            }
+            (count, bytes, partial)
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// Whether the blob is fully cached.
@@ -679,6 +734,119 @@ fn eof_error() -> std::io::Error {
         std::io::ErrorKind::UnexpectedEof,
         "blob shorter than expected",
     )
+}
+
+// ---- catalog ------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CachedRepo {
+    pub repo_type: String,
+    pub repo: String,
+    /// Branch/tag -> commit, as last resolved.
+    pub refs: std::collections::BTreeMap<String, String>,
+    pub revisions: Vec<CachedRevision>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CachedRevision {
+    pub commit: String,
+    /// Files requested at least once for this commit.
+    pub files_known: u64,
+    /// Of those, files fully downloaded and verified.
+    pub files_cached: u64,
+    pub bytes_cached: u64,
+}
+
+pub fn parse_repo_dir(name: &str) -> Option<(RepoType, String)> {
+    let (plural, rest) = name.split_once("--")?;
+    let repo_type = match plural {
+        "models" => RepoType::Model,
+        "datasets" => RepoType::Dataset,
+        "spaces" => RepoType::Space,
+        _ => return None,
+    };
+    Some((repo_type, rest.replace("--", "/")))
+}
+
+fn scan_catalog(root: &Path) -> Vec<CachedRepo> {
+    let mut repos: std::collections::BTreeMap<String, CachedRepo> = Default::default();
+    // Make sure `repos` has an entry for this metadata directory; false if the name is foreign.
+    let ensure = |repos: &mut std::collections::BTreeMap<String, CachedRepo>, dir: &str| -> bool {
+        let Some((t, repo)) = parse_repo_dir(dir) else {
+            return false;
+        };
+        repos.entry(dir.to_string()).or_insert_with(|| CachedRepo {
+            repo_type: t.plural().trim_end_matches('s').to_string(),
+            repo,
+            ..Default::default()
+        });
+        true
+    };
+    let dirs = |p: PathBuf| {
+        std::fs::read_dir(p)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
+            .collect::<Vec<_>>()
+    };
+
+    for (name, path) in dirs(root.join("meta/refs")) {
+        if !ensure(&mut repos, &name) {
+            continue;
+        }
+        let refs: Vec<(String, String)> = std::fs::read_dir(&path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let rev = e.file_name().to_string_lossy().to_string();
+                if rev.contains(".tmp.") {
+                    return None;
+                }
+                let rev = percent_encoding::percent_decode_str(&rev)
+                    .decode_utf8_lossy()
+                    .into_owned();
+                let commit = std::fs::read_to_string(e.path()).ok()?.trim().to_string();
+                Some((rev, commit))
+            })
+            .collect();
+        if let Some(r) = repos.get_mut(&name) {
+            r.refs.extend(refs);
+        }
+    }
+    for (name, path) in dirs(root.join("meta/files")) {
+        if !ensure(&mut repos, &name) {
+            continue;
+        }
+        let mut revisions = Vec::new();
+        for (commit, cpath) in dirs(path) {
+            let mut rev = CachedRevision {
+                commit,
+                ..Default::default()
+            };
+            for e in std::fs::read_dir(cpath).into_iter().flatten().flatten() {
+                let Ok(data) = std::fs::read(e.path()) else {
+                    continue;
+                };
+                let Ok(meta) = serde_json::from_slice::<FileMeta>(&data) else {
+                    continue;
+                };
+                rev.files_known += 1;
+                let blob = root.join("blobs").join(blob_name(&meta.etag));
+                if let Ok(m) = std::fs::metadata(&blob) {
+                    rev.files_cached += 1;
+                    rev.bytes_cached += m.len();
+                }
+            }
+            revisions.push(rev);
+        }
+        if let Some(r) = repos.get_mut(&name) {
+            r.revisions = revisions;
+        }
+    }
+    repos.into_values().collect()
 }
 
 // ---- hashing ------------------------------------------------------------------------------
