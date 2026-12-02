@@ -322,8 +322,9 @@ pub(crate) async fn ensure_cached(
     let meta = file_meta(state, rp, &HeaderMap::new())
         .await
         .map_err(|resp| format!("metadata lookup failed ({})", resp.status()))?;
-    if state.store.has_blob(&meta.etag).await {
-        state.store.touch_blob(&meta.etag).await;
+    // Not just `has_blob`: eviction could delete the blob right after, and the caller would
+    // pin a file that is gone. Otherwise (missing, or evicted meanwhile) download it.
+    if state.store.hold_blob(&meta.etag).await {
         return Ok((meta, true));
     }
     if state.config.offline {

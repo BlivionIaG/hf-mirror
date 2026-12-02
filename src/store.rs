@@ -457,6 +457,26 @@ impl Store {
         }
     }
 
+    /// Record a cache hit for a blob without serving it: under the blob's lock (which eviction
+    /// also takes before deleting), bump its last-used time and check it is still there. True
+    /// means the blob is cached and protected from eviction for at least `evict::GRACE`.
+    pub async fn hold_blob(&self, etag: &str) -> bool {
+        let blob = self.blob_path(etag);
+        let lock = Self::sibling(&blob, ".lock");
+        // The lock is held briefly by eviction, or by a download that just published.
+        for _ in 0..50 {
+            if !self.has_blob(etag).await {
+                return false;
+            }
+            if let Ok(Some(_lease)) = self.try_lease(&lock).await {
+                self.touch_blob(etag).await;
+                return self.has_blob(etag).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
     /// Whether the blob is fully cached.
     pub async fn has_blob(&self, etag: &str) -> bool {
         tokio::fs::try_exists(self.blob_path(etag))
