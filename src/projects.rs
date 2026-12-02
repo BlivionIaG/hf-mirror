@@ -306,6 +306,9 @@ struct RunRecord {
     /// Bytes selected by repos that fit in the quota.
     bytes_planned: u64,
     repos: Vec<RepoRecord>,
+    /// Why the whole run failed, when it is not a single repo's fault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -385,8 +388,9 @@ impl Projects {
             root: config.cache_dir.join("projects"),
             from_config: config.projects.clone(),
             running: Mutex::new(HashMap::new()),
+            // Half the node's download slots; none with a single slot, which clients keep.
             download_slots: Arc::new(tokio::sync::Semaphore::new(
-                (config.max_concurrent_downloads / 2).max(1),
+                config.max_concurrent_downloads / 2,
             )),
         })
     }
@@ -641,6 +645,14 @@ async fn start(
     if let Some(run) = p.running.lock().unwrap().get(&spec.name) {
         return Ok(run.view());
     }
+    if state.config.max_concurrent_downloads < 2 {
+        return Err(OpError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "project syncs need max_concurrent_downloads >= 2: they use at most half \
+                      of the download slots, so clients always keep one"
+                .into(),
+        });
+    }
     let dir = p.dir(&spec.name);
     let lease = state
         .store
@@ -706,27 +718,29 @@ async fn start(
         running.insert(spec.name.clone(), run.clone());
     }
     sync_state.last_run = Some(run.record.lock().unwrap().clone());
-    write_json(state, &spec.name, "state.json", &sync_state).await;
+    let _ = write_json(state, &spec.name, "state.json", &sync_state).await;
     info!("project '{}': {trigger} sync started", spec.name);
 
     let view = run.view();
     let state = state.clone();
     tokio::spawn(async move {
-        run_sync(&state, &spec, &run, deadline).await;
+        run_sync(&state, &spec, &run, deadline, &lease).await;
         let mut sync_state: SyncState = state.projects.read_json(&spec.name, "state.json").await;
         sync_state.last_run = Some(run.record.lock().unwrap().clone());
-        write_json(&state, &spec.name, "state.json", &sync_state).await;
+        let _ = write_json(&state, &spec.name, "state.json", &sync_state).await;
         state.projects.running.lock().unwrap().remove(&spec.name);
         drop(lease);
     });
     Ok(view)
 }
 
-async fn write_json<T: Serialize>(state: &SharedState, name: &str, file: &str, value: &T) {
-    if let Ok(data) = serde_json::to_vec_pretty(value) {
-        let path = state.projects.dir(name).join(file);
-        state.store.write_atomic(&path, &data).await;
-    }
+/// Write a project file atomically. False if it could not be written.
+async fn write_json<T: Serialize>(state: &SharedState, name: &str, file: &str, value: &T) -> bool {
+    let Ok(data) = serde_json::to_vec_pretty(value) else {
+        return false;
+    };
+    let path = state.projects.dir(name).join(file);
+    state.store.write_atomic(&path, &data).await
 }
 
 fn now() -> u64 {
@@ -741,6 +755,7 @@ async fn run_sync(
     spec: &ProjectSpec,
     run: &Arc<Run>,
     deadline: Option<NaiveDateTime>,
+    lease: &crate::store::Lease,
 ) {
     let set = |i: usize, f: &dyn Fn(&mut RepoRecord)| f(&mut run.record.lock().unwrap().repos[i]);
 
@@ -819,6 +834,9 @@ async fn run_sync(
             results.push(None);
             continue;
         };
+        if !lease.held().await {
+            break; // another node owns this project's sync now; checked again below
+        }
         let r = &spec.repos[i];
         let job = admin::new_job(
             state,
@@ -917,9 +935,24 @@ async fn run_sync(
             }
         }
     }
-    write_json(state, &spec.name, "pins.json", &pins).await;
+    // Only the node holding the sync lease may change the pins (it could have been lost if
+    // this node stalled and another took over).
+    let failure = if !lease.held().await {
+        Some("lost the project's sync lock to another node: pins left unchanged")
+    } else if !write_json(state, &spec.name, "pins.json", &pins).await {
+        Some("could not save pins.json: this sync's files are not pinned")
+    } else {
+        None
+    };
 
     let mut record = run.record.lock().unwrap();
+    if let Some(msg) = failure {
+        warn!("project '{}': {msg}", spec.name);
+        record.status = "failed".into();
+        record.error = Some(msg.into());
+        record.finished_at = Some(now());
+        return;
+    }
     let all_done = record.repos.iter().all(|r| r.status == "done");
     let any_done = record.repos.iter().any(|r| r.status == "done");
     record.status = match (all_done, any_done) {

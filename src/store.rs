@@ -15,7 +15,8 @@
 
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use crate::hub::RepoType;
@@ -615,13 +616,30 @@ async fn take_over_stale_lock(path: &Path) {
     if same {
         tracing::warn!("removed stale lock {}", path.display());
     } else if tokio::fs::hard_link(&aside, path).await.is_err() {
+        // Another node created a new lock in between: it now owns `path`. The owner of the
+        // lock we moved sees its lease is lost (`Lease::held`, the refresher) and stops.
         tracing::warn!("lock {} changed hands during takeover", path.display());
     }
     let _ = tokio::fs::remove_file(&aside).await;
 }
 
 /// An exclusive lock held until dropped; see `Store::try_lease`.
-pub struct Lease(#[allow(dead_code)] LockGuard);
+pub struct Lease(LockGuard);
+
+impl Lease {
+    /// Whether the lock is still ours. A lease can be lost if this node stalled past the lease
+    /// and another node took over, or in the rare race where a takeover cannot put back a lock
+    /// it moved aside: work done under it must not be committed then.
+    pub async fn held(&self) -> bool {
+        if self.0.lost.load(Ordering::Relaxed) {
+            return false;
+        }
+        let (p, t) = (self.0.path.clone(), self.0.token.clone());
+        tokio::task::spawn_blocking(move || owns_lock(&p, &t))
+            .await
+            .unwrap_or(false)
+    }
+}
 
 /// Lock file owned by this process. Its mtime is refreshed while held; removed on drop.
 struct LockGuard {
@@ -630,11 +648,15 @@ struct LockGuard {
     /// (another node may have declared it stale and replaced it while we were stalled).
     token: String,
     refresher: tokio::task::JoinHandle<()>,
+    /// Set by the refresher when it finds the lock is no longer ours.
+    lost: Arc<AtomicBool>,
 }
 
 impl LockGuard {
     fn new(path: PathBuf, token: String) -> Self {
         let (p, t) = (path.clone(), token.clone());
+        let lost = Arc::new(AtomicBool::new(false));
+        let lost_flag = lost.clone();
         let refresher = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(LOCK_REFRESH).await;
@@ -652,7 +674,8 @@ impl LockGuard {
                 .await
                 .unwrap_or(false);
                 if !still_ours {
-                    tracing::warn!("lost download lock {}", p.display());
+                    tracing::warn!("lost lock {}", p.display());
+                    lost_flag.store(true, Ordering::Relaxed);
                     return;
                 }
             }
@@ -661,6 +684,7 @@ impl LockGuard {
             path,
             token,
             refresher,
+            lost,
         }
     }
 }
