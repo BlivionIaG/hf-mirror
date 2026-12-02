@@ -1,86 +1,67 @@
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// Runtime configuration. Every field has a default, so a config file is optional;
+/// CLI flags / environment variables override values from the file.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
+    /// Address to listen on.
     pub listen: SocketAddr,
+    /// Where blobs and metadata are stored. Can be shared by several nodes (NFS, ZFS dataset...).
     pub cache_dir: PathBuf,
+    /// Upstream Hub endpoint.
     pub upstream: String,
+    /// Token used for upstream requests when the client does not send its own `Authorization`.
+    pub hf_token: Option<String>,
+    /// Never contact upstream; serve only what is already cached.
+    pub offline: bool,
+    /// How long (seconds) a branch/tag -> commit resolution is reused before asking upstream again.
+    pub revision_ttl_secs: u64,
+    /// Maximum number of concurrent upstream file downloads on this node.
+    pub max_concurrent_downloads: usize,
     pub access: AccessConfig,
-    #[serde(default)]
-    pub passthrough: bool,
-    #[serde(default)]
-    pub swarm: SwarmConfig,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct AccessConfig {
-    #[serde(default)]
-    pub whitelist: Vec<String>,
-    #[serde(default)]
-    pub blacklist: Vec<String>,
-}
-
-/// Configuration for the P2P swarm layer. When `enabled`, the mirror exposes
-/// tracker + seed endpoints under `/_swarm/*` so client nodes can fetch a file
-/// as chunks from each other (and from the master as a fallback seed).
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct SwarmConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    /// Fixed shard size in bytes. Must be identical across a cluster.
-    #[serde(default = "default_chunk_size")]
-    pub chunk_size: u32,
-    /// When a manifest is requested for a file the master does not yet have,
-    /// download it from upstream first (the "regen from outside" mode).
-    #[serde(default = "default_true")]
-    pub regen_from_upstream: bool,
-}
-
-fn default_chunk_size() -> u32 {
-    4 * 1024 * 1024
-}
-
-fn default_true() -> bool {
-    true
-}
-
-impl Default for SwarmConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            chunk_size: default_chunk_size(),
-            regen_from_upstream: true,
-        }
-    }
+    /// Repo patterns allowed (`org/*`, `*/name`...). Empty = allow everything.
+    #[serde(alias = "whitelist")]
+    pub allow: Vec<String>,
+    /// Repo patterns always denied. Checked before `allow`.
+    #[serde(alias = "blacklist")]
+    pub deny: Vec<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            listen: "0.0.0.0:8080".parse().unwrap(),
+            listen: SocketAddr::from(([0, 0, 0, 0], 8080)),
             cache_dir: PathBuf::from("/var/lib/hf-mirror"),
             upstream: "https://huggingface.co".to_string(),
-            access: AccessConfig {
-                whitelist: vec![],
-                blacklist: vec![],
-            },
-            passthrough: false,
-            swarm: SwarmConfig::default(),
+            hf_token: None,
+            offline: false,
+            revision_ttl_secs: 60,
+            max_concurrent_downloads: 8,
+            access: AccessConfig::default(),
         }
     }
 }
 
 impl Config {
-    pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
-        if path.exists() {
-            let content = std::fs::read_to_string(path)?;
-            let config: Config = toml::from_str(&content)?;
-            Ok(config)
-        } else {
-            Ok(Config::default())
-        }
+    /// Load a TOML config file. A missing file is an error: if you pass a path, you mean it.
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("cannot read config {}: {e}", path.display()))?;
+        Self::parse(&content)
+    }
+
+    pub fn parse(content: &str) -> anyhow::Result<Self> {
+        let mut config: Config = toml::from_str(content)?;
+        config.upstream = config.upstream.trim_end_matches('/').to_string();
+        Ok(config)
     }
 }
 
@@ -89,76 +70,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_default_config() {
-        let config = Config::default();
-
-        assert_eq!(config.listen.to_string(), "0.0.0.0:8080");
-        assert_eq!(config.cache_dir.to_str().unwrap(), "/var/lib/hf-mirror");
-        assert_eq!(config.upstream, "https://huggingface.co");
-        assert!(config.access.whitelist.is_empty());
-        assert!(config.access.blacklist.is_empty());
-        assert!(!config.passthrough);
+    fn empty_file_gives_defaults() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(c.listen.to_string(), "0.0.0.0:8080");
+        assert_eq!(c.upstream, "https://huggingface.co");
+        assert!(!c.offline);
+        assert!(c.access.allow.is_empty());
     }
 
     #[test]
-    fn test_config_loading() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let config_path = temp_dir.path().join("config.toml");
-
-        std::fs::write(
-            &config_path,
+    fn parses_full_file_and_legacy_names() {
+        let c = Config::parse(
             r#"
-listen = "0.0.0.0:9090"
-cache_dir = "/custom/cache"
-upstream = "https://hf.example.com"
-passthrough = true
-
+listen = "127.0.0.1:9000"
+cache_dir = "/data"
+upstream = "https://hf.example.com/"
+offline = true
 [access]
-whitelist = ["org1/*", "org2/model-*"]
-blacklist = ["banned/*"]
+whitelist = ["org/*"]
+deny = ["org/secret"]
 "#,
         )
         .unwrap();
-
-        let config = Config::load(&config_path).unwrap();
-
-        assert_eq!(config.listen.to_string(), "0.0.0.0:9090");
-        assert_eq!(config.cache_dir.to_str().unwrap(), "/custom/cache");
-        assert_eq!(config.upstream, "https://hf.example.com");
-        assert!(config.passthrough);
-        assert_eq!(config.access.whitelist.len(), 2);
-        assert_eq!(config.access.blacklist.len(), 1);
+        assert_eq!(c.listen.port(), 9000);
+        assert_eq!(c.upstream, "https://hf.example.com");
+        assert!(c.offline);
+        assert_eq!(c.access.allow, vec!["org/*"]);
+        assert_eq!(c.access.deny, vec!["org/secret"]);
     }
 
     #[test]
-    fn test_missing_config_uses_defaults() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let nonexistent_path = temp_dir.path().join("nonexistent.toml");
-
-        let config = Config::load(&nonexistent_path).unwrap();
-
-        assert_eq!(config.listen.to_string(), "0.0.0.0:8080");
-        assert!(config.access.whitelist.is_empty());
-    }
-
-    #[test]
-    fn test_passthrough_default_false() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let config_path = temp_dir.path().join("config.toml");
-
-        std::fs::write(
-            &config_path,
-            r#"
-listen = "0.0.0.0:9090"
-cache_dir = "/tmp/cache"
-upstream = "https://huggingface.co"
-
-[access]
-"#,
-        )
-        .unwrap();
-
-        let config = Config::load(&config_path).unwrap();
-        assert!(!config.passthrough);
+    fn rejects_unknown_keys() {
+        assert!(Config::parse("passthrough = true").is_err());
     }
 }

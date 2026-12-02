@@ -1,26 +1,27 @@
+# All settings are optional; these are the defaults.
+# CLI flags / env vars (HF_MIRROR_LISTEN, HF_MIRROR_CACHE_DIR, HF_MIRROR_UPSTREAM,
+# HF_TOKEN, HF_MIRROR_OFFLINE) override this file.
+
 listen = "0.0.0.0:8080"
 cache_dir = "/var/lib/hf-mirror"
 upstream = "https://huggingface.co"
 
-# Run in passthrough mode (no local caching)
-# Can be overridden with --passthrough CLI flag
-passthrough = false
+# Token used for gated/private repos when a client doesn't send its own.
+# Prefer the HF_TOKEN env var over writing it here.
+# hf_token = "hf_..."
+
+# Never contact upstream; serve only what is cached.
+offline = false
+
+# Seconds a branch name (e.g. "main") stays resolved to the same commit before
+# asking upstream again. Pinned commit hashes never need upstream once cached.
+revision_ttl_secs = 60
+
+# Parallel upstream downloads on this node.
+max_concurrent_downloads = 8
 
 [access]
-whitelist = [
-    "meta-llama/*",
-    "microsoft/*",
-    "google/*",
-]
-blacklist = [
-    "*/private-*",
-    "banned-org/*",
-]
-
-# P2P swarm (optional). When enabled, the mirror also acts as a tracker + seed
-# so client nodes can fetch a file as verified chunks from each other.
-# See docs/p2p-swarm.md.
-[swarm]
-enabled = false
-chunk_size = 4194304        # 4 MiB shards; must match across the cluster
-regen_from_upstream = true  # download from HF on a manifest miss, then seed
+# Empty allow list = every repo is allowed. `*` is a wildcard.
+allow = []
+# Deny wins over allow.
+deny = []

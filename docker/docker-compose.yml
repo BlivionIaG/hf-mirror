@@ -1,15 +1,16 @@
-version: "3.8"
-
 services:
   hf-mirror:
     build:
       context: ..
-      dockerfile: Dockerfile
     ports:
       - "8080:8080"
     volumes:
-      - ../hf-cache:/var/lib/hf-mirror
-      - ../config.toml:/etc/hf-mirror/config.toml:ro
+      # Point this at your ZFS dataset (or NFS mount shared by several nodes).
+      - ${HF_MIRROR_DATA:-../hf-cache}:/var/lib/hf-mirror
+      # Optional: allow/deny lists and other settings.
+      # - ../config.toml:/etc/hf-mirror/config.toml:ro
     environment:
-      - RUST_LOG=info
+      - RUST_LOG=hf_mirror=info
+      # - HF_MIRROR_CONFIG=/etc/hf-mirror/config.toml
+      # - HF_TOKEN=hf_xxx   # for gated models (Llama, Gemma...)
     restart: unless-stopped

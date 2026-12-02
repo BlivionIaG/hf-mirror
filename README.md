@@ -1,249 +1,101 @@
-# HF-Mirror
+# hf-mirror
 
-A simple, efficient Hugging Face mirror with whitelist/blacklist support.
+A small, single-binary cache for the Hugging Face Hub. Point every machine on your network at it, and each model gets downloaded from Hugging Face **once**. After that it's served from your own disk.
 
-## Quick Start
+- **Works with the official tools.** `huggingface_hub`, `hf download`, `transformers`, `diffusers`, vLLM, etc. You just set `HF_ENDPOINT`.
+- **XET-backed repos supported.** Most of the Hub is stored on XET now. The mirror fetches those files once and serves them over plain HTTP. Clients with `hf_xet` installed fall back to that path automatically, so nothing bypasses the mirror.
+- **Integrity checked.** Each file is verified against the Hub's checksum before it's cached (sha256 for LFS/XET files, git sha1 for regular files). A corrupt download is thrown away and never served as complete.
+- **Streams while downloading.** The first client gets bytes as they arrive. Other clients asking for the same file at the same time join the same download, and range requests work too.
+- **Resumable.** Interrupted downloads continue from the partial file.
+- **Deduplicated storage.** Files are stored by content hash, so an identical file in two repos or revisions is only stored once.
+- **Offline fallback.** If Hugging Face is unreachable, anything already cached (files and API metadata) is still served. `--offline` forces this mode.
+- **Shared storage ready.** Several nodes can share one cache directory (for example NFS behind a VIP). Nodes coordinate through lock files, so each file is downloaded once in total.
+
+## Quick start
 
 ```bash
-# Create config
-cp config.example.toml config.toml
-
-# Edit config.toml to set your whitelist/blacklist
-
-# Run with Docker
+# Docker (cache in ./hf-cache, or set HF_MIRROR_DATA=/tank/hf-mirror for a ZFS dataset)
 docker compose -f docker/docker-compose.yml up -d
 
-# Or run directly
-cargo run -- serve --config config.toml
+# Or from source
+cargo run --release -- --cache-dir ./hf-cache --listen 0.0.0.0:8080
+```
 
-# Run in passthrough mode (no local caching)
-cargo run -- serve --config config.toml --passthrough
+On each client machine:
+
+```bash
+export HF_ENDPOINT=http://mirror.lan:8080
+hf download Qwen/Qwen3-0.6B          # or snapshot_download / from_pretrained ...
 ```
 
 ## Configuration
 
-Create `config.toml`:
+Everything works without a config file. Settings come from flags, environment variables, or an optional TOML file (`--config`, see [`config.example.toml`](config.example.toml)).
+
+| Flag | Env | Default | |
+|---|---|---|---|
+| `--listen` | `HF_MIRROR_LISTEN` | `0.0.0.0:8080` | |
+| `--cache-dir` | `HF_MIRROR_CACHE_DIR` | `/var/lib/hf-mirror` | Any local or shared filesystem |
+| `--upstream` | `HF_MIRROR_UPSTREAM` | `https://huggingface.co` | |
+| `--hf-token` | `HF_TOKEN` | none | Used for gated/private repos when the client sends no token |
+| `--offline` | `HF_MIRROR_OFFLINE` | `false` | Serve from cache only |
+| `--config` | `HF_MIRROR_CONFIG` | none | TOML file: also `revision_ttl_secs`, `max_concurrent_downloads`, `[access]` |
+
+Allow/deny lists in the config file (`*` is a wildcard; deny wins; an empty allow list allows everything):
 
 ```toml
-listen = "0.0.0.0:8080"
-cache_dir = "/var/lib/hf-mirror"
-upstream = "https://huggingface.co"
-
 [access]
-# Only allow these organizations (empty = allow all)
-whitelist = [
-    "meta-llama/*",
-    "microsoft/*",
-    "google/*",
-]
-
-# Always block these patterns
-blacklist = [
-    "*/private-*",
-    "banned-org/*",
-]
+allow = ["meta-llama/*", "Qwen/*"]
+deny = ["*/private-*"]
 ```
 
-### Pattern Matching
+> **Note:** the mirror is meant for a trusted home or lab network. Anything it has cached, including gated models fetched with your `HF_TOKEN`, is served to anyone who can reach it. Don't expose it to the internet.
 
-- `*` wildcard matches any characters (converted to `.*` regex)
-- Patterns are anchored: `microsoft/*` matches `microsoft/phi-4` but not `not-microsoft/phi-4`
-- Blacklist is checked first, then whitelist
-- Empty whitelist = allow all repos
+## How it works
 
-## Docker
+```
+clients ──HF_ENDPOINT──▶ hf-mirror ──(miss)──▶ huggingface.co ─▶ CDN / XET bridge
+                            │
+                            ▼
+                       cache_dir/
+                         blobs/<sha256|sha1>              file contents (verified)
+                         blobs/<…>.part / .lock            in-progress download + owner lease
+                         meta/refs/…                       branch -> commit
+                         meta/files/…                      (commit, path) -> etag, size
+                         meta/api/…                        cached /api JSON
+```
 
-The cache directory is mounted as a volume at `/var/lib/hf-mirror`.
+1. `HEAD /{repo}/resolve/{rev}/{file}`: the mirror asks the Hub (or its cache, for pinned commits and when offline) for the commit, etag and size. It answers with the headers `huggingface_hub` expects and drops the XET ones.
+2. `GET` on the same URL: the file is served from `blobs/` if present. Otherwise one node takes the `.lock`, downloads into `.part`, verifies the checksum and atomically renames it into place. Meanwhile every requester, on any node, streams from the `.part` file. The final bytes are only released once verification has passed.
+3. `/api/*` is proxied. Successful JSON `GET`s are saved and reused when the Hub is down.
+
+Branch names such as `main` are re-checked upstream at most every `revision_ttl_secs`. Pinned commit hashes never need upstream once cached.
+
+### Running several nodes
+
+Each node is stateless. Mount the same `cache_dir` on all of them (NFS, CephFS, …) and put them behind a VIP or load balancer. Downloads are coordinated with lock files whose lease is refreshed every 5 s. If a node dies, its lock goes stale after 30 s and another node resumes from the partial file. The filesystem needs atomic `rename` and `O_EXCL` create, which NFSv3+ and any local filesystem provide.
+
+## Endpoints
+
+| Path | |
+|---|---|
+| `HEAD/GET /{org}/{repo}/resolve/{rev}/{path}` | Files (also `/datasets/…`, `/spaces/…`), with `Range` support |
+| `/api/*` | Hub API passthrough with JSON response cache |
+| `GET /health` | Liveness |
+| `GET /metrics` | Prometheus counters: cache hits/misses, downloads, upstream bytes, offline fallbacks |
+
+## Development
 
 ```bash
-# Start
-docker compose -f docker/docker-compose.yml up -d
-
-# View logs
-docker compose -f docker/docker-compose.yml logs -f
-
-# Stop
-docker compose -f docker/docker-compose.yml down
+cargo test     # unit + end-to-end tests against a fake Hub (no network needed)
+cargo clippy --all-targets
 ```
 
-Cache files are stored in `./hf-cache/` on the host.
+## Roadmap
 
-## API
-
-### Health & Readiness
-
-Health endpoints are always accessible regardless of whitelist/blacklist settings.
-
-- `GET /` - Health check (returns `{"status": "ok", "service": "hf-mirror"}`)
-- `GET /health` - Health check (same as `/`)
-- `GET /ready` - Readiness probe
-- `GET /live` - Liveness probe
-- `GET /metrics` - Prometheus metrics (see [Metrics](#metrics))
-
-### Download Endpoints
-
-- `GET /_hf/download?repo=org/name&file=file.bin` - Download file
-  - Optional: `&repo_type=model|dataset|space` (default: model)
-  - Optional: `&revision=main` (default: main)
-- `GET /_hf/files?repo=org/name` - List cached files
-  - Optional: `&repo_type=model|dataset|space` (default: model)
-  - Optional: `&revision=main` (default: main)
-- `GET /_hf/catalog` - Global cache inventory: everything this node has cached (access-filtered)
-
-### Proxy Endpoints
-
-- `GET /{*path}` - Proxy to Hugging Face Hub
-- `HEAD /{*path}` - Check cache without downloading (returns `Content-Length` if cached)
-
-Supports Hugging Face Hub URL formats:
-- Models: `/org/name/resolve/main/file.bin`
-- Datasets: `/datasets/org/name/resolve/main/file.bin`
-- Spaces: `/spaces/org/name/resolve/main/file.bin`
-
-### Range Requests
-
-`GET` requests support HTTP range requests for partial content:
-
-```bash
-curl -H "Range: bytes=0-1023" http://localhost:8080/org/name/resolve/main/file.bin
-```
-
-Returns `206 Partial Content` with `Content-Range` header.
-
-## Architecture
-
-```
-Client → hf-mirror → Local Cache (SSD)
-                ↓
-          Hugging Face Hub (on miss)
-```
-
-See [docs/architecture.md](docs/architecture.md) for the full architecture with
-diagrams (components, module structure, request/swarm flows, deployment
-topologies, and data layout). For horizontal scaling and distributed deployments,
-see [docs/advanced.md](docs/advanced.md).
-
-## Passthrough Mode
-
-Run as a pure proxy without local caching. Useful for:
-- Low-disk environments
-- Temporary access without persistence
-- Testing before enabling cache
-
-```bash
-# Set in config.toml (recommended)
-passthrough = true
-
-# Or use CLI flag to override config
-cargo run -- serve --config config.toml --passthrough
-```
-
-In passthrough mode:
-- Files are streamed directly from upstream to client
-- No local disk usage for cache
-- Access control still enforced
-- Concurrent request limiting still applies
-
-## P2P Swarm (optional)
-
-Run the same binary as a master mirror *and* as a client on end nodes. A client
-asks the master for a model; the master returns a chunk manifest and a peer list,
-and the client pulls verified chunks in parallel from other clients (falling back
-to the master seed). The master can also "regen from outside" by downloading from
-Hugging Face on a miss and seeding the swarm.
-
-```bash
-# Master: set swarm.enabled = true in config.toml, then serve as usual
-cargo run -- serve --config config.toml
-
-# Client: fetch a file from the swarm into a local store
-cargo run -- client get --master http://master:8080 \
-  --repo hf-internal-testing/tiny-random-gpt2 --file config.json \
-  --store ./hf-swarm --out ./config.json
-
-# Peer daemon: serve + announce what this node holds
-cargo run -- client daemon --listen 0.0.0.0:8091 \
-  --advertise http://this-node:8091 --master http://master:8080 --store ./hf-swarm
-
-# Ask the mirror what it already has cached
-cargo run -- client catalog --master http://master:8080
-
-# Search models (local cache matches first, blended with Hugging Face)
-cargo run -- client search --master http://master:8080 --query llama
-
-# Typeahead autocomplete for repo ids (ranked: exact, prefix, substring)
-cargo run -- client autocomplete --master http://master:8080 --query lla
-
-# Find/select quantizations of a model (GGUF levels, AWQ/GPTQ/EXL2)
-cargo run -- client quants --master http://master:8080 --repo Qwen/Qwen2-0.5B-Instruct-GGUF
-cargo run -- client quants --master http://master:8080 --repo org/Model-GGUF --format gguf --json
-
-# Model Intelligence + Agentic scores (data: Artificial Analysis)
-export ARTIFICIAL_ANALYSIS_API_KEY=...   # free key from artificialanalysis.ai
-cargo run -- client scores --query llama          # ranked by intelligence
-cargo run -- client scores --repo Qwen/Qwen2-0.5B-Instruct-GGUF   # match one repo
-```
-
-Scores are fetched from [Artificial Analysis](https://artificialanalysis.ai) (free
-API, requires `ARTIFICIAL_ANALYSIS_API_KEY`); attribution is required when
-displaying them.
-
-Peers can hold and serve partial files, downloads are resumable and rarest-first,
-and chunks are content-verified with BLAKE3 so a faulty/malicious peer cannot
-corrupt the assembled file. See [docs/p2p-swarm.md](docs/p2p-swarm.md) for the design
-and [docs/roadmap.md](docs/roadmap.md) for feature status and how each is verified.
-
-## Advanced Deployment
-
-For advanced deployment options including:
-- Distributed cache with JuiceFS
-- S3 backend for persistence
-- Passthrough mode
-- Kubernetes deployment
-
-See [docs/advanced.md](docs/advanced.md).
-
-## Metrics
-
-`GET /metrics` exposes Prometheus-format counters (always accessible, like the
-health endpoints):
-
-- `hfmirror_cache_hits_total` / `hfmirror_cache_misses_total` - cache hit rate
-- `hfmirror_access_denied_total` - access-control denials
-- `hfmirror_swarm_manifests_total` - swarm manifests built/served
-- `hfmirror_swarm_chunks_served_total` - chunks served by the master seed
-- `hfmirror_swarm_announces_total` - peer announcements received
-
-```bash
-curl http://localhost:8080/metrics
-```
-
-## Module Structure
-
-```
-src/
-├── main.rs      # CLI entry point
-├── config.rs    # Configuration parsing
-├── access.rs    # Access control (whitelist/blacklist)
-├── download.rs  # Download streaming and cache operations
-└── proxy.rs     # HTTP routing and middleware
-```
-
-## Testing
-
-```bash
-# Run all tests (unit + integration, offline)
-cargo test
-
-# Run with logging
-RUST_LOG=debug cargo test
-
-# Reproducible multi-instance (multi-process) swarm end-to-end test:
-# launches a real master + two peer daemons on localhost and asserts
-# multi-peer download, integrity, resume, catalog, and search.
-scripts/swarm-e2e.sh
-```
+- Chunk-level XET cache, so `hf_xet` clients can fetch deduplicated chunks from the mirror.
+- Cache size limit / LRU eviction.
 
 ## License
 
-MIT
+GPL-3.0, see [LICENSE](LICENSE).

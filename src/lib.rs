@@ -1,11 +1,6 @@
 pub mod access;
-pub mod catalog;
-pub mod chunk;
-pub mod client;
 pub mod config;
-pub mod download;
+pub mod hub;
 pub mod metrics;
-pub mod proxy;
-pub mod quant;
-pub mod scores;
-pub mod swarm;
+pub mod server;
+pub mod store;
