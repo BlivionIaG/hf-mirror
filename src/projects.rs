@@ -510,14 +510,6 @@ fn bad(message: String) -> OpError {
 
 async fn view(state: &SharedState, spec: &ProjectSpec, from_config: bool) -> Value {
     let p = &state.projects;
-    let pinned = p.pinned_files(spec).await;
-    let (mut files, mut bytes) = (0u64, 0u64);
-    for (etag, size) in &pinned {
-        if state.store.has_blob(etag).await {
-            files += 1;
-            bytes += size.unwrap_or(0);
-        }
-    }
     let sync_state: SyncState = p.read_json(&spec.name, "state.json").await;
     let local = p.running.lock().unwrap().get(&spec.name).cloned();
     let last_run = match local {
@@ -537,6 +529,15 @@ async fn view(state: &SharedState, spec: &ProjectSpec, from_config: bool) -> Val
             None => None,
         },
     };
+    // After the run status, so a run reported finished never shows pins from before it.
+    let pinned = p.pinned_files(spec).await;
+    let (mut files, mut bytes) = (0u64, 0u64);
+    for (etag, size) in &pinned {
+        if state.store.has_blob(etag).await {
+            files += 1;
+            bytes += size.unwrap_or(0);
+        }
+    }
     let syncing = last_run.as_ref().is_some_and(|r| r["status"] == "running");
     json!({
         "name": spec.name,
