@@ -854,11 +854,12 @@ async fn run_sync(
     let (stop_flusher, mut stopped) = tokio::sync::oneshot::channel::<()>();
     let flusher = {
         let (state, name, sink) = (state.clone(), spec.name.clone(), sink.clone());
+        let lease = lease.watch();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep(PENDING_PIN_FLUSH) => {
-                        flush_pending(&state, &name, &sink).await;
+                        flush_pending(&state, &name, &sink, &lease).await;
                     }
                     _ = &mut stopped => return,
                 }
@@ -1007,15 +1008,27 @@ async fn run_sync(
     info!("project '{}': sync {}", spec.name, record.status);
 }
 
-/// Add the files fetched since the last flush to `pins.json`'s pending list.
-async fn flush_pending(state: &SharedState, name: &str, sink: &Mutex<Vec<FetchedFile>>) {
-    let new: Vec<FetchedFile> = std::mem::take(&mut *sink.lock().unwrap());
-    if new.is_empty() {
+/// Add the files fetched since the last flush to `pins.json`'s pending list. Only while this
+/// node holds the sync lease (another node may own `pins.json` now); a failed write keeps the
+/// batch for the next flush.
+async fn flush_pending(
+    state: &SharedState,
+    name: &str,
+    sink: &Mutex<Vec<FetchedFile>>,
+    lease: &crate::store::LeaseWatch,
+) {
+    if sink.lock().unwrap().is_empty() || !lease.held().await {
         return;
     }
+    let new: Vec<FetchedFile> = std::mem::take(&mut *sink.lock().unwrap());
     let mut pins: Pins = state.projects.read_json(name, "pins.json").await;
-    pins.pending.extend(new);
-    write_json(state, name, "pins.json", &pins).await;
+    pins.pending.extend(new.iter().cloned());
+    if !write_json(state, name, "pins.json", &pins).await {
+        warn!("project '{name}': cannot save pending pins, will retry");
+        let mut sink = sink.lock().unwrap();
+        let later = std::mem::replace(&mut *sink, new);
+        sink.extend(later);
+    }
 }
 
 /// Bytes pinned, each blob counted once.

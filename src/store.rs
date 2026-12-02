@@ -678,14 +678,38 @@ async fn take_over_stale_lock(path: &Path) {
 pub struct Lease(LockGuard);
 
 impl Lease {
+    /// A handle that can check `held()` from another task.
+    pub fn watch(&self) -> LeaseWatch {
+        LeaseWatch {
+            path: self.0.path.clone(),
+            token: self.0.token.clone(),
+            lost: self.0.lost.clone(),
+        }
+    }
+
+    /// Whether the lock is still ours; see `LeaseWatch::held`.
+    pub async fn held(&self) -> bool {
+        self.watch().held().await
+    }
+}
+
+/// Checks whether a `Lease` is still held, without owning it.
+#[derive(Clone)]
+pub struct LeaseWatch {
+    path: PathBuf,
+    token: String,
+    lost: Arc<AtomicBool>,
+}
+
+impl LeaseWatch {
     /// Whether the lock is still ours. A lease can be lost if this node stalled past the lease
     /// and another node took over, or in the rare race where a takeover cannot put back a lock
     /// it moved aside: work done under it must not be committed then.
     pub async fn held(&self) -> bool {
-        if self.0.lost.load(Ordering::Relaxed) {
+        if self.lost.load(Ordering::Relaxed) {
             return false;
         }
-        let (p, t) = (self.0.path.clone(), self.0.token.clone());
+        let (p, t) = (self.path.clone(), self.token.clone());
         tokio::task::spawn_blocking(move || owns_lock(&p, &t))
             .await
             .unwrap_or(false)
