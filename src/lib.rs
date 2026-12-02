@@ -5,5 +5,6 @@ pub mod hosts;
 pub mod hub;
 pub mod mcp;
 pub mod metrics;
+pub mod projects;
 pub mod server;
 pub mod store;

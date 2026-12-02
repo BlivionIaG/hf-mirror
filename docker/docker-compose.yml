@@ -15,6 +15,7 @@ services:
       # - ../config.toml:/etc/hf-mirror/config.toml:ro
     environment:
       - RUST_LOG=hf_mirror=info
+      - TZ=${TZ:-UTC}   # local time for replication project schedules, e.g. Europe/Paris
       # - HF_MIRROR_CONFIG=/etc/hf-mirror/config.toml
       # - HF_TOKEN=hf_xxx   # for gated models (Llama, Gemma...)
       # - HF_MIRROR_ADMIN_TOKEN=change-me-to-a-long-random-string   # enables /_mirror and /mcp

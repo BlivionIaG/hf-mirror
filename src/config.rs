@@ -31,6 +31,8 @@ pub struct Config {
     /// where a web page in a LAN browser talks to the mirror under the attacker's domain.
     pub allowed_hosts: Vec<String>,
     pub access: AccessConfig,
+    /// Replication projects: repo sets kept in sync and pinned (see `projects.rs`).
+    pub projects: Vec<crate::projects::ProjectSpec>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -57,6 +59,7 @@ impl Default for Config {
             admin_token: None,
             allowed_hosts: Vec::new(),
             access: AccessConfig::default(),
+            projects: Vec::new(),
         }
     }
 }
@@ -108,6 +111,35 @@ deny = ["org/secret"]
         assert!(c.offline);
         assert_eq!(c.access.allow, vec!["org/*"]);
         assert_eq!(c.access.deny, vec!["org/secret"]);
+    }
+
+    #[test]
+    fn parses_projects_and_the_example_file() {
+        let c = Config::parse(
+            r#"
+[[projects]]
+name = "llms"
+quota = "500GB"
+schedule = "01:00-06:00"
+[[projects.repos]]
+repo = "Qwen/Qwen3-0.6B"
+include = ["*.json"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(c.projects[0].quota.unwrap().0, 500_000_000_000);
+        assert_eq!(c.projects[0].repos[0].revision, "main");
+        assert_eq!(c.projects[0].repos[0].repo_type, "model");
+        // The commented-out project example in config.example.toml must stay valid.
+        let example = include_str!("../config.example.toml");
+        let block = &example[example.find("# [[projects]]").unwrap()..];
+        let uncommented: String = block
+            .lines()
+            .map(|l| l.trim_start_matches('#').trim_start())
+            .map(|l| format!("{}\n", l.split("  #").next().unwrap_or(l)))
+            .collect();
+        let c = Config::parse(&uncommented).unwrap();
+        assert_eq!(c.projects[0].repos.len(), 2);
     }
 
     #[test]

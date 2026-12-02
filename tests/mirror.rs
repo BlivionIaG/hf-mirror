@@ -918,6 +918,9 @@ async fn mcp_tools() {
             "prefetch",
             "download_status",
             "cache_stats",
+            "list_projects",
+            "set_project",
+            "sync_project",
             "search_hub"
         ]
     );
@@ -1147,4 +1150,212 @@ async fn a_tokens_own_branch_view_follows_upstream_when_offline() {
     assert_eq!(resp.status(), 200);
     assert_eq!(commit_of(&resp), COMMIT2);
     assert_eq!(client().get(&url).send().await.unwrap().status(), 504);
+}
+
+async fn admin_json(
+    method: reqwest::Method,
+    url: String,
+    body: Option<serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    let mut req = client().request(method, url).bearer_auth(ADMIN);
+    if let Some(body) = body {
+        req = req.json(&body);
+    }
+    let resp = req.send().await.unwrap();
+    let status = resp.status().as_u16();
+    (status, resp.json().await.unwrap_or_default())
+}
+
+/// Poll a project until its last run is no longer running.
+async fn wait_project(base: &str, name: &str) -> serde_json::Value {
+    let mut last = serde_json::Value::Null;
+    for _ in 0..200 {
+        last = admin_json(
+            reqwest::Method::GET,
+            format!("{base}/_mirror/projects/{name}"),
+            None,
+        )
+        .await
+        .1;
+        if last["syncing"] == false && !last["last_run"].is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    last
+}
+
+#[tokio::test]
+async fn projects_sync_and_pin_their_repos() {
+    let hub = fake_hub(300_000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |c| c.admin_token = Some(ADMIN.into())).await;
+
+    let (status, p) = admin_json(
+        reqwest::Method::PUT,
+        format!("{base}/_mirror/projects/llms"),
+        Some(serde_json::json!({
+            "quota": "1MB",
+            "schedule": "01:00-06:00",
+            "repos": [{ "repo": "org/model", "include": ["*.bin", "*.json"] }]
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{p}");
+    assert_eq!(p["source"], "api");
+    assert_eq!(p["quota"], 1_000_000);
+    assert_eq!(p["pinned_files"], 0);
+
+    let (status, run) = admin_json(
+        reqwest::Method::POST,
+        format!("{base}/_mirror/projects/llms/sync"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{run}");
+    assert_eq!(run["trigger"], "manual");
+    let p = wait_project(&base, "llms").await;
+    assert_eq!(p["last_run"]["status"], "done", "{p}");
+    assert_eq!(p["last_run"]["repos"][0]["commit"], COMMIT);
+    assert_eq!(p["pinned_files"], 2, "{p}");
+    assert_eq!(
+        p["pinned_bytes"],
+        (hub.weights.len() + CONFIG_JSON.len()) as u64
+    );
+    assert!(dir.path().join("blobs").join(hub.sha()).is_file());
+    let pins = std::fs::read_to_string(dir.path().join("projects/llms/pins.json")).unwrap();
+    assert!(pins.contains(&hub.sha()), "{pins}");
+
+    // Jobs started by the project show up with it.
+    let (_, jobs) = admin_json(reqwest::Method::GET, format!("{base}/_mirror/jobs"), None).await;
+    assert_eq!(jobs["jobs"][0]["project"], "llms", "{jobs}");
+
+    // A second node sharing the cache sees the same project and its result.
+    let other = mirror(&hub, dir.path(), |c| c.admin_token = Some(ADMIN.into())).await;
+    let (_, list) = admin_json(
+        reqwest::Method::GET,
+        format!("{other}/_mirror/projects"),
+        None,
+    )
+    .await;
+    assert_eq!(list["projects"][0]["name"], "llms");
+    assert_eq!(list["projects"][0]["last_run"]["status"], "done");
+
+    // Invalid definitions are refused.
+    for bad in [
+        serde_json::json!({ "repos": [{ "repo": "../x" }] }),
+        serde_json::json!({ "schedule": "25:00", "repos": [] }),
+        serde_json::json!({ "quota": "lots", "repos": [] }),
+        serde_json::json!({ "repos": [{ "repo": "org/model" }, { "repo": "ORG/model" }] }),
+    ] {
+        let (status, _) = admin_json(
+            reqwest::Method::PUT,
+            format!("{base}/_mirror/projects/bad"),
+            Some(bad.clone()),
+        )
+        .await;
+        assert!(status == 400 || status == 422, "{bad}: {status}");
+    }
+
+    let (status, _) = admin_json(
+        reqwest::Method::DELETE,
+        format!("{base}/_mirror/projects/llms"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(!dir.path().join("projects/llms").exists());
+    // Unpinned, not deleted.
+    assert!(dir.path().join("blobs").join(hub.sha()).is_file());
+}
+
+#[tokio::test]
+async fn project_quota_is_checked_before_downloading() {
+    let hub = fake_hub(300_000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |c| {
+        c.admin_token = Some(ADMIN.into());
+        c.projects = vec![toml::from_str(
+            r#"
+name = "small"
+quota = "100KB"
+[[repos]]
+repo = "org/model"
+"#,
+        )
+        .unwrap()];
+    })
+    .await;
+
+    // Config projects are read-only through the API.
+    let (status, _) = admin_json(
+        reqwest::Method::PUT,
+        format!("{base}/_mirror/projects/small"),
+        Some(serde_json::json!({ "repos": [] })),
+    )
+    .await;
+    assert_eq!(status, 409);
+
+    admin_json(
+        reqwest::Method::POST,
+        format!("{base}/_mirror/projects/small/sync"),
+        None,
+    )
+    .await;
+    let p = wait_project(&base, "small").await;
+    assert_eq!(p["source"], "config");
+    assert_eq!(p["last_run"]["status"], "failed", "{p}");
+    assert_eq!(p["last_run"]["repos"][0]["status"], "over_quota");
+    assert_eq!(hub.cdn_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn project_bandwidth_limit_throttles_sync() {
+    let hub = fake_hub(1_500_000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |c| c.admin_token = Some(ADMIN.into())).await;
+    let resp = rpc(
+        &base,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "set_project", "arguments": {
+                "name": "slow",
+                "bandwidth_limit": "1MB/s",
+                "repos": [{ "repo": "org/model", "repo_type": "model", "include": ["weights.bin"] }]
+            }}
+        }),
+    )
+    .await;
+    assert_eq!(resp["result"]["isError"], false, "{resp}");
+
+    let started = std::time::Instant::now();
+    let resp = rpc(
+        &base,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "sync_project", "arguments": { "name": "slow" } }
+        }),
+    )
+    .await;
+    assert_eq!(resp["result"]["isError"], false, "{resp}");
+    let p = wait_project(&base, "slow").await;
+    assert_eq!(p["last_run"]["status"], "done", "{p}");
+    // 1 MB of burst, then 0.5 MB at 1 MB/s.
+    assert!(
+        started.elapsed() >= Duration::from_millis(400),
+        "{:?}",
+        started.elapsed()
+    );
+
+    let resp = rpc(
+        &base,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "list_projects", "arguments": {} }
+        }),
+    )
+    .await;
+    let projects = &resp["result"]["structuredContent"]["projects"];
+    assert_eq!(projects[0]["name"], "slow", "{resp}");
+    assert_eq!(projects[0]["pinned_files"], 1);
 }

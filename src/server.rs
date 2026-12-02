@@ -28,6 +28,7 @@ use crate::access::{AccessControl, Decision};
 use crate::config::Config;
 use crate::hub::{self, is_commit, ApiTarget, RepoType, ResolvePath};
 use crate::metrics::Metrics;
+use crate::projects::RateLimit;
 use crate::store::{normalize_etag, Download, FileMeta, Store};
 
 const X_REPO_COMMIT: &str = "x-repo-commit";
@@ -52,12 +53,14 @@ pub struct AppState {
     download_slots: Semaphore,
     revisions: Mutex<HashMap<ResolvePath, (FileMeta, Instant)>>,
     pub(crate) jobs: crate::admin::Jobs,
+    pub(crate) projects: crate::projects::Projects,
 }
 
 pub type SharedState = Arc<AppState>;
 
 pub fn router(config: Config) -> anyhow::Result<Router> {
     let state = Arc::new(AppState::new(config)?);
+    crate::projects::start_scheduler(&state);
     Ok(Router::new()
         .route(
             "/health",
@@ -65,6 +68,7 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         )
         .route("/metrics", get(metrics))
         .merge(crate::admin::routes())
+        .merge(crate::projects::routes())
         .merge(crate::mcp::routes())
         .fallback(dispatch)
         .layer(axum::middleware::from_fn_with_state(
@@ -98,6 +102,7 @@ impl AppState {
             download_slots: Semaphore::new(config.max_concurrent_downloads.max(1)),
             revisions: Mutex::new(HashMap::new()),
             jobs: crate::admin::Jobs::default(),
+            projects: crate::projects::Projects::new(&config)?,
             config,
         })
     }
@@ -263,7 +268,7 @@ async fn resolve(
     let dl_rp = rp.clone();
     let reader = match state
         .store
-        .open_blob(&meta, move |dl| download(dl_state, dl_rp, auth, dl))
+        .open_blob(&meta, move |dl| download(dl_state, dl_rp, auth, dl, None))
         .await
     {
         Ok(reader) => reader,
@@ -304,9 +309,11 @@ async fn resolve(
 
 /// Make sure a file is in the blob store (downloading it if needed) without serving it.
 /// Returns its metadata and whether it was already cached. Used by prefetch.
+/// `limit` throttles the download if this call is the one that starts it.
 pub(crate) async fn ensure_cached(
     state: &SharedState,
     rp: &ResolvePath,
+    limit: Option<Arc<RateLimit>>,
 ) -> Result<(FileMeta, bool), String> {
     state
         .check_access(rp.repo_type, &rp.repo)
@@ -324,7 +331,7 @@ pub(crate) async fn ensure_cached(
     let (dl_state, dl_rp) = (state.clone(), rp.clone());
     let reader = state
         .store
-        .open_blob(&meta, move |dl| download(dl_state, dl_rp, auth, dl))
+        .open_blob(&meta, move |dl| download(dl_state, dl_rp, auth, dl, limit))
         .await
         .map_err(|e| e.to_string())?;
     let was_complete = reader.is_complete();
@@ -483,6 +490,7 @@ async fn download(
     rp: ResolvePath,
     auth: Option<HeaderValue>,
     mut dl: Download,
+    limit: Option<Arc<RateLimit>>,
 ) {
     let Ok(_slot) = state.download_slots.acquire().await else {
         return;
@@ -516,10 +524,10 @@ async fn download(
             }
             match req.send().await {
                 Ok(resp) if resp.status() == StatusCode::PARTIAL_CONTENT && offset > 0 => {
-                    dl.write_from(offset, counted(&state, resp)).await
+                    dl.write_from(offset, counted(&state, resp, &limit)).await
                 }
                 Ok(resp) if resp.status() == StatusCode::OK => {
-                    dl.write_from(0, counted(&state, resp)).await
+                    dl.write_from(0, counted(&state, resp, &limit)).await
                 }
                 Ok(resp) => Err(format!("upstream returned {}", resp.status())),
                 Err(e) => Err(format!("request failed: {e}")),
@@ -555,16 +563,30 @@ async fn download(
 fn counted(
     state: &SharedState,
     resp: reqwest::Response,
-) -> impl futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin {
+    limit: &Option<Arc<RateLimit>>,
+) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>>
+{
     let state = state.clone();
-    resp.bytes_stream().inspect(move |chunk| {
+    let stream = resp.bytes_stream().inspect(move |chunk| {
         if let Ok(c) = chunk {
             state
                 .metrics
                 .upstream_bytes
                 .fetch_add(c.len() as u64, Ordering::Relaxed);
         }
-    })
+    });
+    match limit.clone() {
+        None => Box::pin(stream),
+        Some(limit) => Box::pin(stream.then(move |chunk| {
+            let limit = limit.clone();
+            async move {
+                if let Ok(c) = &chunk {
+                    limit.take(c.len() as u64).await;
+                }
+                chunk
+            }
+        })),
+    }
 }
 
 /// Parse a single-range `Range` header into a half-open `[start, end)` interval.

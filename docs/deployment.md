@@ -104,6 +104,7 @@ openssl rand -hex 24      # put it in HF_MIRROR_ADMIN_TOKEN
 - Warm the cache before you need it, for example from cron at night:
   `curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' -d '{"repo":"Qwen/Qwen3-32B"}' http://mirror.lan:8080/_mirror/prefetch`
 - Add it to an agent as an MCP server (Claude Code: `claude mcp add --transport http hf-mirror http://mirror.lan:8080/mcp --header "Authorization: Bearer $TOKEN"`), then ask what's cached or to prefetch a model.
+- For repos that must always be there, define a replication project instead of a cron job: it syncs in a nightly window with a bandwidth cap, enforces a quota and pins the files (see the README). Set `TZ` on the container so the window is in your local time.
 - Treat the admin token like a password: anyone holding it can make the mirror download (allowed) repos and spend your bandwidth.
 
 ## 6. Monitoring

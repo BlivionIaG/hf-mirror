@@ -15,7 +15,8 @@
 
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use crate::hub::RepoType;
@@ -210,7 +211,8 @@ impl Store {
     }
 
     /// Best-effort atomic write; metadata is a cache, so failures are only logged.
-    async fn write_atomic(&self, path: &Path, data: &[u8]) {
+    /// Returns whether the write succeeded.
+    pub(crate) async fn write_atomic(&self, path: &Path, data: &[u8]) -> bool {
         let n = self.tmp_counter.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_extension(format!("tmp.{}.{n}", self.tmp_prefix));
         let result = async {
@@ -221,9 +223,13 @@ impl Store {
             tokio::fs::rename(&tmp, path).await
         }
         .await;
-        if let Err(e) = result {
-            tracing::warn!("failed to write {}: {e}", path.display());
-            let _ = tokio::fs::remove_file(&tmp).await;
+        match result {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("failed to write {}: {e}", path.display());
+                let _ = tokio::fs::remove_file(&tmp).await;
+                false
+            }
         }
     }
 
@@ -412,6 +418,30 @@ impl Store {
         .unwrap_or_default()
     }
 
+    /// Take an exclusive lease on `path` (same lock-file mechanism as downloads, so it works
+    /// across nodes sharing the cache). `None` if someone else holds a live one.
+    pub async fn try_lease(&self, path: &Path) -> std::io::Result<Option<Lease>> {
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        for _ in 0..2 {
+            let token = lock_token();
+            if try_create_lock(path, &token).await? {
+                return Ok(Some(Lease(LockGuard::new(path.to_path_buf(), token))));
+            }
+            if !lock_is_stale(path).await {
+                return Ok(None);
+            }
+            take_over_stale_lock(path).await;
+        }
+        Ok(None)
+    }
+
+    /// Whether someone (any node) holds a live lease on `path`.
+    pub async fn lease_alive(&self, path: &Path) -> bool {
+        tokio::fs::try_exists(path).await.unwrap_or(false) && !lock_is_stale(path).await
+    }
+
     /// Whether the blob is fully cached.
     pub async fn has_blob(&self, etag: &str) -> bool {
         tokio::fs::try_exists(self.blob_path(etag))
@@ -570,6 +600,47 @@ async fn flush(file: &mut tokio::fs::File, buf: &mut Vec<u8>) -> std::io::Result
     Ok(n)
 }
 
+/// Remove a stale lock without risking removing a fresh one created meanwhile by another
+/// node that took it over first: move it aside atomically, check that what we moved is still
+/// the stale lock we looked at, and put it back (without overwriting) otherwise.
+async fn take_over_stale_lock(path: &Path) {
+    let Ok(stale_token) = tokio::fs::read_to_string(path).await else {
+        return;
+    };
+    let aside = Store::sibling(path, &format!(".stale.{}", lock_token()));
+    if tokio::fs::rename(path, &aside).await.is_err() {
+        return; // someone else moved or removed it
+    }
+    let same = tokio::fs::read_to_string(&aside).await.ok().as_deref() == Some(&stale_token)
+        && lock_is_stale(&aside).await;
+    if same {
+        tracing::warn!("removed stale lock {}", path.display());
+    } else if tokio::fs::hard_link(&aside, path).await.is_err() {
+        // Another node created a new lock in between: it now owns `path`. The owner of the
+        // lock we moved sees its lease is lost (`Lease::held`, the refresher) and stops.
+        tracing::warn!("lock {} changed hands during takeover", path.display());
+    }
+    let _ = tokio::fs::remove_file(&aside).await;
+}
+
+/// An exclusive lock held until dropped; see `Store::try_lease`.
+pub struct Lease(LockGuard);
+
+impl Lease {
+    /// Whether the lock is still ours. A lease can be lost if this node stalled past the lease
+    /// and another node took over, or in the rare race where a takeover cannot put back a lock
+    /// it moved aside: work done under it must not be committed then.
+    pub async fn held(&self) -> bool {
+        if self.0.lost.load(Ordering::Relaxed) {
+            return false;
+        }
+        let (p, t) = (self.0.path.clone(), self.0.token.clone());
+        tokio::task::spawn_blocking(move || owns_lock(&p, &t))
+            .await
+            .unwrap_or(false)
+    }
+}
+
 /// Lock file owned by this process. Its mtime is refreshed while held; removed on drop.
 struct LockGuard {
     path: PathBuf,
@@ -577,11 +648,15 @@ struct LockGuard {
     /// (another node may have declared it stale and replaced it while we were stalled).
     token: String,
     refresher: tokio::task::JoinHandle<()>,
+    /// Set by the refresher when it finds the lock is no longer ours.
+    lost: Arc<AtomicBool>,
 }
 
 impl LockGuard {
     fn new(path: PathBuf, token: String) -> Self {
         let (p, t) = (path.clone(), token.clone());
+        let lost = Arc::new(AtomicBool::new(false));
+        let lost_flag = lost.clone();
         let refresher = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(LOCK_REFRESH).await;
@@ -599,7 +674,8 @@ impl LockGuard {
                 .await
                 .unwrap_or(false);
                 if !still_ours {
-                    tracing::warn!("lost download lock {}", p.display());
+                    tracing::warn!("lost lock {}", p.display());
+                    lost_flag.store(true, Ordering::Relaxed);
                     return;
                 }
             }
@@ -608,6 +684,7 @@ impl LockGuard {
             path,
             token,
             refresher,
+            lost,
         }
     }
 }
@@ -1037,6 +1114,31 @@ mod tests {
         assert!(try_create_lock(&lock, &token).await.unwrap());
         drop(LockGuard::new(lock.clone(), token));
         assert!(!lock.exists());
+    }
+
+    #[tokio::test]
+    async fn leases_take_over_only_stale_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path()).unwrap();
+        let lock = dir.path().join("p/sync.lock");
+        let held = store.try_lease(&lock).await.unwrap().unwrap();
+        assert!(store.try_lease(&lock).await.unwrap().is_none());
+        assert!(store.lease_alive(&lock).await);
+        drop(held);
+        assert!(!lock.exists());
+        // A lock left by a dead node is taken over once its lease expired.
+        std::fs::write(&lock, "dead\n").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(120);
+        std::fs::File::open(&lock)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let taken = store.try_lease(&lock).await.unwrap();
+        assert!(taken.is_some());
+        assert_ne!(std::fs::read_to_string(&lock).unwrap(), "dead\n");
+        // Nothing but the lock is left behind.
+        let names: Vec<_> = std::fs::read_dir(dir.path().join("p")).unwrap().collect();
+        assert_eq!(names.len(), 1);
     }
 
     #[tokio::test]

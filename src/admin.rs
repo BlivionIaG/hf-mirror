@@ -31,6 +31,7 @@ use serde_json::{json, Value};
 use tracing::{info, warn};
 
 use crate::hub::{is_valid_repo_id, RepoType, ResolvePath, SEGMENT};
+use crate::projects::RateLimit;
 use crate::server::{ensure_cached, error, SharedState};
 
 const MAX_JOBS_KEPT: usize = 100;
@@ -78,8 +79,11 @@ pub struct Job {
     repo: String,
     revision: String,
     include: Vec<String>,
+    /// Replication project that started this job, if any.
+    project: Option<String>,
     started_at: u64,
     files_done: AtomicU64,
+    files_skipped: AtomicU64,
     files_already_cached: AtomicU64,
     bytes_done: AtomicU64,
     state: Mutex<JobState>,
@@ -97,7 +101,7 @@ struct JobState {
 }
 
 impl Job {
-    fn view(&self) -> Value {
+    pub(crate) fn view(&self) -> Value {
         let st = self.state.lock().unwrap().clone();
         json!({
             "id": self.id,
@@ -105,11 +109,13 @@ impl Job {
             "repo": self.repo,
             "revision": self.revision,
             "include": self.include,
+            "project": self.project,
             "status": st.status,
             "commit": st.commit,
             "files_total": st.files_total,
             "files_done": self.files_done.load(Ordering::Relaxed),
             "files_already_cached": self.files_already_cached.load(Ordering::Relaxed),
+            "files_skipped": self.files_skipped.load(Ordering::Relaxed),
             "bytes_total": st.bytes_total,
             "bytes_done": self.bytes_done.load(Ordering::Relaxed),
             "failures": st.failures,
@@ -119,7 +125,7 @@ impl Job {
         })
     }
 
-    fn is_running(&self) -> bool {
+    pub(crate) fn is_running(&self) -> bool {
         matches!(self.state.lock().unwrap().status, "listing" | "downloading")
     }
 
@@ -148,7 +154,7 @@ pub fn parse_type(t: Option<&str>) -> Result<RepoType, OpError> {
     }
 }
 
-fn type_name(t: RepoType) -> &'static str {
+pub(crate) fn type_name(t: RepoType) -> &'static str {
     match t {
         RepoType::Model => "model",
         RepoType::Dataset => "dataset",
@@ -156,7 +162,7 @@ fn type_name(t: RepoType) -> &'static str {
     }
 }
 
-fn check_repo(state: &SharedState, t: RepoType, repo: &str) -> Result<(), OpError> {
+pub(crate) fn check_repo(state: &SharedState, t: RepoType, repo: &str) -> Result<(), OpError> {
     if !is_valid_repo_id(repo) {
         return Err(OpError::bad(format!("invalid repo id '{repo}'")));
     }
@@ -169,7 +175,7 @@ fn check_repo(state: &SharedState, t: RepoType, repo: &str) -> Result<(), OpErro
 }
 
 /// fnmatch-style patterns, like `allow_patterns` in huggingface_hub (`*` also matches `/`).
-fn compile_include(patterns: &[String]) -> Result<Vec<regex::Regex>, OpError> {
+pub(crate) fn compile_include(patterns: &[String]) -> Result<Vec<regex::Regex>, OpError> {
     patterns
         .iter()
         .map(|p| {
@@ -190,7 +196,7 @@ fn compile_include(patterns: &[String]) -> Result<Vec<regex::Regex>, OpError> {
 }
 
 /// List a repo's files at `revision` from upstream: (commit, [(path, size)]).
-async fn upstream_listing(
+pub(crate) async fn upstream_listing(
     state: &SharedState,
     t: RepoType,
     repo: &str,
@@ -264,6 +270,13 @@ async fn upstream_listing(
                 }
             }
         }
+    }
+    if url.is_some() {
+        // Never treat a cut-off listing as the whole repo (a project would pin a subset).
+        return Err(OpError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("{repo} has more than {MAX_TREE_PAGES} pages of files; listing incomplete"),
+        ));
     }
     Ok((commit, files))
 }
@@ -402,35 +415,7 @@ pub async fn prefetch(
         }
     }
 
-    let job = Arc::new(Job {
-        id: state.jobs.next_id.fetch_add(1, Ordering::Relaxed) + 1,
-        repo_type: t,
-        repo: repo.to_string(),
-        revision: revision.to_string(),
-        include,
-        started_at: now(),
-        files_done: AtomicU64::new(0),
-        files_already_cached: AtomicU64::new(0),
-        bytes_done: AtomicU64::new(0),
-        state: Mutex::new(JobState {
-            status: "listing",
-            ..Default::default()
-        }),
-    });
-    {
-        let mut jobs = state.jobs.jobs.lock().unwrap();
-        jobs.insert(job.id, job.clone());
-        while jobs.len() > MAX_JOBS_KEPT {
-            let Some(oldest) = jobs
-                .iter()
-                .find(|(_, j)| !j.is_running())
-                .map(|(id, _)| *id)
-            else {
-                break;
-            };
-            jobs.remove(&oldest);
-        }
-    }
+    let job = new_job(state, t, repo, revision, include, None);
     info!(
         "prefetch #{}: {} {repo}@{revision} {:?}",
         job.id,
@@ -441,49 +426,138 @@ pub async fn prefetch(
     Ok(job.view())
 }
 
-async fn run_prefetch(state: SharedState, job: Arc<Job>, patterns: Vec<regex::Regex>) {
-    let (commit, files) =
-        match upstream_listing(&state, job.repo_type, &job.repo, &job.revision).await {
-            Ok(listing) => listing,
-            Err(e) => {
-                warn!("prefetch #{} failed: {e}", job.id);
-                job.set(|s| {
-                    s.status = "failed";
-                    s.error = Some(e.message);
-                    s.finished_at = Some(now());
-                });
-                return;
-            }
+/// Register a new job (status "listing") in the job list.
+pub(crate) fn new_job(
+    state: &SharedState,
+    t: RepoType,
+    repo: &str,
+    revision: &str,
+    include: Vec<String>,
+    project: Option<String>,
+) -> Arc<Job> {
+    let job = Arc::new(Job {
+        id: state.jobs.next_id.fetch_add(1, Ordering::Relaxed) + 1,
+        repo_type: t,
+        repo: repo.to_string(),
+        revision: revision.to_string(),
+        include,
+        project,
+        started_at: now(),
+        files_done: AtomicU64::new(0),
+        files_skipped: AtomicU64::new(0),
+        files_already_cached: AtomicU64::new(0),
+        bytes_done: AtomicU64::new(0),
+        state: Mutex::new(JobState {
+            status: "listing",
+            ..Default::default()
+        }),
+    });
+    let mut jobs = state.jobs.jobs.lock().unwrap();
+    jobs.insert(job.id, job.clone());
+    while jobs.len() > MAX_JOBS_KEPT {
+        let Some(oldest) = jobs
+            .iter()
+            .find(|(_, j)| !j.is_running())
+            .map(|(id, _)| *id)
+        else {
+            break;
         };
-    let files: Vec<_> = files
-        .into_iter()
-        .filter(|(p, _)| patterns.is_empty() || patterns.iter().any(|re| re.is_match(p)))
-        .collect();
+        jobs.remove(&oldest);
+    }
+    job
+}
+
+impl Job {
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(crate) fn status(&self) -> &'static str {
+        self.state.lock().unwrap().status
+    }
+
+    pub(crate) fn error(&self) -> Option<String> {
+        self.state.lock().unwrap().error.clone()
+    }
+
+    pub(crate) fn fail(&self, error: String) {
+        self.set(|s| {
+            s.status = "failed";
+            s.error = Some(error);
+            s.finished_at = Some(now());
+        });
+    }
+}
+
+/// How a job downloads its files.
+pub(crate) struct FetchOptions {
+    pub concurrency: usize,
+    /// Throttle for the downloads this job starts.
+    pub limit: Option<Arc<RateLimit>>,
+    /// Don't start new files after this (local time); in-flight files finish.
+    pub deadline: Option<chrono::NaiveDateTime>,
+    /// Shared budget: one permit per file in flight (across every job using it).
+    pub slots: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+/// A file a job made sure is in the blob store.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FetchedFile {
+    pub path: String,
+    pub etag: String,
+    pub size: Option<u64>,
+}
+
+/// Download `files` of `commit` into the blob store, updating the job as it goes. Sets the
+/// final job status: "done", "failed" (some files failed) or "stopped" (deadline reached).
+pub(crate) async fn fetch_files(
+    state: &SharedState,
+    job: &Arc<Job>,
+    commit: &str,
+    files: Vec<(String, u64)>,
+    opts: FetchOptions,
+) -> Vec<FetchedFile> {
     job.set(|s| {
         s.status = "downloading";
-        s.commit = Some(commit.clone());
+        s.commit = Some(commit.to_string());
         s.files_total = files.len() as u64;
         s.bytes_total = files.iter().map(|(_, size)| size).sum();
     });
-
-    let concurrency = state.config.max_concurrent_downloads.max(1);
+    let fetched = Mutex::new(Vec::new());
+    let past_deadline = || {
+        opts.deadline
+            .is_some_and(|d| chrono::Local::now().naive_local() >= d)
+    };
     futures_util::stream::iter(files)
-        .for_each_concurrent(concurrency, |(path, size)| {
-            let (state, job, commit) = (state.clone(), job.clone(), commit.clone());
+        .for_each_concurrent(opts.concurrency.max(1), |(path, size)| {
+            let (fetched, limit, slots) = (&fetched, opts.limit.clone(), opts.slots.clone());
             async move {
+                let _permit = match slots {
+                    Some(slots) => slots.acquire_owned().await.ok(),
+                    None => None,
+                };
+                if past_deadline() {
+                    job.files_skipped.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
                 let rp = ResolvePath {
                     repo_type: job.repo_type,
                     repo: job.repo.clone(),
-                    revision: commit,
+                    revision: commit.to_string(),
                     file: path.clone(),
                 };
-                match ensure_cached(&state, &rp).await {
-                    Ok((_, already)) => {
+                match ensure_cached(state, &rp, limit).await {
+                    Ok((meta, already)) => {
                         if already {
                             job.files_already_cached.fetch_add(1, Ordering::Relaxed);
                         }
                         job.files_done.fetch_add(1, Ordering::Relaxed);
                         job.bytes_done.fetch_add(size, Ordering::Relaxed);
+                        fetched.lock().unwrap().push(FetchedFile {
+                            path,
+                            etag: meta.etag,
+                            size: meta.size,
+                        });
                     }
                     Err(e) => job.set(|s| s.failures.push(json!({ "path": path, "error": e }))),
                 }
@@ -492,18 +566,48 @@ async fn run_prefetch(state: SharedState, job: Arc<Job>, patterns: Vec<regex::Re
         .await;
 
     let failed = job.state.lock().unwrap().failures.len();
+    let skipped = job.files_skipped.load(Ordering::Relaxed);
     info!(
-        "prefetch #{} finished: {} files, {failed} failed",
+        "job #{} finished: {} files, {failed} failed, {skipped} not started",
         job.id,
         job.files_done.load(Ordering::Relaxed)
     );
     job.set(|s| {
-        s.status = if failed == 0 { "done" } else { "failed" };
-        if failed > 0 {
+        s.status = if failed > 0 {
             s.error = Some(format!("{failed} file(s) failed"));
-        }
+            "failed"
+        } else if skipped > 0 {
+            s.error = Some(format!("{skipped} file(s) not started: sync window closed"));
+            "stopped"
+        } else {
+            "done"
+        };
         s.finished_at = Some(now());
     });
+    fetched.into_inner().unwrap()
+}
+
+async fn run_prefetch(state: SharedState, job: Arc<Job>, patterns: Vec<regex::Regex>) {
+    let (commit, files) =
+        match upstream_listing(&state, job.repo_type, &job.repo, &job.revision).await {
+            Ok(listing) => listing,
+            Err(e) => {
+                warn!("prefetch #{} failed: {e}", job.id);
+                job.fail(e.message);
+                return;
+            }
+        };
+    let files: Vec<_> = files
+        .into_iter()
+        .filter(|(p, _)| patterns.is_empty() || patterns.iter().any(|re| re.is_match(p)))
+        .collect();
+    let opts = FetchOptions {
+        concurrency: state.config.max_concurrent_downloads,
+        limit: None,
+        deadline: None,
+        slots: None,
+    };
+    fetch_files(&state, &job, &commit, files, opts).await;
 }
 
 pub fn job_status(state: &SharedState, id: Option<u64>) -> OpResult {
@@ -634,7 +738,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         == 0
 }
 
-fn respond(result: OpResult) -> Response {
+pub(crate) fn respond(result: OpResult) -> Response {
     match result {
         Ok(v) => Json(v).into_response(),
         Err(e) => error(e.status, "AdminError", &e.message),
