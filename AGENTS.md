@@ -1,6 +1,6 @@
 # Agent notes
 
-hf-mirror is a single Rust binary (axum + reqwest) that caches the Hugging Face Hub for a home/lab network. Read README.md first.
+hf-mirror is a single Rust binary (axum + reqwest) that caches the Hugging Face Hub for a home/lab network. Read README.md and docs/architecture.md first; update docs/architecture.md when behaviour changes.
 
 - `src/hub.rs`: Hub URL parsing (`resolve` paths, `/api/{models,datasets,spaces}/…`). Validates every path segment, so nothing user-controlled reaches the filesystem unchecked.
 - `src/store.rs`: on-disk layout, metadata cache, blob download coordination (lock file + lease), checksum verification, and tailing readers.

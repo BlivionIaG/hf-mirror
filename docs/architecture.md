@@ -1,0 +1,180 @@
+# Architecture
+
+hf-mirror is a single Rust binary (axum + reqwest + tokio) that sits between Hugging Face clients and `huggingface.co`. It speaks just enough of the Hub protocol for `huggingface_hub` to use it as `HF_ENDPOINT`. All of its state lives in one directory, `cache_dir`.
+
+```mermaid
+flowchart LR
+    subgraph home [Home network]
+        C1["workstation<br/>hf download / transformers"]
+        C2["GPU box<br/>vLLM / diffusers"]
+        C3["laptop"]
+        M["hf-mirror"]
+        D[("cache_dir<br/>ZFS dataset / NFS")]
+    end
+    HF["huggingface.co"]
+    CDN["HF CDN / XET bridge<br/>(cas-bridge.xethub.hf.co)"]
+
+    C1 & C2 & C3 -->|"HF_ENDPOINT=http://mirror:8080"| M
+    M <--> D
+    M -->|"metadata (HEAD, /api)"| HF
+    HF -.->|"302"| CDN
+    M -->|"file bytes, once per file"| CDN
+```
+
+## Modules
+
+| File | Responsibility |
+|---|---|
+| `src/main.rs` | CLI, env and config-file merge, server startup |
+| `src/config.rs` | `Config` with defaults; TOML parsing |
+| `src/hub.rs` | Parsing and validating Hub URLs (`/{repo}/resolve/{rev}/{file}`, `/api/{type}s/{repo}`), building upstream URLs |
+| `src/server.rs` | HTTP handlers: resolve metadata, serve files, background downloads, `/api` proxy and cache, error format |
+| `src/store.rs` | On-disk layout, metadata and API cache, blob locking, checksum verification, readers that follow an in-progress download |
+| `src/access.rs` | Allow/deny glob lists on repo ids |
+| `src/metrics.rs` | Prometheus counters for `/metrics` |
+
+## Cache layout
+
+```
+cache_dir/
+├── blobs/
+│   ├── 3f1a…e9            # file contents, named by etag: sha256 (LFS/XET files) or git sha1 (small files)
+│   ├── 7c02…41.part       # download in progress (kept on failure, used to resume)
+│   └── 7c02…41.lock       # owner of that download; mtime is the lease
+└── meta/
+    ├── refs/models--Qwen--Qwen3-0.6B/main                       # -> commit id
+    ├── files/models--Qwen--Qwen3-0.6B/<commit>/<sha256(path)>.json  # {commit, etag, size, file}
+    └── api/<sha256(identity + url)>                             # content-type line + JSON body
+```
+
+- **Blobs are content-addressed**, so the same file in two repos, or in two revisions of one repo, is stored once. They are only ever created by an atomic `rename` from a verified `.part`, so whatever is in `blobs/` is complete and correct.
+- **Metadata** maps what clients ask for (repo, revision, path) to what's stored (etag, size). Pinned commits never change, so a `files/` entry stays valid forever. `refs/` remembers the last commit each branch or tag pointed to, for offline use.
+- **API cache** entries are keyed by caller identity (a hash of the `Authorization` header, or "anonymous") plus the URL, so one user's private answers are never replayed to another.
+- Every write goes to a temp file and is then renamed into place, so a crash or a concurrent reader never sees half a file.
+- Repo ids are validated the way the Hub does it (no `--` or `..`, and only `[A-Za-z0-9._-]` segments). File paths reject `..`, `.` and empty segments. Nothing a client sends can escape `cache_dir`.
+- To back up, copy the directory. To wipe it, delete it.
+
+## Request flow
+
+### 1. `HEAD /{repo}/resolve/{rev}/{file}`: metadata
+
+`huggingface_hub` always starts with a HEAD to learn the commit, etag and size, and it fails without them. The mirror answers it without downloading anything:
+
+```mermaid
+flowchart TD
+    A["HEAD resolve"] --> ACL{"allowed by<br/>allow/deny?"}
+    ACL -- no --> F403["403"]
+    ACL -- yes --> P{"rev is a<br/>commit hash and<br/>meta/files has it?"}
+    P -- yes --> OK["200 + headers"]
+    P -- no --> T{"resolved in the last<br/>revision_ttl_secs?"}
+    T -- yes --> OK
+    T -- no --> OFF{"offline?"}
+    OFF -- yes --> CM
+    OFF -- no --> U["HEAD upstream<br/>(no redirect follow)"]
+    U -- "2xx/302 with X-Repo-Commit" --> S["save ref + meta"] --> OK
+    U -- "4xx / rename redirect" --> R["relay status + X-Error-* headers"]
+    U -- "5xx / 429 / unreachable" --> CM{"meta/refs + meta/files<br/>cached?"}
+    CM -- yes --> OK
+    CM -- no --> G504["504 OfflineCacheMiss"]
+```
+
+Response headers: `X-Repo-Commit`, `ETag` and `X-Linked-Etag` (both set to the etag), `X-Linked-Size`, `Content-Length` and `Accept-Ranges: bytes`. It returns 200 with no `Location`, so the client's next GET comes back to the mirror instead of going to the CDN.
+
+### 2. `GET` on the same URL: bytes
+
+```mermaid
+sequenceDiagram
+    participant C as client
+    participant M as mirror (any node)
+    participant FS as cache_dir
+    participant H as huggingface.co / CDN
+
+    C->>M: GET resolve (maybe Range)
+    M->>M: metadata (as above)
+    alt blobs/<etag> exists
+        M->>FS: open blob
+        M-->>C: 200/206 stream from disk
+    else not cached
+        M->>FS: create blobs/<etag>.lock (O_EXCL)
+        alt lock acquired
+            M->>FS: create/open .part
+            M-)H: background task: GET resolve/<commit> (+Range to resume)
+            H--)FS: append bytes, flush every 1 MiB
+        else another request/node owns it
+            Note over M,FS: just follow the .part
+        end
+        M-->>C: stream from .part as it grows
+        Note over M,FS: owner verifies checksum, then renames .part → blob
+        M-->>C: last bytes released only after the rename
+    end
+```
+
+- **One download per file, no matter how many requesters.** Every requester reads the `.part` file, polling for new data every 50 ms. Only the lock owner talks to upstream.
+- **The download continues even if the client disconnects**, so a cancelled `hf download` still warms the cache.
+- **Resume.** If `.part` already exists (crash, restart, network drop), the owner asks upstream for `Range: bytes=<len>-` and appends. The checksum always covers the whole file at the end. Up to 4 attempts are made, each resuming where the previous one stopped.
+- **Ranges** (`a-b`, `a-`, `-n`) work on both cached and in-progress files. Parallel range downloaders such as `hf_transfer` work.
+- `max_concurrent_downloads` limits upstream downloads per node. Readers waiting on a queued download simply wait.
+
+### 3. `/api/*`
+
+Proxied to upstream, with the request body streamed and no redirect following. A successful JSON `GET` up to 32 MiB is saved to `meta/api/`. When upstream answers 5xx or 429, can't be reached, or `--offline` is set, the saved copy is served with `X-Mirror-Cache: stale`. This is what lets `snapshot_download` work offline: it calls `/api/models/{repo}/revision/{rev}` and `/tree/…` before downloading files.
+
+Other paths return 404. The mirror doesn't proxy the Hub website.
+
+## XET handling
+
+Most Hub repos now store large files in XET (content-defined chunks grouped into "xorbs"). For such a file, the Hub's resolve response carries `X-Xet-Hash` and `Link: <…xet-read-token…>; rel="xet-auth"` headers. If `hf_xet` is installed and sees them, the client fetches chunks directly from the XET CAS service, which would bypass the mirror entirely.
+
+The mirror handles this in two ways:
+
+1. **Client side:** it never forwards `X-Xet-*` or `Link` headers, from resolve or from `/api`. `huggingface_hub` then treats the file as a normal HTTP download and GETs it from the mirror. No client configuration is needed.
+2. **Upstream side:** the mirror downloads XET-backed files through the Hub's XET bridge. The resolve URL redirects there, and the bridge reassembles the file and serves it over plain HTTP with Range support. The etag is still the file's sha256, so verification works the same as for LFS.
+
+This gives whole-file caching: every machine downloads from the mirror, and the mirror downloads each file once. What it doesn't do yet is chunk-level dedup *between* similar files (for example two fine-tunes sharing most of their weights). That would need the mirror to act as a XET CAS proxy (cache `/reconstruction` responses and xorb ranges, and rewrite `X-Xet-Cas-Url` to itself). It's on the roadmap and fits the current layout as an extra `xorbs/` directory.
+
+## Integrity
+
+| File kind | Hub etag | Check |
+|---|---|---|
+| LFS / XET (weights, large files) | sha256 of the content (64 hex) | sha256 of the downloaded file |
+| Regular git file (config.json, tokenizer…) | git blob sha1 (40 hex) | sha1 of `"blob <size>\0" + content` |
+| Unknown etag shape (not seen on the Hub) | — | size only |
+
+- The size is also enforced: upstream sending more bytes than `X-Linked-Size` aborts the download.
+- On a mismatch the `.part` is deleted and the download retried. Readers get an error instead of the last bytes, so no client ever receives a complete-looking corrupt file, and nothing bad lands in `blobs/`.
+- `sync_all` runs before the rename, so a power cut can't leave a truncated blob behind.
+
+## Multi-node / HA
+
+Nodes keep no state in memory that matters for correctness; the in-memory revision cache is only an optimization. Any number of nodes can therefore share one `cache_dir`:
+
+```mermaid
+flowchart LR
+    Clients --> VIP["VIP (keepalived)<br/>or load balancer"]
+    VIP --> N1["hf-mirror node 1"]
+    VIP --> N2["hf-mirror node 2"]
+    N1 & N2 --> NFS[("shared cache_dir<br/>NFS / CephFS / ZFS over NFS")]
+    N1 & N2 --> HF["huggingface.co"]
+```
+
+How the nodes coordinate:
+
+- **Download ownership** is the `blobs/<etag>.lock` file, created with `O_EXCL`. The owner touches its mtime every 5 s.
+- A lock whose mtime is **older than 30 s is stale**: its owner crashed or was partitioned. The next requester deletes it, takes over, and resumes from the `.part`.
+- Readers on other nodes follow the owner's `.part` through the shared filesystem. If the owner's lease expires mid-stream, they return an error, and the client's retry picks up the new owner.
+- Metadata and API cache files are written with temp files and `rename`, so concurrent writers just last-write-win with identical content.
+
+What the shared filesystem must provide: atomic `rename` within a directory, `O_EXCL` create, and mtime updates. NFSv3/v4, CephFS, and any local filesystem do. Object storage mounted through FUSE (s3fs) generally doesn't. Use NFS or JuiceFS in front of it.
+
+The worst case is a race at the exact moment a stale lock is taken over. Two nodes could then write the same `.part` together, the checksum would fail, and the download would be retried. Correctness never depends on the lock, only efficiency.
+
+## Configuration precedence
+
+defaults → TOML file (`--config`) → environment variables → CLI flags. See the table in the README.
+
+## Out of scope (by design)
+
+- Writing to the Hub (uploads, commits, PRs). Those go to `huggingface.co` directly.
+- Serving the Hub website.
+- Authentication of mirror users. Run it on a trusted network, or put a reverse proxy with auth in front.
+- Cache eviction. Planned; until then, use ZFS quotas or delete old blobs (unreferenced `meta/files` entries are harmless and will just re-download).

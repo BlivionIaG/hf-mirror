@@ -51,6 +51,11 @@ deny = ["*/private-*"]
 
 > **Note:** the mirror is meant for a trusted home or lab network. Anything it has cached, including gated models fetched with your `HF_TOKEN`, is served to anyone who can reach it. Don't expose it to the internet.
 
+## Documentation
+
+- [docs/architecture.md](docs/architecture.md): cache layout, request flow, XET handling, integrity checks, multi-node design.
+- [docs/deployment.md](docs/deployment.md): single ZFS host, client setup, offline use, HA with a VIP and shared storage, monitoring.
+
 ## How it works
 
 ```
