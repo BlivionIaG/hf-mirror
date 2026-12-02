@@ -60,7 +60,13 @@ pub struct Store {
 impl Store {
     pub fn new(root: impl Into<PathBuf>) -> anyhow::Result<Self> {
         let root = root.into();
-        for dir in ["blobs", "meta/refs", "meta/files", "meta/api"] {
+        for dir in [
+            "blobs",
+            "meta/refs",
+            "meta/refs-scoped",
+            "meta/files",
+            "meta/api",
+        ] {
             std::fs::create_dir_all(root.join(dir))
                 .map_err(|e| anyhow::anyhow!("cannot create {}: {e}", root.join(dir).display()))?;
         }
@@ -89,9 +95,22 @@ impl Store {
         ))
     }
 
-    fn ref_path(&self, rp: &ResolvePath) -> PathBuf {
+    /// Shared refs in `meta/refs/<repo>/`; refs learned with a client's own token in
+    /// `meta/refs-scoped/<scope>/<repo>/`, so each token follows its own view of a branch.
+    fn ref_path(&self, rp: &ResolvePath, scope: Option<&str>) -> Option<PathBuf> {
         let rev = percent_encoding::utf8_percent_encode(&rp.revision, SEGMENT).to_string();
-        self.repo_dir("refs", rp).join(rev)
+        let dir = match scope {
+            None => self.repo_dir("refs", rp),
+            Some(s) if is_hex(s, 64) => {
+                let shared = self.repo_dir("refs", rp);
+                self.root
+                    .join("meta/refs-scoped")
+                    .join(s)
+                    .join(shared.file_name()?)
+            }
+            Some(_) => return None,
+        };
+        Some(dir.join(rev))
     }
 
     /// Shared metadata lives in `<commit>/`, metadata learned with a client's own token in
@@ -108,21 +127,25 @@ impl Store {
     }
 
     /// Commit id the given revision pointed to last time we asked upstream.
-    pub async fn read_ref(&self, rp: &ResolvePath) -> Option<String> {
+    /// `scope`: `None` for the shared ref, or a token's own ref (see `ref_path`).
+    pub async fn read_ref(&self, rp: &ResolvePath, scope: Option<&str>) -> Option<String> {
         if is_commit(&rp.revision) {
             return Some(rp.revision.clone());
         }
-        let commit = tokio::fs::read_to_string(self.ref_path(rp)).await.ok()?;
+        let commit = tokio::fs::read_to_string(self.ref_path(rp, scope)?)
+            .await
+            .ok()?;
         let commit = commit.trim();
         is_commit(commit).then(|| commit.to_string())
     }
 
-    pub async fn write_ref(&self, rp: &ResolvePath, commit: &str) {
+    pub async fn write_ref(&self, rp: &ResolvePath, commit: &str, scope: Option<&str>) {
         if is_commit(&rp.revision) || !is_commit(commit) {
             return;
         }
-        self.write_atomic(&self.ref_path(rp), commit.as_bytes())
-            .await;
+        if let Some(path) = self.ref_path(rp, scope) {
+            self.write_atomic(&path, commit.as_bytes()).await;
+        }
     }
 
     /// Shared (unscoped) metadata only.
@@ -1008,9 +1031,19 @@ mod tests {
         let store = Store::new(dir.path()).unwrap();
         let rp = crate::hub::parse_resolve("/org/name/resolve/main/a/b.bin").unwrap();
         let commit = "0123456789abcdef0123456789abcdef01234567";
-        assert!(store.read_ref(&rp).await.is_none());
-        store.write_ref(&rp, commit).await;
-        assert_eq!(store.read_ref(&rp).await.as_deref(), Some(commit));
+        assert!(store.read_ref(&rp, None).await.is_none());
+        store.write_ref(&rp, commit, None).await;
+        assert_eq!(store.read_ref(&rp, None).await.as_deref(), Some(commit));
+        // A token's own ref is separate from the shared one.
+        let newer = "1123456789abcdef0123456789abcdef01234567";
+        let scope = "d".repeat(64);
+        store.write_ref(&rp, newer, Some(&scope)).await;
+        assert_eq!(
+            store.read_ref(&rp, Some(&scope)).await.as_deref(),
+            Some(newer)
+        );
+        assert_eq!(store.read_ref(&rp, None).await.as_deref(), Some(commit));
+        assert!(store.read_ref(&rp, Some("../x")).await.is_none());
         let meta = FileMeta {
             commit: commit.into(),
             etag: "e".into(),

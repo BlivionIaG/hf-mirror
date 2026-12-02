@@ -417,11 +417,12 @@ async fn file_meta(
             file: rp.file.clone(),
             scope: scope.clone(),
         };
-        // A scoped (own-token) answer must not overwrite what everyone else relies on, e.g.
-        // a branch moved to a commit only that token can see.
-        if scope.is_none() || state.store.read_ref(rp).await.is_none() {
-            state.store.write_ref(rp, &meta.commit).await;
-        }
+        // A scoped (own-token) answer goes to that token's own ref: it must not move what
+        // everyone else relies on, e.g. to a commit only that token can see.
+        state
+            .store
+            .write_ref(rp, &meta.commit, scope.as_deref())
+            .await;
         // Scoped metadata goes to that token's own copy (see `Store::meta_path`).
         state.store.write_meta(rp, &meta).await;
         let mut revisions = state.revisions.lock().unwrap();
@@ -454,7 +455,15 @@ async fn cached_meta(
     rp: &ResolvePath,
     scope: Option<&str>,
 ) -> Result<FileMeta, Response> {
-    if let Some(commit) = state.store.read_ref(rp).await {
+    // The caller's own latest view of the branch first, then the shared one.
+    let ref_scopes = match scope {
+        Some(_) => vec![scope, None],
+        None => vec![None],
+    };
+    for ref_scope in ref_scopes {
+        let Some(commit) = state.store.read_ref(rp, ref_scope).await else {
+            continue;
+        };
         if let Some(meta) = state.store.read_meta_for(rp, &commit, scope).await {
             Metrics::inc(&state.metrics.offline_fallbacks);
             return Ok(meta);

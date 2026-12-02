@@ -16,6 +16,7 @@ use hf_mirror::config::Config;
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const CONFIG_JSON: &[u8] = b"{\"model_type\": \"test\"}\n";
+const COMMIT2: &str = "1123456789abcdef0123456789abcdef01234567";
 const SECRET: &[u8] = b"alice's private weights";
 
 #[derive(Default)]
@@ -28,6 +29,8 @@ struct Hub {
     corrupt: AtomicBool,
     corrupt_once: AtomicBool,
     slow: AtomicBool,
+    /// The private repo's `main` moved to COMMIT2.
+    private_advanced: AtomicBool,
 }
 
 impl Hub {
@@ -124,6 +127,7 @@ async fn hub_handler(State(hub): State<Arc<Hub>>, req: Request) -> Response {
     // A private repo only the token `alice` can read.
     if path == "/org/private/resolve/main/secret.bin"
         || path == format!("/org/private/resolve/{COMMIT}/secret.bin")
+        || path == format!("/org/private/resolve/{COMMIT2}/secret.bin")
     {
         let authorized = req
             .headers()
@@ -141,8 +145,15 @@ async fn hub_handler(State(hub): State<Arc<Hub>>, req: Request) -> Response {
         } else {
             Body::from(SECRET)
         };
+        let commit = if path.contains(COMMIT2)
+            || (path.contains("/main/") && hub.private_advanced.load(Ordering::SeqCst))
+        {
+            COMMIT2
+        } else {
+            COMMIT
+        };
         return Response::builder()
-            .header("x-repo-commit", COMMIT)
+            .header("x-repo-commit", commit)
             .header("etag", format!("\"{}\"", git_sha1(SECRET)))
             .header("content-length", SECRET.len())
             .body(body)
@@ -1098,4 +1109,42 @@ async fn files_without_a_verifiable_etag_are_refused() {
         std::fs::read_dir(dir.path().join("blobs")).unwrap().count(),
         0
     );
+}
+
+#[tokio::test]
+async fn a_tokens_own_branch_view_follows_upstream_when_offline() {
+    let hub = fake_hub(1000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |_| {}).await;
+    let url = format!("{base}/org/private/resolve/main/secret.bin");
+    let commit_of = |resp: &reqwest::Response| resp.headers()["x-repo-commit"].clone();
+
+    let resp = client()
+        .get(&url)
+        .bearer_auth("alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(commit_of(&resp), COMMIT);
+    hub.private_advanced.store(true, Ordering::SeqCst);
+    let resp = client()
+        .get(&url)
+        .bearer_auth("alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(commit_of(&resp), COMMIT2);
+
+    hub.down.store(true, Ordering::SeqCst);
+    let base2 = mirror(&hub, dir.path(), |_| {}).await;
+    let url = format!("{base2}/org/private/resolve/main/secret.bin");
+    let resp = client()
+        .get(&url)
+        .bearer_auth("alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(commit_of(&resp), COMMIT2);
+    assert_eq!(client().get(&url).send().await.unwrap().status(), 504);
 }
