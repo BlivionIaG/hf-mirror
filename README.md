@@ -84,9 +84,10 @@ curl -H "Authorization: Bearer $TOKEN" http://mirror.lan:8080/_mirror/jobs      
 curl -H "Authorization: Bearer $TOKEN" "http://mirror.lan:8080/_mirror/repo?repo=Qwen/Qwen3-32B"   # what's cached
 curl -H "Authorization: Bearer $TOKEN" http://mirror.lan:8080/_mirror/cached          # everything cached
 curl -H "Authorization: Bearer $TOKEN" http://mirror.lan:8080/_mirror/stats           # disk + counters
+curl -H "Authorization: Bearer $TOKEN" http://mirror.lan:8080/_mirror/usage           # free space, size per model
 ```
 
-The same operations are available as MCP tools at `POST /mcp` (streamable HTTP): `list_cached`, `is_cached`, `prefetch`, `download_status`, `cache_stats`, `search_hub`, and `list_projects`, `set_project`, `sync_project` for replication projects (below). For example, in Claude Code:
+The same operations are available as MCP tools at `POST /mcp` (streamable HTTP): `list_cached`, `is_cached`, `prefetch`, `download_status`, `cache_stats`, `disk_usage`, `search_hub`, and `list_projects`, `set_project`, `sync_project` for replication projects (below). For example, in Claude Code:
 
 ```bash
 claude mcp add --transport http hf-mirror http://mirror.lan:8080/mcp --header "Authorization: Bearer $TOKEN"

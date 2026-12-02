@@ -113,6 +113,8 @@ Set a size limit and the mirror evicts the least recently used files past it:
 HF_MIRROR_MAX_CACHE_SIZE=2TB
 ```
 
+`GET /_mirror/usage` (or the `disk_usage` MCP tool) shows the free space on the cache filesystem, how much room is left before the limit, and how much each model takes, largest first, with what is pinned and what could be evicted.
+
 Leave some room under the ZFS quota or disk size, because a limit is enforced once a minute and only down to 90% of it. Models you always want are best kept in a replication project: they are pinned and never evicted. `GET /_mirror/stats` shows the limit and how much is pinned, and `POST /_mirror/evict` runs a pass now.
 
 Without a limit, watch `du -sh cache_dir/blobs` or set a ZFS quota. You can also delete blobs by hand: a deleted file is simply downloaded again the next time someone asks for it.

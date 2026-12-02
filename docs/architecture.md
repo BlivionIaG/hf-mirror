@@ -34,6 +34,7 @@ flowchart LR
 | `src/metrics.rs` | Prometheus counters for `/metrics` |
 | `src/admin.rs` | Admin operations: catalog, repo status, prefetch jobs, stats, search; `/_mirror/*` routes |
 | `src/mcp.rs` | MCP endpoint (`/mcp`) exposing the admin operations as tools |
+| `src/usage.rs` | Disk usage: filesystem free space, cache vs limit, size per repo and per project |
 | `src/evict.rs` | Cache size limit: LRU eviction of unpinned blobs |
 | `src/projects.rs` | Replication projects: definitions, quota, daily schedule, bandwidth limit, sync runs and pins |
 
@@ -228,6 +229,7 @@ Both are enabled only when `admin_token` is set, and both check it on every requ
 | Set project | `PUT /_mirror/projects/{name}` | `set_project` | Create or replace (API projects only; config ones are read-only) |
 | Delete project | `DELETE /_mirror/projects/{name}` | (none) | Unpins; blobs stay in the cache |
 | Sync project | `POST /_mirror/projects/{name}/sync` | `sync_project` | Runs now, ignoring the window |
+| Disk usage | `GET /_mirror/usage[?limit=&repo=]` | `disk_usage` | Filesystem free space, cache used vs `max_cache_size` and room left, pinned vs evictable, quota left per project, bytes per repo (largest first). A blob shared by two repos counts for each; `cache.blob_bytes` is the real total |
 | Evict | `POST /_mirror/evict` | (none) | One eviction pass now; needs `max_cache_size` |
 
 **Prefetch** resolves the revision to a commit (`/api/{type}s/{repo}/revision/{rev}`) and lists files with the paginated `/tree/{commit}?recursive=true` endpoint (following `Link: rel="next"`). It filters by `include` patterns (fnmatch, like `allow_patterns` in `huggingface_hub`) and then runs the same `ensure_cached` path a client download would: access check, metadata, lock, download, verify, publish. Up to `max_concurrent_downloads` files run at once. Prefetching a repo that's already cached costs only metadata calls. An identical prefetch that is still running is returned instead of started twice, and files being downloaded by a client (or another node) are joined, not repeated.

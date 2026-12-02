@@ -918,6 +918,7 @@ async fn mcp_tools() {
             "prefetch",
             "download_status",
             "cache_stats",
+            "disk_usage",
             "list_projects",
             "set_project",
             "sync_project",
@@ -1493,4 +1494,53 @@ async fn serving_a_blob_marks_it_recently_used_and_evicted_files_come_back() {
 
     let (_, stats) = admin_json(reqwest::Method::GET, format!("{base}/_mirror/stats"), None).await;
     assert_eq!(stats["eviction"]["max_cache_size"], 100_000, "{stats}");
+}
+
+#[tokio::test]
+async fn disk_usage_reports_free_space_and_size_per_repo() {
+    let hub = fake_hub(300_000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |c| {
+        c.admin_token = Some(ADMIN.into());
+        c.max_cache_size = Some(hf_mirror::projects::ByteSize(1_000_000));
+    })
+    .await;
+    for file in ["weights.bin", "config.json"] {
+        client()
+            .get(format!("{base}/org/model/resolve/main/{file}"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+    }
+    // A blob no metadata refers to.
+    std::fs::write(dir.path().join("blobs").join("f".repeat(64)), vec![0u8; 7]).unwrap();
+
+    let (status, u) = admin_json(reqwest::Method::GET, format!("{base}/_mirror/usage"), None).await;
+    assert_eq!(status, 200, "{u}");
+    let total = (hub.weights.len() + CONFIG_JSON.len()) as u64;
+    assert_eq!(u["repos"][0]["repo"], "org/model", "{u}");
+    assert_eq!(u["repos"][0]["bytes"], total);
+    assert_eq!(u["repos"][0]["files"], 2);
+    assert_eq!(u["repos"][0]["evictable_bytes"], total);
+    assert_eq!(u["cache"]["used_bytes"], total + 7);
+    assert_eq!(u["cache"]["unattributed_bytes"], 7);
+    assert_eq!(u["cache"]["max_cache_size"], 1_000_000);
+    let remaining = u["cache"]["remaining_bytes"].as_u64().unwrap();
+    assert!(remaining <= 1_000_000 - total - 7, "{u}");
+    assert!(u["filesystem"]["free_bytes"].as_u64().unwrap() > 0, "{u}");
+
+    let resp = rpc(
+        &base,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "disk_usage", "arguments": { "repo": "nothing-like-this" } }
+        }),
+    )
+    .await;
+    let v = &resp["result"]["structuredContent"];
+    assert_eq!(v["repos"].as_array().unwrap().len(), 0, "{resp}");
+    assert_eq!(v["cache"]["blobs"], 3);
 }
