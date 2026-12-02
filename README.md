@@ -44,6 +44,7 @@ Everything works without a config file. Settings come from flags, environment va
 | `--upstream` | `HF_MIRROR_UPSTREAM` | `https://huggingface.co` | |
 | `--hf-token` | `HF_TOKEN` | none | Used for gated/private repos when the client sends no token |
 | `--offline` | `HF_MIRROR_OFFLINE` | `false` | Serve from cache only |
+| `--max-cache-size` | `HF_MIRROR_MAX_CACHE_SIZE` | none | Size limit for cached files (`2TB`, `500GiB`); least recently used, unpinned files are evicted past it |
 | `--admin-token` | `HF_MIRROR_ADMIN_TOKEN` | none | Enables the admin API and MCP endpoint (16+ chars) |
 | `--allowed-hosts` | `HF_MIRROR_ALLOWED_HOSTS` | none | Extra host names clients use in `HF_ENDPOINT` (comma-separated, `*.example.com` ok) |
 | `--config` | `HF_MIRROR_CONFIG` | none | TOML file: also `revision_ttl_secs`, `max_concurrent_downloads`, `[access]`, `[[projects]]` |
@@ -118,6 +119,15 @@ curl -H "Authorization: Bearer $TOKEN" -X DELETE http://mirror.lan:8080/_mirror/
 
 Set `TZ` (e.g. `TZ=Europe/Paris`) so schedules follow your local time; the Docker image ships the time zone data.
 
+## Cache size limit
+
+Set `HF_MIRROR_MAX_CACHE_SIZE=2TB` (or `max_cache_size` in the config file) and the mirror keeps `blobs/` under it. Once a minute, if the cache is over the limit, it deletes the least recently used files until it is back under 90% of the limit. It never deletes:
+
+- files pinned by a replication project (including what a running sync just fetched);
+- files used in the last 10 minutes, downloads in progress, and their partial files.
+
+An evicted file is simply downloaded again the next time someone asks for it. If pinned files alone exceed the limit, the mirror logs a warning and `GET /_mirror/stats` shows it; `POST /_mirror/evict` runs a pass immediately and reports what it freed.
+
 ## Documentation
 
 - [docs/architecture.md](docs/architecture.md): cache layout, request flow, XET handling, integrity checks, multi-node design.
@@ -171,7 +181,6 @@ cargo clippy --all-targets
 ## Roadmap
 
 - Chunk-level XET cache, so `hf_xet` clients can fetch deduplicated chunks from the mirror.
-- Cache size limit / LRU eviction.
 
 ## License
 

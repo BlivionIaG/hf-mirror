@@ -61,6 +61,7 @@ pub type SharedState = Arc<AppState>;
 pub fn router(config: Config) -> anyhow::Result<Router> {
     let state = Arc::new(AppState::new(config)?);
     crate::projects::start_scheduler(&state);
+    crate::evict::start(&state);
     Ok(Router::new()
         .route(
             "/health",
@@ -322,6 +323,7 @@ pub(crate) async fn ensure_cached(
         .await
         .map_err(|resp| format!("metadata lookup failed ({})", resp.status()))?;
     if state.store.has_blob(&meta.etag).await {
+        state.store.touch_blob(&meta.etag).await;
         return Ok((meta, true));
     }
     if state.config.offline {

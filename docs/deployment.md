@@ -101,13 +101,18 @@ openssl rand -hex 24      # put it in HF_MIRROR_ADMIN_TOKEN
 | `hfmirror_upstream_bytes_total` | Bytes pulled from Hugging Face (your cap) |
 | `hfmirror_offline_fallbacks_total` | Answers served from cache because upstream was down |
 | `hfmirror_access_denied_total` | Requests blocked by allow/deny lists |
+| `hfmirror_evicted_blobs_total` / `_bytes_total` | Files and bytes removed to stay under `max_cache_size` |
 
 Logs go to stdout. Use `RUST_LOG=hf_mirror=debug` for per-request detail.
 
 ## 7. Disk usage
 
-There is no automatic eviction yet. Options:
+Set a size limit and the mirror evicts the least recently used files past it:
 
-- Watch `du -sh cache_dir/blobs` and set a ZFS quota.
-- Delete blobs you no longer need. If a client asks for one again, it is simply re-downloaded.
-- Remove leftover `*.part` files of abandoned downloads (they are resumed only if the same file is requested again).
+```bash
+HF_MIRROR_MAX_CACHE_SIZE=2TB
+```
+
+Leave some room under the ZFS quota or disk size, because a limit is enforced once a minute and only down to 90% of it. Models you always want are best kept in a replication project: they are pinned and never evicted. `GET /_mirror/stats` shows the limit and how much is pinned, and `POST /_mirror/evict` runs a pass now.
+
+Without a limit, watch `du -sh cache_dir/blobs` or set a ZFS quota. You can also delete blobs by hand: a deleted file is simply downloaded again the next time someone asks for it.

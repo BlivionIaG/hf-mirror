@@ -36,6 +36,8 @@ const TAIL_POLL: Duration = Duration::from_millis(50);
 /// Writer flushes to disk (and becomes visible to readers) at least every this many bytes.
 const WRITE_BATCH: usize = 1 << 20;
 const READ_CHUNK: usize = 256 * 1024;
+/// Minimum time between two "last used" updates of a blob (see `touch_if_old`).
+const TOUCH_INTERVAL: Duration = Duration::from_secs(3600);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileMeta {
@@ -259,7 +261,11 @@ impl Store {
 
         for _ in 0..20 {
             if let Ok(file) = tokio::fs::File::open(&blob).await {
-                let len = file.metadata().await.map_err(BlobError::Io)?.len();
+                let m = file.metadata().await.map_err(BlobError::Io)?;
+                let len = m.len();
+                if let Ok(mtime) = m.modified() {
+                    touch_if_old(&blob, mtime).await;
+                }
                 return Ok(BlobReader {
                     file,
                     blob,
@@ -437,6 +443,14 @@ impl Store {
         tokio::fs::try_exists(path).await.unwrap_or(false) && !lock_is_stale(path).await
     }
 
+    /// Mark a cached blob as recently used (for LRU eviction).
+    pub async fn touch_blob(&self, etag: &str) {
+        let blob = self.blob_path(etag);
+        if let Ok(mtime) = tokio::fs::metadata(&blob).await.and_then(|m| m.modified()) {
+            touch_if_old(&blob, mtime).await;
+        }
+    }
+
     /// Whether the blob is fully cached.
     pub async fn has_blob(&self, etag: &str) -> bool {
         tokio::fs::try_exists(self.blob_path(etag))
@@ -593,6 +607,21 @@ async fn flush(file: &mut tokio::fs::File, buf: &mut Vec<u8>) -> std::io::Result
     let n = buf.len() as u64;
     buf.clear();
     Ok(n)
+}
+
+/// A blob's mtime is its "last used" time for LRU eviction (atime is often disabled, e.g. on
+/// ZFS). Bumped at most once per `TOUCH_INTERVAL` to keep reads cheap.
+async fn touch_if_old(blob: &Path, mtime: SystemTime) {
+    let stale = SystemTime::now()
+        .duration_since(mtime)
+        .is_ok_and(|age| age > TOUCH_INTERVAL);
+    if stale {
+        let blob = blob.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            std::fs::File::open(&blob).and_then(|f| f.set_modified(SystemTime::now()))
+        })
+        .await;
+    }
 }
 
 /// An exclusive lock held until dropped; see `Store::try_lease`.

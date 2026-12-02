@@ -34,6 +34,7 @@ flowchart LR
 | `src/metrics.rs` | Prometheus counters for `/metrics` |
 | `src/admin.rs` | Admin operations: catalog, repo status, prefetch jobs, stats, search; `/_mirror/*` routes |
 | `src/mcp.rs` | MCP endpoint (`/mcp`) exposing the admin operations as tools |
+| `src/evict.rs` | Cache size limit: LRU eviction of unpinned blobs |
 | `src/projects.rs` | Replication projects: definitions, quota, daily schedule, bandwidth limit, sync runs and pins |
 
 ## Cache layout
@@ -47,7 +48,8 @@ cache_dir/
 └── meta/
     ├── refs/models--Qwen--Qwen3-0.6B/main                       # -> commit id
     ├── files/models--Qwen--Qwen3-0.6B/<commit>/<sha256(path)>.json  # {commit, etag, size, file}
-    └── api/<sha256(identity + url)>                             # content-type line + JSON body
+    ├── api/<sha256(identity + url)>                             # content-type line + JSON body
+    └── evict.lock                                               # held by the node running eviction
 └── projects/<name>/
     ├── project.json        # definition (projects created through the API)
     ├── state.json          # last run, last scheduled window
@@ -226,6 +228,7 @@ Both are enabled only when `admin_token` is set, and both check it on every requ
 | Set project | `PUT /_mirror/projects/{name}` | `set_project` | Create or replace (API projects only; config ones are read-only) |
 | Delete project | `DELETE /_mirror/projects/{name}` | (none) | Unpins; blobs stay in the cache |
 | Sync project | `POST /_mirror/projects/{name}/sync` | `sync_project` | Runs now, ignoring the window |
+| Evict | `POST /_mirror/evict` | (none) | One eviction pass now; needs `max_cache_size` |
 
 **Prefetch** resolves the revision to a commit (`/api/{type}s/{repo}/revision/{rev}`) and lists files with the paginated `/tree/{commit}?recursive=true` endpoint (following `Link: rel="next"`). It filters by `include` patterns (fnmatch, like `allow_patterns` in `huggingface_hub`) and then runs the same `ensure_cached` path a client download would: access check, metadata, lock, download, verify, publish. Up to `max_concurrent_downloads` files run at once. Prefetching a repo that's already cached costs only metadata calls. An identical prefetch that is still running is returned instead of started twice, and files being downloaded by a client (or another node) are joined, not repeated.
 
@@ -250,9 +253,27 @@ The scheduler checks every 30 s on each node. When a project's window is open an
 
 **Pins** are what eviction must keep: `Projects::pinned()` returns every etag in `pins.json` whose repo is still listed in its project, so removing a repo from a project (or deleting the project) releases its files without touching the blobs.
 
+While a sync runs, every fetched file is also appended to `pins.json`'s `pending` list (flushed every 10 s), so eviction can't remove it before the sync ends; the end of the sync folds them into the repo entries and clears the list.
+
+## Eviction
+
+With `max_cache_size` set, `src/evict.rs` runs a pass every minute on each node. A pass takes `meta/evict.lock` (lease), so only one node evicts at a time, then:
+
+1. scans `blobs/`: complete blobs, `.part` files and `.lock` names. Usage counts blobs and parts;
+2. if usage is over the limit: deletes `.part` files with no live lock that nobody has written for 24 h, then sorts unpinned, unlocked blobs by mtime and deletes the oldest until usage is under 90% of the limit. Each blob's mtime is checked again just before deleting it, and blobs used in the last 10 minutes are kept.
+
+**Last used = mtime.** `atime` is usually off (and is off in the recommended ZFS setup), so the mirror bumps a blob's mtime itself when it serves it or a prefetch finds it cached, at most once an hour per blob. A freshly downloaded blob's mtime is its download time. Nothing else depends on blob mtimes (integrity is the content hash, and readers compare inode numbers).
+
+**Why it's safe with in-flight work:**
+- a download in progress is a `.part` plus a live `.lock`, never a candidate;
+- a just-published blob is younger than the 10-minute grace period, so the request or prefetch that waited for it gets to open it;
+- a client already streaming a blob keeps its open file handle on a local filesystem (the inode lives until closed). On NFS, the same node's client keeps it too (silly rename); a client on another node could see `ESTALE` if a blob it is streaming for more than the grace period is evicted under it, which needs a cache that is over its limit with nothing older to remove;
+- if a request finds the blob gone between `HEAD` and `GET`, `open_blob` just downloads it again. Metadata is never evicted, so offline answers keep working for files that are still on disk.
+
+Pinned bytes count toward the limit but are never removed. If they alone exceed it, the pass logs a warning and reports `over_limit`.
+
 ## Out of scope (by design)
 
 - Writing to the Hub (uploads, commits, PRs). Those go to `huggingface.co` directly.
 - Serving the Hub website.
 - Authentication of mirror users. Run it on a trusted network, or put a reverse proxy with auth in front.
-- Cache eviction. Planned; until then, use ZFS quotas or delete old blobs (unreferenced `meta/files` entries are harmless and will just re-download).
