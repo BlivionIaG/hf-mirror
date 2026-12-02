@@ -32,6 +32,12 @@ struct Cli {
     /// Evict least recently used, unpinned files past this size (e.g. `2TB`).
     #[arg(long, env = "HF_MIRROR_MAX_CACHE_SIZE", value_parser = hf_mirror::projects::ByteSize::parse)]
     max_cache_size: Option<hf_mirror::projects::ByteSize>,
+    /// Serve XET files chunk by chunk to hf_xet clients, caching deduplicated chunks.
+    #[arg(long, env = "HF_MIRROR_XET")]
+    xet: bool,
+    /// URL clients use to reach the mirror (for XET URLs), e.g. https://hf.example.com.
+    #[arg(long, env = "HF_MIRROR_PUBLIC_URL")]
+    public_url: Option<String>,
     /// Serve only from cache, never contact upstream.
     #[arg(long, env = "HF_MIRROR_OFFLINE")]
     offline: bool,
@@ -67,6 +73,18 @@ async fn main() -> anyhow::Result<()> {
     if cli.max_cache_size.is_some() {
         config.max_cache_size = cli.max_cache_size;
     }
+    config.xet |= cli.xet;
+    if cli.public_url.is_some() {
+        config.public_url = cli.public_url;
+    }
+    info!(
+        "xet chunk cache: {}",
+        if config.xet {
+            "enabled"
+        } else {
+            "disabled (whole files over HTTP)"
+        }
+    );
     if cli.admin_token.is_some() {
         config.admin_token = cli.admin_token;
     }

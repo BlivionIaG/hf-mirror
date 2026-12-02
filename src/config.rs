@@ -30,6 +30,13 @@ pub struct Config {
     /// matches subdomains; `*` alone disables the check. This blocks DNS-rebinding attacks,
     /// where a web page in a LAN browser talks to the mirror under the attacker's domain.
     pub allowed_hosts: Vec<String>,
+    /// Serve XET-backed files chunk by chunk to `hf_xet` clients (the mirror acts as their XET
+    /// CAS and caches deduplicated xorb ranges). Off: every client downloads whole files over
+    /// plain HTTP.
+    pub xet: bool,
+    /// URL clients use to reach the mirror, e.g. `https://hf.example.com` behind a TLS proxy.
+    /// Only used to build the XET URLs handed to clients; default: `http://` + the `Host` header.
+    pub public_url: Option<String>,
     pub access: AccessConfig,
     /// Upper bound on the size of `blobs/`. Least recently used blobs that no replication
     /// project pins are evicted past it (see `evict.rs`). Unset: no limit.
@@ -61,6 +68,8 @@ impl Default for Config {
             max_concurrent_downloads: 8,
             admin_token: None,
             allowed_hosts: Vec::new(),
+            xet: false,
+            public_url: None,
             access: AccessConfig::default(),
             max_cache_size: None,
             projects: Vec::new(),

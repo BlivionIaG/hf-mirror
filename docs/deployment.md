@@ -54,7 +54,7 @@ Set this once per machine, for example in `~/.bashrc`, `/etc/environment` or the
 export HF_ENDPOINT=http://mirror.lan:8080
 ```
 
-That covers `hf` / `huggingface-cli`, `huggingface_hub`, `transformers`, `diffusers`, `datasets`, `sentence-transformers`, vLLM, TGI, and anything else built on `huggingface_hub`. Nothing else needs to change. `hf_xet` can stay installed, since the mirror makes it fall back to plain HTTP.
+That covers `hf` / `huggingface-cli`, `huggingface_hub`, `transformers`, `diffusers`, `datasets`, `sentence-transformers`, vLLM, TGI, and anything else built on `huggingface_hub`. Nothing else needs to change. `hf_xet` can stay installed: by default the mirror makes it fall back to plain HTTP, and with `xet = true` it fetches deduplicated chunks from the mirror instead (see below).
 
 Each client still keeps its own `~/.cache/huggingface`. To avoid duplicating weights on the client too, point several tools at the same `HF_HOME`.
 
@@ -65,9 +65,18 @@ HF_ENDPOINT=http://mirror.lan:8080 hf download hf-internal-testing/tiny-random-g
 curl -s http://mirror.lan:8080/metrics | grep hfmirror_
 ```
 
+### Chunk-level XET cache
+
+`xet = true` (or `HF_MIRROR_XET=true`) turns on the [XET chunk cache](architecture.md#xet-chunk-cache). Clients with `hf_xet` (installed by default with recent `huggingface_hub`) then download XET files chunk by chunk from the mirror, and anything sharing chunks with what is already cached, such as the next revision of a model or a fine-tune of it, only costs the chunks that differ. Clients without `hf_xet` keep getting whole files.
+
+- The URLs given to `hf_xet` are built from the `Host` the client used, over `http://`. Behind a TLS reverse proxy, set `public_url = "https://hf.example.com"`.
+- Nodes sharing `cache_dir` share the key in `xet/secret`, so a token issued by one node works on the others. Keep that file private: it seals the upstream XET tokens handed out to clients.
+- The two caches are separate: a file fetched whole over HTTP isn't reused for `hf_xet` clients, and the other way round.
+- Watch `hfmirror_xet_*` in `/metrics`. `hfmirror_xet_verify_failures_total` should stay at 0.
+
 ## 3. Offline / air-gapped use
 
-- When upstream is down, everything already cached keeps working automatically. That covers pinned commits, branches as last resolved, and API metadata.
+- When upstream is down, everything already cached keeps working automatically. That covers pinned commits, branches as last resolved, API metadata, and XET files whose chunks are cached.
 - `--offline` (or `HF_MIRROR_OFFLINE=1`) never contacts upstream, which is useful for a mirror that was filled elsewhere. Copying `cache_dir` between machines is a supported way to seed one.
 
 ## 4. Two front nodes + VIP + shared storage (HA)
