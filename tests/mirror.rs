@@ -25,6 +25,7 @@ struct Hub {
     cdn_ranges: Mutex<Vec<String>>,
     down: AtomicBool,
     corrupt: AtomicBool,
+    corrupt_once: AtomicBool,
     slow: AtomicBool,
 }
 
@@ -79,7 +80,7 @@ async fn hub_handler(State(hub): State<Arc<Hub>>, req: Request) -> Response {
     if path == "/cdn/weights" {
         hub.cdn_hits.fetch_add(1, Ordering::SeqCst);
         let mut data = hub.weights.clone();
-        if hub.corrupt.load(Ordering::SeqCst) {
+        if hub.corrupt.load(Ordering::SeqCst) || hub.corrupt_once.swap(false, Ordering::SeqCst) {
             data[10] ^= 0xff;
         }
         let range = req
@@ -556,6 +557,20 @@ async fn access_rules_cannot_be_bypassed() {
         400
     );
     assert_eq!(status("/api/models//org/secret-model").await, 400);
+    // (reqwest normalizes `..` client-side, so this arrives as the denied repo: still blocked;
+    // the raw form is covered by hub::tests::api_targets.)
+    assert!(matches!(
+        status("/api/models/org/model/../../org/secret-model").await,
+        400 | 403
+    ));
+    assert!(matches!(
+        status("/api/whoami-v2/%2e%2e/models/org/secret-model").await,
+        400 | 403
+    ));
+    assert_eq!(
+        status("/org/model/resolve/..%5C..%5Corg%5Csecret-model/x").await,
+        404
+    );
     assert_eq!(status("/org%2Fsecret-model/resolve/main/x").await, 404);
     // Website / unknown paths are never proxied.
     assert_eq!(status("/org/secret-model/blob/main/x").await, 404);
@@ -614,4 +629,43 @@ async fn mirror_is_read_only_and_does_not_lend_its_token_to_account_endpoints() 
         .await
         .unwrap();
     assert!(body.contains("client-token"), "{body}");
+}
+
+#[tokio::test]
+async fn retries_after_a_corrupt_download_and_never_mixes_copies() {
+    let hub = fake_hub(800_000).await;
+    hub.corrupt_once.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |_| {}).await;
+    let url = format!("{base}/org/model/resolve/main/weights.bin");
+
+    // The request that was streaming the corrupt copy must not end up with a complete file.
+    let first = async { client().get(&url).send().await?.bytes().await }.await;
+    if let Ok(body) = &first {
+        assert_ne!(body.as_ref(), hub.weights.as_slice());
+        assert!(body.len() < hub.weights.len());
+    }
+    // The mirror retried on its own and published the verified copy.
+    let mut published = false;
+    for _ in 0..100 {
+        if dir.path().join("blobs").join(hub.sha()).is_file() {
+            published = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        published,
+        "verified blob should be published after the retry"
+    );
+    let body = client()
+        .get(&url)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(body.as_ref(), hub.weights.as_slice());
+    assert_eq!(hub.cdn_hits.load(Ordering::SeqCst), 2);
 }

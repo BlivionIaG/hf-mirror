@@ -214,7 +214,8 @@ impl Store {
                 }
             };
 
-            match try_create_lock(&lock).await {
+            let token = lock_token();
+            match try_create_lock(&lock, &token).await {
                 Ok(true) => {
                     // We own the download. Re-check: it may have completed just before.
                     if tokio::fs::try_exists(&blob).await.unwrap_or(false) {
@@ -232,7 +233,7 @@ impl Store {
                         .await
                         .map_err(BlobError::Io)?;
                     let reader_file = tokio::fs::File::open(&part).await.map_err(BlobError::Io)?;
-                    let guard = LockGuard::new(lock.clone());
+                    let guard = LockGuard::new(lock.clone(), token);
                     tokio::spawn(start_fetch(Download {
                         meta: meta.clone(),
                         part: part.clone(),
@@ -409,8 +410,21 @@ impl Download {
         Ok(())
     }
 
+    /// Throw away the bad data: unlink the part file (readers still holding the old one notice
+    /// it never gets published) and start a fresh, empty one for the next attempt.
     async fn fail_integrity(&mut self, msg: String) -> String {
         let _ = tokio::fs::remove_file(&self.part).await;
+        match tokio::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&self.part)
+            .await
+        {
+            Ok(fresh) => self.file = fresh,
+            Err(e) => return format!("{msg}; and cannot recreate part file: {e}"),
+        }
         msg
     }
 
@@ -434,37 +448,74 @@ async fn flush(file: &mut tokio::fs::File, buf: &mut Vec<u8>) -> std::io::Result
 /// Lock file owned by this process. Its mtime is refreshed while held; removed on drop.
 struct LockGuard {
     path: PathBuf,
+    /// Unique content written into the lock file, so we only ever touch or remove our own lock
+    /// (another node may have declared it stale and replaced it while we were stalled).
+    token: String,
     refresher: tokio::task::JoinHandle<()>,
 }
 
 impl LockGuard {
-    fn new(path: PathBuf) -> Self {
-        let p = path.clone();
+    fn new(path: PathBuf, token: String) -> Self {
+        let (p, t) = (path.clone(), token.clone());
         let refresher = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(LOCK_REFRESH).await;
-                let p = p.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    std::fs::OpenOptions::new()
+                let (p2, t2) = (p.clone(), t.clone());
+                let still_ours = tokio::task::spawn_blocking(move || {
+                    if !owns_lock(&p2, &t2) {
+                        return false;
+                    }
+                    let _ = std::fs::OpenOptions::new()
                         .write(true)
-                        .open(&p)
-                        .and_then(|f| f.set_modified(SystemTime::now()))
+                        .open(&p2)
+                        .and_then(|f| f.set_modified(SystemTime::now()));
+                    true
                 })
-                .await;
+                .await
+                .unwrap_or(false);
+                if !still_ours {
+                    tracing::warn!("lost download lock {}", p.display());
+                    return;
+                }
             }
         });
-        Self { path, refresher }
+        Self {
+            path,
+            token,
+            refresher,
+        }
     }
 }
 
 impl Drop for LockGuard {
     fn drop(&mut self) {
         self.refresher.abort();
-        let _ = std::fs::remove_file(&self.path);
+        if owns_lock(&self.path, &self.token) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
-async fn try_create_lock(path: &Path) -> std::io::Result<bool> {
+fn owns_lock(path: &Path, token: &str) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|c| c.trim() == token)
+}
+
+fn lock_token() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!(
+        "{}-{}-{nanos:x}-{}",
+        std::env::var("HOSTNAME").unwrap_or_default(),
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Create the lock file exclusively, writing `token` into it.
+async fn try_create_lock(path: &Path, token: &str) -> std::io::Result<bool> {
     match tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -472,9 +523,8 @@ async fn try_create_lock(path: &Path) -> std::io::Result<bool> {
         .await
     {
         Ok(mut f) => {
-            let _ = f
-                .write_all(format!("pid {}\n", std::process::id()).as_bytes())
-                .await;
+            f.write_all(format!("{token}\n").as_bytes()).await?;
+            f.flush().await?;
             Ok(true)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
@@ -512,6 +562,37 @@ impl BlobReader {
         self.complete
     }
 
+    /// Ok(true) once the blob is published *from the file we are reading*. If a different file
+    /// was published (our data failed verification and the download restarted), that's an error:
+    /// what we already streamed came from the rejected copy.
+    async fn published(&self) -> std::io::Result<bool> {
+        let Ok(blob_meta) = tokio::fs::metadata(&self.blob).await else {
+            return Ok(false);
+        };
+        let ours = self.file.metadata().await?;
+        if same_file(&ours, &blob_meta) {
+            Ok(true)
+        } else {
+            Err(std::io::Error::other(
+                "download restarted after a failed integrity check",
+            ))
+        }
+    }
+
+    async fn wait_published(&self) -> std::io::Result<()> {
+        loop {
+            if self.published().await? {
+                return Ok(());
+            }
+            let alive = tokio::fs::try_exists(&self.lock).await.unwrap_or(false)
+                && !lock_is_stale(&self.lock).await;
+            if !alive && !self.published().await? {
+                return Err(std::io::Error::other("download failed"));
+            }
+            tokio::time::sleep(TAIL_POLL).await;
+        }
+    }
+
     /// Stream bytes `[start, end)` (end = None: until the end of the file).
     pub async fn stream(
         mut self,
@@ -536,17 +617,25 @@ impl BlobReader {
                                 return end.map(|_| (Err(eof_error()), (r, pos, end, true)));
                             }
                             // Writer still running? Published? Gone?
-                            if tokio::fs::try_exists(&r.blob).await.unwrap_or(false) {
-                                r.complete = true; // drain whatever is left, then stop
-                                continue;
+                            match r.published().await {
+                                Ok(true) => {
+                                    r.complete = true; // drain whatever is left, then stop
+                                    continue;
+                                }
+                                Ok(false) => {}
+                                Err(e) => return Some((Err(e), (r, pos, end, true))),
                             }
                             let lock_alive = tokio::fs::try_exists(&r.lock).await.unwrap_or(false)
                                 && !lock_is_stale(&r.lock).await;
                             if !lock_alive {
                                 // Re-check: the blob may have been published between the two checks.
-                                if tokio::fs::try_exists(&r.blob).await.unwrap_or(false) {
-                                    r.complete = true;
-                                    continue;
+                                match r.published().await {
+                                    Ok(true) => {
+                                        r.complete = true;
+                                        continue;
+                                    }
+                                    Ok(false) => {}
+                                    Err(e) => return Some((Err(e), (r, pos, end, true))),
                                 }
                                 let err = std::io::Error::other("upstream download failed");
                                 return Some((Err(err), (r, pos, end, true)));
@@ -559,7 +648,7 @@ impl BlobReader {
                             // verified the checksum and published the blob, so a client never
                             // receives a complete-looking but corrupt file.
                             if !r.complete && r.size.is_some_and(|s| pos + n as u64 >= s) {
-                                if let Err(e) = wait_published(&r.blob, &r.lock).await {
+                                if let Err(e) = r.wait_published().await {
                                     return Some((Err(e), (r, pos, end, true)));
                                 }
                                 r.complete = true;
@@ -574,18 +663,15 @@ impl BlobReader {
     }
 }
 
-async fn wait_published(blob: &Path, lock: &Path) -> std::io::Result<()> {
-    loop {
-        if tokio::fs::try_exists(blob).await.unwrap_or(false) {
-            return Ok(());
-        }
-        let alive =
-            tokio::fs::try_exists(lock).await.unwrap_or(false) && !lock_is_stale(lock).await;
-        if !alive && !tokio::fs::try_exists(blob).await.unwrap_or(false) {
-            return Err(std::io::Error::other("download failed integrity check"));
-        }
-        tokio::time::sleep(TAIL_POLL).await;
-    }
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    a.len() == b.len()
 }
 
 fn eof_error() -> std::io::Error {
@@ -682,6 +768,26 @@ mod tests {
             hash_file(&p, etag, None).await.unwrap().as_deref(),
             Some(etag)
         );
+    }
+
+    #[tokio::test]
+    async fn lock_guard_only_removes_its_own_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("x.lock");
+        let token = lock_token();
+        assert!(try_create_lock(&lock, &token).await.unwrap());
+        assert!(!try_create_lock(&lock, "other").await.unwrap());
+        let guard = LockGuard::new(lock.clone(), token);
+        // Another node declared it stale and took over.
+        std::fs::write(&lock, "someone-else\n").unwrap();
+        drop(guard);
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "someone-else\n");
+        // Our own lock is removed on drop.
+        std::fs::remove_file(&lock).unwrap();
+        let token = lock_token();
+        assert!(try_create_lock(&lock, &token).await.unwrap());
+        drop(LockGuard::new(lock.clone(), token));
+        assert!(!lock.exists());
     }
 
     #[tokio::test]

@@ -66,6 +66,7 @@ pub const SEGMENT: &AsciiSet = &CONTROLS
     .add(b'<')
     .add(b'>')
     .add(b'?')
+    .add(b'\\')
     .add(b'`')
     .add(b'{')
     .add(b'}');
@@ -88,7 +89,13 @@ pub fn parse_resolve(path: &str) -> Option<ResolvePath> {
         .iter()
         .map(|s| decode(s))
         .collect::<Option<Vec<_>>>()?;
-    if revision.is_empty() || revision.split('/').any(|s| s.is_empty() || s == "..") {
+    if revision.is_empty()
+        || revision.contains(['\\', '\0'])
+        || revision.chars().any(char::is_control)
+        || revision
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
+    {
         return None;
     }
     if file_segments
@@ -117,10 +124,47 @@ pub enum ApiTarget {
     Invalid,
 }
 
+/// Second path segments that mean "action on a single-segment repo", not "org/name".
+const REPO_ACTIONS: &[&str] = &[
+    "revision",
+    "tree",
+    "treesize",
+    "paths-info",
+    "refs",
+    "commits",
+    "commit",
+    "compare",
+    "resolve",
+    "preupload",
+    "xet-read-token",
+    "xet-write-token",
+    "lfs-files",
+    "discussions",
+    "settings",
+    "branch",
+    "tag",
+    "parquet",
+    "notebook",
+    "scan",
+    "jwt",
+    "user-access-request",
+    "super-squash",
+    "duplicate",
+];
+
 pub fn api_target(path: &str) -> ApiTarget {
     let Some(rest) = path.strip_prefix("/api/") else {
         return ApiTarget::Global;
     };
+    // Any dot segment or backslash (raw or percent-encoded) would let the upstream URL
+    // normalize to a different path than the one checked here.
+    let unsafe_segment = |seg: &str| match decode(seg) {
+        Some(d) => d == "." || d == ".." || d.contains(['\\', '\0']),
+        None => true,
+    };
+    if rest.split('/').any(unsafe_segment) {
+        return ApiTarget::Invalid;
+    }
     let (repo_type, rest) = if let Some(r) = rest.strip_prefix("models/") {
         (RepoType::Model, r)
     } else if let Some(r) = rest.strip_prefix("datasets/") {
@@ -134,8 +178,8 @@ pub fn api_target(path: &str) -> ApiTarget {
     let take = match segs.as_slice() {
         [] | [""] => return ApiTarget::Global,
         [_] => 1,
-        // A legacy single-name repo followed by an action looks like `gpt2/revision/main`;
-        // anything else is `org/name/...`.
+        // A legacy single-name repo followed by an action looks like `gpt2/revision/main`.
+        [_, action, ..] if REPO_ACTIONS.contains(action) => 1,
         _ => 2,
     };
     let repo = &segs[..take];
@@ -222,6 +266,9 @@ mod tests {
             "/a/b/c/resolve/main/f",
             "/org/name/resolve/..%2F..%2Fx/f",
             "/foo--bar/resolve/main/f",
+            "/org/name/resolve/..%5C..%5Cevil/f",
+            "/org/name/resolve/main%5C/f",
+            "/org/name/resolve/%2E/f",
             "/org/a--b/resolve/main/f",
         ] {
             assert!(parse_resolve(bad).is_none(), "{bad}");
@@ -252,6 +299,17 @@ mod tests {
         );
         assert_eq!(api_target("/api/models//evil/model"), Invalid);
         assert_eq!(api_target("/api/models/org/../x"), Invalid);
+        assert_eq!(
+            api_target("/api/models/gpt2/revision/main"),
+            Repo(RepoType::Model, "gpt2".into())
+        );
+        assert_eq!(api_target("/api/models/ok/repo/../../evil/model"), Invalid);
+        assert_eq!(
+            api_target("/api/models/ok/repo/%2e%2e/%2E%2E/evil/model"),
+            Invalid
+        );
+        assert_eq!(api_target("/api/whoami-v2/../models/evil/model"), Invalid);
+        assert_eq!(api_target("/api/models/ok/repo/a%5Cb"), Invalid);
     }
 
     #[test]
