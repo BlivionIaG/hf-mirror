@@ -118,6 +118,10 @@ pub async fn run(state: &SharedState) -> OpResult {
                 info!("evicted abandoned partial download {}", base.display());
                 used = used.saturating_sub(p.size);
                 freed += p.size;
+                state
+                    .metrics
+                    .evicted_bytes
+                    .fetch_add(p.size, Ordering::Relaxed);
             }
         }
     }
