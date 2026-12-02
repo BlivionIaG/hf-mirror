@@ -475,3 +475,35 @@ async fn upstream_errors_and_access_rules() {
         .clone();
     assert!(headers.contains_key("content-type"));
 }
+
+#[tokio::test]
+async fn cached_api_responses_are_not_shared_between_callers() {
+    let hub = fake_hub(1000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |_| {}).await;
+    let url = format!("{base}/api/models/org/model");
+    let alice = client()
+        .get(&url)
+        .bearer_auth("alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice.status(), 200);
+
+    hub.down.store(true, Ordering::SeqCst);
+    let alice = client()
+        .get(&url)
+        .bearer_auth("alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice.status(), 200);
+    let bob = client().get(&url).bearer_auth("bob").send().await.unwrap();
+    assert_ne!(
+        bob.status(),
+        200,
+        "bob must not get alice's cached response"
+    );
+    let anon = client().get(&url).send().await.unwrap();
+    assert_ne!(anon.status(), 200);
+}

@@ -493,10 +493,17 @@ async fn api(state: SharedState, req: Request) -> Response {
         .map(|p| p.as_str().to_string())
         .unwrap_or(path);
     let cacheable = req.method() == Method::GET;
+    // Cached API responses are partitioned by caller identity: auth-dependent answers
+    // (whoami, private/gated repo info) must never be replayed to a different caller.
+    let identity = state
+        .upstream_auth(req.headers())
+        .map(|v| crate::store::sha256_hex(v.as_bytes()))
+        .unwrap_or_else(|| "anonymous".to_string());
+    let cache_key = format!("{identity} {path_and_query}");
 
     if state.config.offline {
         return match cacheable {
-            true => cached_api(&state, &path_and_query).await,
+            true => cached_api(&state, &cache_key).await,
             false => error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Offline",
@@ -526,14 +533,14 @@ async fn api(state: SharedState, req: Request) -> Response {
         Err(e) => {
             warn!("upstream unreachable for {url}: {e}");
             return match cacheable {
-                true => cached_api(&state, &path_and_query).await,
+                true => cached_api(&state, &cache_key).await,
                 false => error(StatusCode::BAD_GATEWAY, "UpstreamError", &e.to_string()),
             };
         }
     };
     let status = resp.status();
     if cacheable && (status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS) {
-        if let Some((ctype, body)) = state.store.read_api(&path_and_query).await {
+        if let Some((ctype, body)) = state.store.read_api(&cache_key).await {
             Metrics::inc(&state.metrics.offline_fallbacks);
             return cached_response(ctype, body);
         }
@@ -557,7 +564,7 @@ async fn api(state: SharedState, req: Request) -> Response {
     if cacheable && status.is_success() && ctype.contains("json") && small {
         return match resp.bytes().await {
             Ok(body) => {
-                state.store.write_api(&path_and_query, &ctype, &body).await;
+                state.store.write_api(&cache_key, &ctype, &body).await;
                 builder.body(Body::from(body)).unwrap_or_else(internal)
             }
             Err(e) => error(StatusCode::BAD_GATEWAY, "UpstreamError", &e.to_string()),
