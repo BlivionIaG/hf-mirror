@@ -2,6 +2,11 @@
 
 A small, single-binary cache for the Hugging Face Hub. Point every machine on your network at it, and each model gets downloaded from Hugging Face **once**. After that it's served from your own disk.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/how-it-works-dark.svg">
+  <img alt="How hf-mirror works: your machines ask the mirror; a cache hit is served from shared storage, a miss is downloaded once from Hugging Face, checked against its sha256, then stored" src="docs/img/how-it-works-light.svg" width="100%">
+</picture>
+
 - **Works with the official tools.** `huggingface_hub`, `hf download`, `transformers`, `diffusers`, vLLM, etc. You just set `HF_ENDPOINT`.
 - **XET-backed repos supported.** Most of the Hub is stored on XET now. The mirror fetches those files once and serves them over plain HTTP. Clients with `hf_xet` installed fall back to that path automatically, so nothing bypasses the mirror.
 - **Integrity checked.** Each file is verified against the Hub's checksum before it's cached (sha256 for LFS/XET files, git sha1 for regular files). A corrupt download is thrown away and never served as complete.
@@ -95,23 +100,7 @@ Then ask things like "is Qwen3-32B in the mirror?" or "prefetch the Q4_K_M GGUF 
 
 ## How it works
 
-```mermaid
-flowchart TD
-    C["Your machines<br/>HF_ENDPOINT set to the mirror"] -->|request| A{"Repo allowed?<br/>deny list, allow list"}
-    A -->|no| X["403, nothing fetched"]
-    A -->|yes| H{"File already<br/>on disk?"}
-    H -->|"hit"| S
-    H -->|"miss"| L["Take the .lock:<br/>one download per file,<br/>whichever node asks"]
-    L --> U["Hugging Face<br/>CDN or XET bridge"]
-    U -->|bytes| P
-    subgraph disk["Shared storage (ZFS or NFS)"]
-        P["blobs/….part<br/>other clients read it<br/>while it downloads"] --> V{"sha256 / sha1<br/>matches?"}
-        V -->|yes| R["Rename into<br/>blobs/&lt;sha256|sha1&gt;"]
-        R --> S["Serve from disk"]
-    end
-    V -->|"no: discard, retry"| U
-    S -->|"file at LAN speed"| C
-```
+The diagram at the top shows the whole path. A file that is already in `blobs/` is served from disk. On a miss, one node takes the `.lock`, downloads once from Hugging Face (or the XET bridge), checks the checksum and renames the file into `blobs/`. A repo blocked by the deny or allow list gets a 403 before anything is fetched.
 
 The second machine that asks for a model gets it from disk at LAN speed. Only a miss uses your internet link, and only once.
 

@@ -1,0 +1,100 @@
+<svg viewBox="0 0 1000 560" width="1000" height="560" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="hf-mirror flow: your machines ask the mirror; a cache hit is served from shared storage, a miss is downloaded once from Hugging Face, checked against its sha256 and stored">
+<style>text{font-family:Overpass,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e8eef0}
+.t{font-size:17px;font-weight:800}
+.s{font-size:14px;fill:#9fb2bb}
+.lab{font-size:14px;font-weight:600;paint-order:stroke;stroke:#0d1c24;stroke-width:5px}
+.box{fill:#132a35;stroke:#2c4552;stroke-width:1.5}
+.node{fill:#132a35;stroke:#e8eef0;stroke-width:2}
+.disk{fill:#123b4a}
+.hit{stroke:#3fd39a;stroke-width:4;fill:none}
+.miss{stroke:#ff5cae;stroke-width:4;fill:none}
+.plain{stroke:#e8eef0;stroke-width:2;fill:none}
+.dash{stroke-dasharray:7 6}</style>
+<rect width="1000" height="560" rx="16" fill="#0d1c24"/><g transform="translate(600,26)"><path d="M0 0h28" class="hit"/><text class="s" x="36" y="5">hit: from disk</text><path d="M160 0h28" class="miss"/><text class="s" x="196" y="5">miss: one download</text></g>
+    <defs>
+      <marker id="aInk" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#e8eef0"/></marker>
+      <marker id="aHit" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#3fd39a"/></marker>
+      <marker id="aMiss" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff5cae"/></marker>
+      <g id="pc"><rect x="0" y="0" width="34" height="22" rx="3" fill="none" stroke="#e8eef0" stroke-width="2"/><path d="M-4 27h42" stroke="#e8eef0" stroke-width="3" stroke-linecap="round"/></g>
+    </defs>
+
+    
+    <rect class="disk" x="20" y="420" width="960" height="125" rx="14"/>
+    <text class="t" x="44" y="452" fill="#bfe3ee" style="fill:#bfe3ee">Shared storage</text>
+    <text class="s" x="44" y="474" style="fill:#bfe3ee">ZFS dataset on one host,</text>
+    <text class="s" x="44" y="494" style="fill:#bfe3ee">or NFS shared by several nodes</text>
+    <rect class="box" x="330" y="440" width="300" height="88" rx="10"/>
+    <text class="t" x="348" y="470">blobs/&lt;sha256|sha1&gt;</text>
+    <text class="s" x="348" y="492">verified files, named by checksum</text>
+    <text class="s" x="348" y="512">sha1 for small git files</text>
+    <rect class="box" x="650" y="440" width="310" height="88" rx="10"/>
+    <text class="t" x="668" y="470">.part and .lock</text>
+    <text class="s" x="668" y="492">download in progress + owner lease</text>
+    <text class="s" x="668" y="512">meta/ keeps refs, sizes, /api JSON</text>
+
+    
+    <text class="t" x="30" y="40">Your machines</text>
+    <g transform="translate(34,82)"><use href="#pc"/></g>
+    <text class="t" x="82" y="96">Laptop</text>
+    <g transform="translate(34,162)"><use href="#pc"/></g>
+    <text class="t" x="82" y="176">Workstation</text>
+    <g transform="translate(34,242)"><use href="#pc"/></g>
+    <text class="t" x="82" y="256">GPU server</text>
+    <text class="s" x="30" y="300">HF_ENDPOINT=</text>
+    <text class="s" x="30" y="318">http://mirror:8080</text>
+
+    
+    <path class="plain" d="M185 92 C230 92 230 150 282 150" marker-end="url(#aInk)"/>
+    <path class="plain" d="M200 172 C235 172 240 158 282 156"/>
+    <path class="plain" d="M195 252 C240 252 235 162 282 160"/>
+
+    
+    <rect class="node" x="290" y="60" width="290" height="320" rx="14"/>
+    <text class="t" x="310" y="92">hf-mirror</text>
+    <text class="s" x="404" y="92">one binary, port 8080</text>
+    <rect class="box" x="306" y="118" width="258" height="66" rx="8"/>
+    <text class="t" x="322" y="146">1. Allowed?</text>
+    <text class="s" x="322" y="168">deny list, allow list, else 403</text>
+    <rect class="box" x="306" y="200" width="258" height="66" rx="8"/>
+    <text class="t" x="322" y="228">2. Which file exactly?</text>
+    <text class="s" x="322" y="250">branch → commit → sha256</text>
+    <rect class="box" x="306" y="282" width="258" height="66" rx="8" style="stroke:#e8eef0;stroke-width:2"/>
+    <text class="t" x="322" y="310">3. Already on disk?</text>
+    <text class="s" x="322" y="332">look up blobs/&lt;sha256&gt;</text>
+    <path class="plain" d="M435 184v14" marker-end="url(#aInk)"/><path class="plain" d="M435 266v14" marker-end="url(#aInk)"/>
+    
+
+    
+    <path class="hit" d="M400 348V434" marker-end="url(#aHit)"/>
+    <text class="lab" x="412" y="398" style="fill:#3fd39a">hit</text>
+    <path class="hit dash" d="M360 434V402H215V276" marker-end="url(#aHit)"/>
+    <text class="lab" x="226" y="392" style="fill:#3fd39a">file at LAN speed</text>
+
+    
+    <path class="miss" d="M564 315H640V140H702" marker-end="url(#aMiss)"/>
+    <text class="lab" x="588" y="306" style="fill:#ff5cae">miss</text>
+    <text class="s" x="650" y="232">4. take the .lock</text>
+    <text class="s" x="650" y="250">one download per file,</text>
+    <text class="s" x="650" y="268">even with many nodes</text>
+
+    
+    <rect class="node" x="710" y="60" width="270" height="130" rx="14" style="stroke:#ff5cae"/>
+    <text class="t" x="730" y="94">Hugging Face</text>
+    <text class="s" x="730" y="118">huggingface.co for metadata,</text>
+    <text class="s" x="730" y="138">CDN or XET bridge for bytes</text>
+    <text class="s" x="730" y="166">your internet link</text>
+
+    
+    <path class="miss" d="M845 190V284" marker-end="url(#aMiss)"/>
+    <text class="lab" x="856" y="244" style="fill:#ff5cae">bytes</text>
+    <rect class="node" x="710" y="292" width="270" height="92" rx="14"/>
+    <text class="t" x="730" y="322">5. sha256 matches?</text>
+    <text class="s" x="730" y="344">yes → rename into blobs/</text>
+    <text class="s" x="730" y="364">no → discard and retry</text>
+    <path class="miss" d="M845 384V412H600V434" marker-end="url(#aMiss)"/>
+
+    
+    <circle class="tok" r="6" fill="#ff5cae">
+      <animateMotion dur="5s" repeatCount="indefinite" path="M564 315H640V140H710M845 190V292M845 384V412H600V440"/>
+    </circle>
+  </svg>
