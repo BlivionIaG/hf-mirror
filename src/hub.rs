@@ -136,10 +136,13 @@ fn decode(s: &str) -> Option<String> {
         .map(|c| c.into_owned())
 }
 
+/// Same rules as the Hub's own repo id validation; notably `--` and `..` are forbidden,
+/// which keeps the `org--name` on-disk encoding unambiguous.
 fn is_valid_repo_segment(s: &str) -> bool {
     !s.is_empty()
         && s != "."
-        && s != ".."
+        && !s.contains("--")
+        && !s.contains("..")
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
@@ -192,6 +195,8 @@ mod tests {
             "/org/../resolve/main/f",
             "/a/b/c/resolve/main/f",
             "/org/name/resolve/..%2F..%2Fx/f",
+            "/foo--bar/resolve/main/f",
+            "/org/a--b/resolve/main/f",
         ] {
             assert!(parse_resolve(bad).is_none(), "{bad}");
         }
