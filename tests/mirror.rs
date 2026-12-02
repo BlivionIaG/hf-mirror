@@ -1450,6 +1450,72 @@ async fn eviction_removes_least_recently_used_unpinned_blobs() {
 }
 
 #[tokio::test]
+async fn eviction_covers_xet_ranges_with_their_siblings() {
+    let hub = fake_hub(1000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |c| {
+        c.admin_token = Some(ADMIN.into());
+        c.max_cache_size = Some(hf_mirror::projects::ByteSize(1000));
+    })
+    .await;
+    let xorb = "ab".repeat(32);
+    let xdir = dir.path().join("xet/xorbs/ab").join(&xorb);
+    std::fs::create_dir_all(&xdir).unwrap();
+    // An old range (600 bytes with its siblings) and a recently used one (300).
+    for (name, age) in [("0-10", 3 * 3600), ("10-20", 0)] {
+        let p = xdir.join(name);
+        std::fs::write(&p, vec![0u8; 250]).unwrap();
+        std::fs::write(xdir.join(format!("{name}.hashes")), vec![0u8; 50]).unwrap();
+        std::fs::write(xdir.join(format!("{name}.verified")), b"").unwrap();
+        age_file(&p, age);
+    }
+    std::fs::write(xdir.join("0-10.hashes"), vec![0u8; 350]).unwrap();
+    // An old blob, more recently used than the old range.
+    let blob = dir.path().join("blobs").join("c".repeat(64));
+    std::fs::write(&blob, vec![0u8; 300]).unwrap();
+    age_file(&blob, 3600);
+    // Never touched, whatever their age.
+    for keep in [
+        "xet/recon/ab/x.json",
+        "xet/bind/model--org--m/anon/x",
+        "xet/secret",
+    ] {
+        let p = dir.path().join(keep);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, vec![0u8; 10]).unwrap();
+        age_file(&p, 10 * 86400);
+    }
+
+    let (status, report) =
+        admin_json(reqwest::Method::POST, format!("{base}/_mirror/evict"), None).await;
+    assert_eq!(status, 200, "{report}");
+    // 600 + 300 + 300 = 1200 > 1000: the old range goes first (oldest), then 600 <= 900.
+    assert_eq!(report["bytes_before"], 1200, "{report}");
+    assert_eq!(report["evicted_blobs"], 1, "{report}");
+    assert_eq!(report["bytes_after"], 600, "{report}");
+    for f in ["0-10", "0-10.hashes", "0-10.verified"] {
+        assert!(!xdir.join(f).exists(), "{f} evicted");
+    }
+    assert!(xdir.join("10-20").exists() && xdir.join("10-20.hashes").exists());
+    assert!(blob.exists());
+    for keep in [
+        "xet/recon/ab/x.json",
+        "xet/bind/model--org--m/anon/x",
+        "xet/secret",
+    ] {
+        assert!(dir.path().join(keep).exists(), "{keep}");
+    }
+
+    // A range still downloading counts as partial bytes.
+    std::fs::write(xdir.join("20-30.part"), vec![0u8; 70]).unwrap();
+    let (_, usage) = admin_json(reqwest::Method::GET, format!("{base}/_mirror/usage"), None).await;
+    assert_eq!(usage["cache"]["xet_ranges"], 1, "{usage}");
+    assert_eq!(usage["cache"]["xet_bytes"], 300, "{usage}");
+    assert_eq!(usage["cache"]["partial_bytes"], 70, "{usage}");
+    assert_eq!(usage["cache"]["used_bytes"], 670, "{usage}");
+}
+
+#[tokio::test]
 async fn serving_a_blob_marks_it_recently_used_and_evicted_files_come_back() {
     let hub = fake_hub(300_000).await;
     let dir = tempfile::tempdir().unwrap();

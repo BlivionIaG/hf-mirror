@@ -128,7 +128,7 @@ Set `TZ` (e.g. `TZ=Europe/Paris`) so schedules follow your local time; the Docke
 
 ## Cache size limit
 
-Set `HF_MIRROR_MAX_CACHE_SIZE=2TB` (or `max_cache_size` in the config file) and the mirror keeps `blobs/` under it. Once a minute, if the cache is over the limit, it deletes the least recently used files until it is back under 90% of the limit. It never deletes:
+Set `HF_MIRROR_MAX_CACHE_SIZE=2TB` (or `max_cache_size` in the config file) and the mirror keeps the cache (full files in `blobs/` and the XET chunk cache) under it. Once a minute, if the cache is over the limit, it deletes the least recently used files until it is back under 90% of the limit. It never deletes:
 
 - files pinned by a replication project (including what a running sync just fetched);
 - files used in the last 10 minutes, downloads in progress, and their partial files.

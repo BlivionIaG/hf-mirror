@@ -643,7 +643,7 @@ pub async fn stats(state: &SharedState) -> OpResult {
         .await
         .ok()
         .flatten();
-    let (xet_ranges, xet_bytes) = crate::xet::stats(state.store.root()).await;
+    let (xet_ranges, xet_bytes, _) = crate::xet::stats(state.store.root()).await;
     let m = &state.metrics;
     let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
     Ok(json!({

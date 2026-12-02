@@ -532,7 +532,19 @@ impl Store {
     }
 
     /// Reader for an object that is already complete at `path` (`None` if it isn't there).
+    /// Like `open_object`, a hit on an object not used for a while is recorded under its lock
+    /// first, so eviction neither deletes it under the reader nor forgets it was used; `None`
+    /// too if that lock stays busy.
     pub async fn open_complete(&self, path: &Path) -> Option<BlobReader> {
+        let old = tokio::fs::metadata(path)
+            .await
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| {
+                SystemTime::now().duration_since(t).unwrap_or_default() > TOUCH_INTERVAL
+            });
+        if old && !self.hold_path(path).await {
+            return None;
+        }
         let file = tokio::fs::File::open(path).await.ok()?;
         let len = file.metadata().await.ok()?.len();
         Some(BlobReader {

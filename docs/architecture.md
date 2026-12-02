@@ -35,7 +35,7 @@ flowchart LR
 | `src/admin.rs` | Admin operations: catalog, repo status, prefetch jobs, stats, search; `/_mirror/*` routes |
 | `src/mcp.rs` | MCP endpoint (`/mcp`) exposing the admin operations as tools |
 | `src/usage.rs` | Disk usage: filesystem free space, cache vs limit, size per repo and per project |
-| `src/evict.rs` | Cache size limit: LRU eviction of unpinned blobs |
+| `src/evict.rs` | Cache size limit: LRU eviction of unpinned blobs and XET chunk ranges |
 | `src/projects.rs` | Replication projects: definitions, quota, daily schedule, bandwidth limit, sync runs and pins |
 | `src/xet.rs` | XET chunk cache: token route, CAS endpoints (reconstructions, xorb ranges), sealed tokens, chunk parsing, XET hashing and verification |
 
@@ -270,7 +270,7 @@ Both are enabled only when `admin_token` is set, and both check it on every requ
 | Set project | `PUT /_mirror/projects/{name}` | `set_project` | Create or replace (API projects only; config ones are read-only) |
 | Delete project | `DELETE /_mirror/projects/{name}` | (none) | Unpins; blobs stay in the cache |
 | Sync project | `POST /_mirror/projects/{name}/sync` | `sync_project` | Runs now, ignoring the window |
-| Disk usage | `GET /_mirror/usage[?limit=&repo=]` | `disk_usage` | Filesystem free space, cache used vs `max_cache_size` and room left, pinned vs evictable, quota left per project, bytes per repo (largest first). A blob shared by two repos counts for each; `cache.blob_bytes` is the real total |
+| Disk usage | `GET /_mirror/usage[?limit=&repo=]` | `disk_usage` | Filesystem free space, cache used vs `max_cache_size` and room left, pinned vs evictable, quota left per project, bytes per repo (largest first). A blob shared by two repos counts for each; `cache.blob_bytes` is the real total. The XET chunk cache (`cache.xet_ranges`, `cache.xet_bytes`) is shared by all repos and counted in `used_bytes` |
 | Evict | `POST /_mirror/evict` | (none) | One eviction pass now; needs `max_cache_size` |
 
 **Prefetch** resolves the revision to a commit (`/api/{type}s/{repo}/revision/{rev}`) and lists files with the paginated `/tree/{commit}?recursive=true` endpoint (following `Link: rel="next"`). It filters by `include` patterns (fnmatch, like `allow_patterns` in `huggingface_hub`) and then runs the same `ensure_cached` path a client download would: access check, metadata, lock, download, verify, publish. Up to `max_concurrent_downloads` files run at once. Prefetching a repo that's already cached costs only metadata calls. An identical prefetch that is still running is returned instead of started twice, and files being downloaded by a client (or another node) are joined, not repeated.
@@ -302,10 +302,10 @@ While a sync runs, every fetched file is also appended to `pins.json`'s `pending
 
 With `max_cache_size` set, `src/evict.rs` runs a pass every minute on each node. A pass takes `meta/evict.lock` (lease), so only one node evicts at a time, then:
 
-1. scans `blobs/`: complete blobs, `.part` files and `.lock` names. Usage counts blobs and parts;
-2. if usage is over the limit: deletes `.part` files with no live lock that nobody has written for 24 h, then sorts unpinned blobs without a live lock (a stale lock left by a crash is ignored) by mtime and deletes the oldest until usage is under 90% of the limit. Each blob is deleted while holding its `.lock` lease, with its mtime checked again first, and blobs used in the last 10 minutes are kept (the check allows for the 5-minute touch interval).
+1. scans `blobs/` and `xet/xorbs/<xx>/<xorb>/`: complete blobs, XET ranges and their `.part` files. Usage counts all of them; an XET range counts with its `.hashes` and `.verified` siblings, and is deleted with them as one unit. `xet/recon`, `xet/bind` and `xet/secret` are small metadata and never deleted;
+2. if usage is over the limit: deletes `.part` files with no live lock that nobody has written for 24 h, then sorts unpinned blobs and XET ranges together by mtime and deletes the oldest until usage is under 90% of the limit. Each one is deleted while holding its `.lock` lease (a live lock skips it; a stale one left by a crash is taken over), with its mtime checked again first, and blobs used in the last 10 minutes are kept (the check allows for the 5-minute touch interval).
 
-**Last used = mtime.** `atime` is usually off (and is off in the recommended ZFS setup), so the mirror bumps a blob's mtime itself when it serves it or a prefetch finds it cached, at most every 5 minutes per blob, and again every 5 minutes during a long transfer. When the mtime is old, the bump happens under the blob's `.lock` lease, the one eviction takes, so a node never starts reading (or pins) a blob another node is deleting at that moment. A freshly downloaded blob's mtime is its download time. Nothing else depends on blob mtimes (integrity is the content hash, and readers compare inode numbers).
+**Last used = mtime.** `atime` is usually off (and is off in the recommended ZFS setup), so the mirror bumps a blob's (or XET range's) mtime itself when it serves it or a prefetch finds it cached, at most every 5 minutes per blob, and again every 5 minutes during a long transfer. When the mtime is old, the bump happens under the blob's `.lock` lease, the one eviction takes, so a node never starts reading (or pins) a blob another node is deleting at that moment. A freshly downloaded blob's mtime is its download time. Nothing else depends on blob mtimes (integrity is the content hash, and readers compare inode numbers).
 
 **Why it's safe with in-flight work:**
 - a download in progress is a `.part` plus a live `.lock`, never a candidate;
