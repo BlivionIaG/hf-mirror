@@ -106,7 +106,7 @@ flowchart TD
     U -->|bytes| P
     subgraph disk["Shared storage (ZFS or NFS)"]
         P["blobs/….part<br/>other clients read it<br/>while it downloads"] --> V{"sha256 / sha1<br/>matches?"}
-        V -->|yes| R["Rename into<br/>blobs/&lt;sha256&gt;"]
+        V -->|yes| R["Rename into<br/>blobs/&lt;sha256|sha1&gt;"]
         R --> S["Serve from disk"]
     end
     V -->|"no: discard, retry"| U
