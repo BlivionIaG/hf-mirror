@@ -176,7 +176,10 @@ impl Store {
             .await
             .ok()?;
         let meta: FileMeta = serde_json::from_slice(&data).ok()?;
-        (meta.scope.as_deref() == scope).then_some(meta)
+        // Older versions cached files whose etag isn't a checksum without verifying them:
+        // ignore such entries, so the file goes back through upstream (which now refuses it).
+        let verifiable = is_hex(&meta.etag, 64) || is_hex(&meta.etag, 40);
+        (verifiable && meta.scope.as_deref() == scope).then_some(meta)
     }
 
     pub async fn write_meta(&self, rp: &ResolvePath, meta: &FileMeta) {
@@ -893,8 +896,19 @@ fn scan_catalog(root: &Path) -> Vec<CachedRepo> {
                 commit,
                 ..Default::default()
             };
-            for e in std::fs::read_dir(cpath).into_iter().flatten().flatten() {
-                let Ok(data) = std::fs::read(e.path()) else {
+            // Shared metadata, plus per-token copies in `scoped/<scope>/`, each file once.
+            let mut files: std::collections::BTreeMap<std::ffi::OsString, PathBuf> =
+                Default::default();
+            for (_, scope_dir) in dirs(cpath.join("scoped")) {
+                for e in std::fs::read_dir(scope_dir).into_iter().flatten().flatten() {
+                    files.insert(e.file_name(), e.path());
+                }
+            }
+            for e in std::fs::read_dir(&cpath).into_iter().flatten().flatten() {
+                files.insert(e.file_name(), e.path());
+            }
+            for path in files.into_values() {
+                let Ok(data) = std::fs::read(path) else {
                     continue;
                 };
                 let Ok(meta) = serde_json::from_slice::<FileMeta>(&data) else {
@@ -1046,7 +1060,7 @@ mod tests {
         assert!(store.read_ref(&rp, Some("../x")).await.is_none());
         let meta = FileMeta {
             commit: commit.into(),
-            etag: "e".into(),
+            etag: "e".repeat(64),
             size: Some(3),
             file: rp.file.clone(),
             scope: None,
@@ -1080,6 +1094,24 @@ mod tests {
             .read_meta_for(&rp, commit, Some(&alice))
             .await
             .is_some());
+        // The catalog counts each file once, shared or scoped.
+        let catalog = store.catalog().await;
+        let repo = catalog.iter().find(|r| r.repo == "org/name").unwrap();
+        assert_eq!(repo.revisions.len(), 1);
+        assert_eq!(repo.revisions[0].files_known, 2);
+        // Legacy entries with an unverifiable etag are ignored.
+        let legacy = crate::hub::parse_resolve("/org/name/resolve/main/legacy.bin").unwrap();
+        store
+            .write_meta(
+                &legacy,
+                &FileMeta {
+                    etag: "not-a-hash".into(),
+                    file: legacy.file.clone(),
+                    ..meta.clone()
+                },
+            )
+            .await;
+        assert!(store.read_meta(&legacy, commit).await.is_none());
         // Non-commit ids are never used as paths.
         assert!(store.read_meta(&rp, "../x").await.is_none());
     }
