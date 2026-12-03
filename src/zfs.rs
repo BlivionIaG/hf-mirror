@@ -450,7 +450,10 @@ fn sync_project(
         if m.uid() != args.uid || m.gid() != args.gid {
             std::os::unix::fs::lchown(&dir, Some(args.uid), Some(args.gid))?;
             set_mode(&dir, 0o750)?;
-            println!("{}: owner set to {}:{}", dir.display(), args.uid, args.gid);
+            println!(
+                "{}: handed to the mirror's user (--uid/--gid)",
+                dir.display()
+            );
         }
     }
 
