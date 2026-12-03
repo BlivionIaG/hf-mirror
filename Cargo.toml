@@ -1,11 +1,11 @@
 [package]
 name = "hf-mirror"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "A single-binary, self-hosted cache/mirror for the Hugging Face Hub (XET-backed repos included)"
 license = "GPL-3.0-only"
 repository = "https://github.com/BlivionIaG/hf-mirror"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [lib]
 name = "hf_mirror"

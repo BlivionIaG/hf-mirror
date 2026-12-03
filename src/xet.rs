@@ -528,8 +528,10 @@ fn now_secs() -> u64 {
 
 /// XET hashes print as four little-endian u64s.
 pub fn hash_hex(h: &[u8; 32]) -> String {
-    h.chunks_exact(8)
-        .map(|c| format!("{:016x}", u64::from_le_bytes(c.try_into().unwrap())))
+    h.as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| format!("{:016x}", u64::from_le_bytes(*c)))
         .collect()
 }
 
