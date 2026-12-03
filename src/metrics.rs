@@ -242,6 +242,14 @@ impl Metrics {
         self.upstream_errors[i].load(Ordering::Relaxed)
     }
 
+    /// Count a failure while reading an upstream response body (after `upstream` returned Ok).
+    pub fn body_error(&self, e: &reqwest::Error) {
+        self.upstream_error(match UpstreamError::of(e) {
+            UpstreamError::Timeout => UpstreamError::Timeout,
+            _ => UpstreamError::Body,
+        });
+    }
+
     /// Send an upstream request: every call to upstream (Hub metadata, `/api`, file and XET
     /// downloads, XET tokens and reconstructions) goes through here, so time-to-headers lands
     /// in `upstream_latency` and failures / 4xx / 5xx in `upstream_errors`.

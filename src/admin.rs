@@ -218,7 +218,10 @@ pub(crate) async fn upstream_listing(
             format!("upstream returned {} for {repo}@{revision}", resp.status()),
         ));
     }
-    let info: Value = resp.json().await.map_err(upstream_err)?;
+    let info: Value = resp.json().await.map_err(|e| {
+        state.metrics.body_error(&e);
+        upstream_err(e)
+    })?;
     let commit = info["sha"]
         .as_str()
         .filter(|c| crate::hub::is_commit(c))
@@ -245,7 +248,10 @@ pub(crate) async fn upstream_listing(
             })?),
             None => None,
         };
-        let entries: Vec<Value> = resp.json().await.map_err(upstream_err)?;
+        let entries: Vec<Value> = resp.json().await.map_err(|e| {
+            state.metrics.body_error(&e);
+            upstream_err(e)
+        })?;
         for e in entries {
             if e["type"] == "file" {
                 if let Some(path) = e["path"].as_str() {
@@ -680,11 +686,10 @@ pub async fn search(state: &SharedState, query: &str, t: RepoType, limit: u64) -
         ("limit", &(limit * 2).to_string()),
         ("sort", "downloads"),
     ]);
-    let resp = state
-        .metrics
-        .upstream(req)
-        .await
-        .map_err(|e| OpError::new(StatusCode::BAD_GATEWAY, format!("upstream: {e}")))?;
+    let resp = state.metrics.upstream(req).await.map_err(|e| {
+        state.metrics.body_error(&e);
+        OpError::new(StatusCode::BAD_GATEWAY, format!("upstream: {e}"))
+    })?;
     if !resp.status().is_success() {
         return Err(OpError::new(
             StatusCode::BAD_GATEWAY,

@@ -757,7 +757,13 @@ pub async fn token(
             Ok(resp) if resp.status().is_success() => {
                 let h = resp.headers().clone();
                 let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
-                let body: serde_json::Value = resp.json().await.unwrap_or_default();
+                let body: serde_json::Value = match resp.json().await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        state.metrics.body_error(&e);
+                        serde_json::Value::default()
+                    }
+                };
                 let cas = body["casUrl"]
                     .as_str()
                     .map(str::to_string)
@@ -1128,6 +1134,7 @@ async fn upstream_recon(
             Err(UpstreamErr::Unreachable)
         }
         Err(e) => {
+            state.metrics.body_error(&e);
             warn!("xet CAS sent an unreadable reconstruction for {file}: {e}");
             Err(UpstreamErr::Unreachable)
         }

@@ -755,10 +755,7 @@ pub(crate) fn counted(
                 .upstream_bytes
                 .fetch_add(c.len() as u64, Ordering::Relaxed);
         }
-        Err(e) => state.metrics.upstream_error(match UpstreamError::of(e) {
-            UpstreamError::Timeout => UpstreamError::Timeout,
-            _ => UpstreamError::Body,
-        }),
+        Err(e) => state.metrics.body_error(e),
     });
     match limit.clone() {
         None => Box::pin(stream),
@@ -928,11 +925,20 @@ async fn api(state: SharedState, req: Request) -> Response {
                 state.store.write_api(&cache_key, &ctype, &body).await;
                 builder.body(Body::from(body)).unwrap_or_else(internal)
             }
-            Err(e) => error(StatusCode::BAD_GATEWAY, "UpstreamError", &e.to_string()),
+            Err(e) => {
+                state.metrics.body_error(&e);
+                error(StatusCode::BAD_GATEWAY, "UpstreamError", &e.to_string())
+            }
         };
     }
+    let metrics_state = state.clone();
+    let stream = resp.bytes_stream().inspect(move |chunk| {
+        if let Err(e) = chunk {
+            metrics_state.metrics.body_error(e);
+        }
+    });
     builder
-        .body(Body::from_stream(resp.bytes_stream()))
+        .body(Body::from_stream(stream))
         .unwrap_or_else(internal)
 }
 
