@@ -686,20 +686,21 @@ pub async fn search(state: &SharedState, query: &str, t: RepoType, limit: u64) -
         ("limit", &(limit * 2).to_string()),
         ("sort", "downloads"),
     ]);
-    let resp = state.metrics.upstream(req).await.map_err(|e| {
-        state.metrics.body_error(&e);
-        OpError::new(StatusCode::BAD_GATEWAY, format!("upstream: {e}"))
-    })?;
+    let resp = state
+        .metrics
+        .upstream(req)
+        .await
+        .map_err(|e| OpError::new(StatusCode::BAD_GATEWAY, format!("upstream: {e}")))?;
     if !resp.status().is_success() {
         return Err(OpError::new(
             StatusCode::BAD_GATEWAY,
             format!("upstream returned {}", resp.status()),
         ));
     }
-    let items: Vec<Value> = resp
-        .json()
-        .await
-        .map_err(|e| OpError::new(StatusCode::BAD_GATEWAY, format!("upstream: {e}")))?;
+    let items: Vec<Value> = resp.json().await.map_err(|e| {
+        state.metrics.body_error(&e);
+        OpError::new(StatusCode::BAD_GATEWAY, format!("upstream: {e}"))
+    })?;
     let cached: std::collections::HashSet<String> = state
         .store
         .catalog()

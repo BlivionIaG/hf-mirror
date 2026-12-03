@@ -221,6 +221,13 @@ async fn hub_handler(State(hub): State<Arc<Hub>>, req: Request) -> Response {
             ))
             .unwrap();
     }
+    if path == "/api/datasets" {
+        // A search answer that breaks off mid-JSON.
+        return Response::builder()
+            .header("content-type", "application/json")
+            .body(Body::from("[{\"id\": \"org/da"))
+            .unwrap();
+    }
     if path == "/api/models" {
         return axum::Json(serde_json::json!([
             { "id": "org/model", "downloads": 10 },
@@ -1823,4 +1830,43 @@ async fn metrics_listen_moves_metrics_off_the_main_port() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 421);
+}
+
+#[tokio::test]
+async fn upstream_body_and_send_failures_are_counted_once() {
+    let hub = fake_hub(1_000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |c| c.admin_token = Some(ADMIN.into())).await;
+    // 200 with a truncated JSON body: one `body` error, no status error.
+    let (status, _) = admin_json(
+        reqwest::Method::GET,
+        format!("{base}/_mirror/search?q=x&type=dataset"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 502);
+    let m = scrape(format!("{base}/metrics")).await;
+    assert_eq!(m["hfmirror_upstream_errors_total{kind=\"body\"}"], 1.0);
+    assert_eq!(m["hfmirror_upstream_errors_total{kind=\"connect\"}"], 0.0);
+
+    // Upstream unreachable: counted once, as `connect`, never as `body`.
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = closed.local_addr().unwrap();
+    drop(closed);
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |c| {
+        c.admin_token = Some(ADMIN.into());
+        c.upstream = format!("http://{dead}");
+    })
+    .await;
+    let (status, _) = admin_json(
+        reqwest::Method::GET,
+        format!("{base}/_mirror/search?q=x"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 502);
+    let m = scrape(format!("{base}/metrics")).await;
+    assert_eq!(m["hfmirror_upstream_errors_total{kind=\"connect\"}"], 1.0);
+    assert_eq!(m["hfmirror_upstream_errors_total{kind=\"body\"}"], 0.0);
 }
