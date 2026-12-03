@@ -86,8 +86,10 @@ pub struct Store {
 struct LocalWrites {
     /// Object path -> progress counter, bumped on every flush and when the download ends.
     writers: std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<watch::Sender<u64>>>>,
-    /// Bytes this process published (eviction uses it to skip scans; see `evict.rs`).
-    published: AtomicU64,
+    /// Bytes this process wrote into downloads, in progress or finished (eviction uses it to
+    /// skip scans; see `evict.rs`). Resumed or retried bytes count again, which only
+    /// overestimates.
+    written: AtomicU64,
 }
 
 impl LocalWrites {
@@ -125,9 +127,9 @@ impl Store {
         &self.root
     }
 
-    /// Total bytes of objects this process downloaded and published so far.
-    pub fn published_bytes(&self) -> u64 {
-        self.local.published.load(Ordering::Relaxed)
+    /// Total bytes this process has written into downloads so far (`.part` files included).
+    pub fn written_bytes(&self) -> u64 {
+        self.local.written.load(Ordering::Relaxed)
     }
 
     // ---- metadata -------------------------------------------------------------------------
@@ -713,8 +715,9 @@ impl Download {
                     }
                     buf.extend_from_slice(&chunk);
                     if buf.len() >= WRITE_BATCH {
-                        written += flush(&mut self.file, &mut buf).await.map_err(io)?;
-                        self.bump();
+                        let n = flush(&mut self.file, &mut buf).await.map_err(io)?;
+                        written += n;
+                        self.wrote(n);
                     }
                 }
                 Err(e) => {
@@ -730,8 +733,9 @@ impl Download {
                 }
             }
         }
-        written += flush(&mut self.file, &mut buf).await.map_err(io)?;
-        self.bump();
+        let n = flush(&mut self.file, &mut buf).await.map_err(io)?;
+        written += n;
+        self.wrote(n);
 
         if let Some(e) = stream_err {
             tracing::warn!(
@@ -771,8 +775,6 @@ impl Download {
         tokio::fs::rename(&self.part, &self.blob)
             .await
             .map_err(|e| format!("publish {}: {e}", self.blob.display()))?;
-        let size = self.file.metadata().await.map(|m| m.len()).unwrap_or(0);
-        self.local.published.fetch_add(size, Ordering::Relaxed);
         self.bump();
         Ok(())
     }
@@ -829,6 +831,12 @@ impl Download {
     /// Release the lock without publishing (keeps the part file for a later resume).
     pub fn abandon(self) {
         drop(self);
+    }
+
+    /// After a flush of `n` bytes: account for them and wake local readers.
+    fn wrote(&self, n: u64) {
+        self.local.written.fetch_add(n, Ordering::Relaxed);
+        self.bump();
     }
 
     fn bump(&self) {
@@ -1547,6 +1555,34 @@ mod tests {
         assert!(h.update_from_file(&p, 2_000_000).await.is_err());
         // git sha1 needs the length up front.
         assert!(Hasher::for_etag(&"b".repeat(40), None).is_none());
+    }
+
+    #[tokio::test]
+    async fn unfinished_downloads_count_as_written() {
+        // Eviction's estimate must grow with `.part` files, not only with published blobs.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path()).unwrap();
+        let meta = FileMeta {
+            commit: "0".repeat(40),
+            etag: "e".repeat(64),
+            size: Some(10 << 20),
+            file: "big.bin".into(),
+            scope: None,
+            xet_hash: None,
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let reader = store
+            .open_blob(&meta, move |mut dl| async move {
+                let chunk = Bytes::from(vec![0u8; 3 << 20]);
+                let body = futures_util::stream::iter([Ok::<_, String>(chunk)]);
+                // Ends early: resumable, nothing published.
+                let _ = tx.send(dl.write_from(0, body).await);
+            })
+            .await
+            .unwrap();
+        assert_eq!(rx.await.unwrap(), Ok(false));
+        assert!(!reader.is_complete());
+        assert_eq!(store.written_bytes(), 3 << 20);
     }
 
     #[tokio::test]

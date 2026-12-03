@@ -38,7 +38,7 @@ const _: () = assert!(crate::store::TOUCH_INTERVAL.as_secs() < GRACE.as_secs());
 const STALE_PART: Duration = Duration::from_secs(24 * 3600);
 /// Eviction frees space down to this fraction of the limit, so it doesn't run constantly.
 const LOW_WATERMARK: f64 = 0.9;
-/// Between full scans, a node estimates usage as "last scan + what it published since". While
+/// Between full scans, a node estimates usage as "last scan + what it wrote into downloads since". While
 /// that stays under the low watermark the scan is skipped, but never for longer than this
 /// (other nodes sharing the cache add files this node doesn't count).
 const MAX_SCAN_GAP: Duration = Duration::from_secs(10 * 60);
@@ -271,7 +271,7 @@ pub async fn run(state: &SharedState) -> OpResult {
 /// Background eviction loop (no-op unless `max_cache_size` is set).
 ///
 /// Scanning stats every cached file, which is slow on network storage with many XET ranges,
-/// so a node skips it while its own estimate says the cache is comfortably under the limit.
+/// so a node skips it while its own estimate (last scan + bytes it wrote since) says the cache is comfortably under the limit.
 pub fn start(state: &SharedState) {
     let Some(max) = state.config.max_cache_size.map(|m| m.0) else {
         return;
@@ -281,14 +281,14 @@ pub fn start(state: &SharedState) {
     }
     let weak = std::sync::Arc::downgrade(state);
     tokio::spawn(async move {
-        // (when, bytes in the cache after it, `published_bytes` then) of the last full scan.
+        // (when, bytes in the cache after it, `written_bytes` then) of the last full scan.
         let mut last: Option<(Instant, u64, u64)> = None;
         loop {
             tokio::time::sleep(INTERVAL).await;
             let Some(state) = weak.upgrade() else { return };
-            let published = state.store.published_bytes();
-            if let Some((at, used, published_then)) = last {
-                if !needs_scan(max, at.elapsed(), used, published - published_then) {
+            let written = state.store.written_bytes();
+            if let Some((at, used, written_then)) = last {
+                if !needs_scan(max, at.elapsed(), used, written - written_then) {
                     continue;
                 }
             }
@@ -296,7 +296,7 @@ pub fn start(state: &SharedState) {
                 Ok(report) => {
                     last = report["bytes_after"]
                         .as_u64()
-                        .map(|used| (Instant::now(), used, published));
+                        .map(|used| (Instant::now(), used, written));
                 }
                 Err(e) => {
                     last = None;
@@ -310,7 +310,7 @@ pub fn start(state: &SharedState) {
 }
 
 /// Whether to rescan, `since` after a scan that found `used` bytes, this node having
-/// published `added` bytes since.
+/// written `added` bytes into downloads since (finished or not: scans count `.part` files).
 fn needs_scan(max: u64, since: Duration, used: u64, added: u64) -> bool {
     since >= MAX_SCAN_GAP || used.saturating_add(added) >= (max as f64 * LOW_WATERMARK) as u64
 }
