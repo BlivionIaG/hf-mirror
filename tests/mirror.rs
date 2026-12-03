@@ -24,6 +24,8 @@ struct Hub {
     addr: Mutex<Option<SocketAddr>>,
     weights: Vec<u8>,
     cdn_hits: AtomicUsize,
+    /// Metadata lookups (`HEAD` on the resolve URL) for weights.bin.
+    weights_heads: AtomicUsize,
     cdn_ranges: Mutex<Vec<String>>,
     down: AtomicBool,
     corrupt: AtomicBool,
@@ -56,6 +58,9 @@ async fn hub_handler(State(hub): State<Arc<Hub>>, req: Request) -> Response {
             || path == format!("/org/model/resolve/{COMMIT}/{file}")
     };
     if is_resolve("weights.bin") {
+        if req.method() == axum::http::Method::HEAD {
+            hub.weights_heads.fetch_add(1, Ordering::SeqCst);
+        }
         let addr = hub.addr.lock().unwrap().unwrap();
         return Response::builder()
             .status(302)
@@ -359,6 +364,8 @@ async fn concurrent_clients_share_one_download() {
         assert_eq!(t.await.unwrap().as_ref(), hub.weights.as_slice());
     }
     assert_eq!(hub.cdn_hits.load(Ordering::SeqCst), 1);
+    // The metadata lookup was shared too.
+    assert_eq!(hub.weights_heads.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

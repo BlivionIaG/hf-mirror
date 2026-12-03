@@ -54,6 +54,9 @@ pub struct AppState {
     pub(crate) download_client: reqwest::Client,
     pub(crate) download_slots: Semaphore,
     revisions: Mutex<HashMap<ResolvePath, (FileMeta, Instant)>>,
+    /// Upstream metadata lookups in flight, per file and token scope: concurrent requests for
+    /// the same file wait for the first one's answer instead of each asking upstream.
+    meta_inflight: Mutex<HashMap<InflightKey, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) jobs: crate::admin::Jobs,
     pub(crate) projects: crate::projects::Projects,
     /// XET CAS front (`config.xet`).
@@ -61,6 +64,9 @@ pub struct AppState {
 }
 
 pub type SharedState = Arc<AppState>;
+
+/// A file and the token scope its metadata is looked up with.
+type InflightKey = (ResolvePath, Option<String>);
 
 pub fn router(config: Config) -> anyhow::Result<Router> {
     let state = Arc::new(AppState::new(config)?);
@@ -131,6 +137,7 @@ impl AppState {
             download_client,
             download_slots: Semaphore::new(config.max_concurrent_downloads.max(1)),
             revisions: Mutex::new(HashMap::new()),
+            meta_inflight: Mutex::new(HashMap::new()),
             jobs: crate::admin::Jobs::default(),
             projects: crate::projects::Projects::new(&config)?,
             config,
@@ -419,6 +426,19 @@ async fn file_meta(
         return cached_meta(state, rp, scope.as_deref()).await;
     }
 
+    // One upstream lookup per file at a time. Whoever waited reuses its answer: it was
+    // obtained after they asked, so it is as fresh as their own would be (whatever the TTL).
+    let asked_at = Instant::now();
+    let turn = InflightTurn::take(state, (rp.clone(), scope.clone())).await;
+    if let Some((meta, at)) = state.revisions.lock().unwrap().get(rp) {
+        if (*at >= asked_at || at.elapsed() < ttl) && visible(meta) {
+            return Ok(meta.clone());
+        }
+    }
+    // The first lookup failed (upstream down, 4xx...): the others go ahead together, as
+    // without coalescing, instead of trying upstream one after another.
+    let _turn = turn.leader.then_some(turn);
+
     let url = rp.upstream_url(&state.config.upstream, &rp.revision);
     let mut req = state
         .api_client
@@ -511,6 +531,53 @@ async fn file_meta(
         }
     }
     Err(builder.body(Body::empty()).unwrap_or_else(internal))
+}
+
+/// Holds the per-file metadata lookup gate (see `AppState::meta_inflight`) until dropped.
+struct InflightTurn<'a> {
+    state: &'a AppState,
+    key: InflightKey,
+    gate: Arc<tokio::sync::Mutex<()>>,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    /// Started the lookup (didn't wait for anyone).
+    leader: bool,
+}
+
+impl<'a> InflightTurn<'a> {
+    async fn take(state: &'a AppState, key: InflightKey) -> Self {
+        let (gate, leader) = {
+            let mut inflight = state.meta_inflight.lock().unwrap();
+            match inflight.get(&key) {
+                Some(gate) => (gate.clone(), false),
+                None => {
+                    let gate = Arc::new(tokio::sync::Mutex::new(()));
+                    inflight.insert(key.clone(), gate.clone());
+                    (gate, true)
+                }
+            }
+        };
+        let guard = gate.clone().lock_owned().await;
+        Self {
+            state,
+            key,
+            gate,
+            _guard: guard,
+            leader,
+        }
+    }
+}
+
+impl Drop for InflightTurn<'_> {
+    fn drop(&mut self) {
+        // Waiters already hold the gate; later requests start a fresh one.
+        let mut inflight = self.state.meta_inflight.lock().unwrap();
+        if inflight
+            .get(&self.key)
+            .is_some_and(|g| Arc::ptr_eq(g, &self.gate))
+        {
+            inflight.remove(&self.key);
+        }
+    }
 }
 
 async fn cached_meta(
@@ -846,6 +913,12 @@ fn strip_xet_hashes(body: bytes::Bytes) -> bytes::Bytes {
             _ => false,
         }
     }
+    // Most listings have no XET files: don't parse and re-serialize those. (A key could also
+    // be spelled with `\u` escapes, so only skip bodies that have neither.)
+    let has = |needle: &[u8]| body.windows(needle.len()).any(|w| w == needle);
+    if !has(b"\"xetHash\"") && !has(b"\\u") {
+        return body;
+    }
     let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&body) else {
         return body;
     };
@@ -947,6 +1020,24 @@ mod tests {
         assert_eq!(parse_range("bytes=100-", Some(100)), Err(()));
         assert_eq!(parse_range("bytes=5-2", Some(100)), Err(()));
         assert_eq!(parse_range("bytes=abc", Some(100)), Err(()));
+    }
+
+    #[test]
+    fn xet_hashes_are_stripped_from_listings() {
+        let strip = |s: &str| String::from_utf8(strip_xet_hashes(s.to_string().into()).to_vec());
+        assert_eq!(
+            strip(r#"[{"path":"a","xetHash":"x"}]"#).unwrap(),
+            r#"[{"path":"a"}]"#
+        );
+        assert_eq!(
+            strip(r#"[{"path":"a","\u0078etHash":"x"}]"#).unwrap(),
+            r#"[{"path":"a"}]"#
+        );
+        // Untouched (not even re-serialized) without XET hashes.
+        assert_eq!(
+            strip(r#"[ {"path" : "a"} ]"#).unwrap(),
+            r#"[ {"path" : "a"} ]"#
+        );
     }
 
     #[test]

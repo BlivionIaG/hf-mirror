@@ -198,6 +198,12 @@ pub struct Xet {
     root: PathBuf,
     /// (file, repo + scope) -> upstream reconstruction with URLs, and when it was fetched.
     recons: Mutex<HashMap<(String, String), (Recon, Instant)>>,
+    /// Files being verified on this node -> whether another verification was asked for
+    /// meanwhile (a range landed during the pass), so it runs once more instead of in parallel.
+    verifying: Mutex<HashMap<String, bool>>,
+    /// File -> index of the first term found missing last time: checked first, so the passes
+    /// triggered while a file is still downloading stop after one lookup.
+    first_missing: Mutex<HashMap<String, usize>>,
 }
 
 impl Xet {
@@ -209,6 +215,8 @@ impl Xet {
             cipher: XChaCha20Poly1305::new(&key.into()),
             root,
             recons: Mutex::new(HashMap::new()),
+            verifying: Mutex::new(HashMap::new()),
+            first_missing: Mutex::new(HashMap::new()),
         })
     }
 
@@ -309,15 +317,22 @@ impl Xet {
     /// chunk isn't cached (or only in a range unverified for too long). Prefers verified ranges,
     /// then the widest, so few pieces are needed.
     async fn cover(&self, xorb: &str, want: ChunkRange) -> Option<Vec<Piece>> {
+        let usable = self.usable_ranges(xorb, Some(want)).await?;
+        pieces(&usable, want, &mut HashMap::new()).await
+    }
+
+    /// The servable ranges cached for `xorb` (overlapping `want`, if given):
+    /// (path, chunks, verified).
+    async fn usable_ranges(&self, xorb: &str, want: Option<ChunkRange>) -> Option<Vec<Usable>> {
         let dir = self.xorb_dir(xorb);
         let mut entries = tokio::fs::read_dir(&dir).await.ok()?;
-        let mut usable: Vec<(PathBuf, ChunkRange, bool)> = Vec::new();
+        let mut usable = Vec::new();
         while let Ok(Some(e)) = entries.next_entry().await {
             let name = e.file_name().to_string_lossy().to_string();
             let Some(r) = parse_range_name(&name) else {
                 continue;
             };
-            if r.end <= want.start || r.start >= want.end {
+            if want.is_some_and(|w| r.end <= w.start || r.start >= w.end) {
                 continue;
             }
             let path = dir.join(&name);
@@ -327,38 +342,57 @@ impl Xet {
                 _ => {}
             }
         }
-        let mut pieces = Vec::new();
-        let mut pos = want.start;
-        while pos < want.end {
-            let (path, r, verified) = usable
-                .iter()
-                .filter(|(_, r, _)| r.start <= pos && pos < r.end)
-                .max_by_key(|(_, r, v)| (*v, r.end))?
-                .clone();
-            let index = tokio::fs::read(hashes_path(&path)).await.ok()?;
-            if index.len() != (r.end - r.start) as usize * HASHES_ENTRY {
-                return None;
-            }
-            let to = r.end.min(want.end);
-            pieces.push(Piece {
-                path,
-                first: r.start,
-                index,
-                from: pos,
-                to,
-                verified,
-            });
-            pos = to;
-        }
-        Some(pieces)
+        Some(usable)
     }
+}
+
+/// A cached range that may be served: (path, chunks, verified).
+type Usable = (PathBuf, ChunkRange, bool);
+
+/// Pick ranges among `usable` covering chunks `want`; `indexes` caches `.hashes` files read.
+async fn pieces(
+    usable: &[Usable],
+    want: ChunkRange,
+    indexes: &mut HashMap<PathBuf, std::sync::Arc<Vec<u8>>>,
+) -> Option<Vec<Piece>> {
+    let mut pieces = Vec::new();
+    let mut pos = want.start;
+    while pos < want.end {
+        let (path, r, verified) = usable
+            .iter()
+            .filter(|(_, r, _)| r.start <= pos && pos < r.end)
+            .max_by_key(|(_, r, v)| (*v, r.end))?
+            .clone();
+        let index = match indexes.get(&path) {
+            Some(index) => index.clone(),
+            None => {
+                let index = std::sync::Arc::new(tokio::fs::read(hashes_path(&path)).await.ok()?);
+                indexes.insert(path.clone(), index.clone());
+                index
+            }
+        };
+        if index.len() != (r.end - r.start) as usize * HASHES_ENTRY {
+            return None;
+        }
+        let to = r.end.min(want.end);
+        pieces.push(Piece {
+            path,
+            first: r.start,
+            index,
+            from: pos,
+            to,
+            verified,
+        });
+        pos = to;
+    }
+    Some(pieces)
 }
 
 /// Chunks `[from, to)` of a cached range starting at chunk `first`.
 struct Piece {
     path: PathBuf,
     first: u32,
-    index: Vec<u8>,
+    index: std::sync::Arc<Vec<u8>>,
     from: u32,
     to: u32,
     verified: bool,
@@ -1362,16 +1396,63 @@ async fn download_range(
 
 /// If every chunk of `file` is in the cache, recompute its XET hash: on a match, mark the ranges
 /// used as verified; on a mismatch, delete the unverified ones (never served again).
+/// Runs after every range download and reconstruction request, so it is coalesced per file.
 pub async fn verify_file(state: &SharedState, file: &str) {
     let Some(xet) = &state.xet else { return };
+    {
+        let mut verifying = xet.verifying.lock().unwrap();
+        if let Some(again) = verifying.get_mut(file) {
+            *again = true;
+            return;
+        }
+        verifying.insert(file.to_string(), false);
+    }
+    loop {
+        verify_once(state, xet, file).await;
+        let mut verifying = xet.verifying.lock().unwrap();
+        if verifying.get(file) == Some(&true) {
+            verifying.insert(file.to_string(), false);
+            continue;
+        }
+        verifying.remove(file);
+        return;
+    }
+}
+
+const MAX_MISSING_HINTS: usize = 10_000;
+
+async fn verify_once(state: &SharedState, xet: &Xet, file: &str) {
     let Some(recon) = xet.read_recon(file).await else {
         return;
     };
+    // Still waiting for the chunks that were missing last time? Then nothing to do yet.
+    let hint = xet.first_missing.lock().unwrap().get(file).copied();
+    if let Some(term) = hint.and_then(|i| recon.terms.get(i)) {
+        if xet.cover(&term.hash, term.range).await.is_none() {
+            return;
+        }
+    }
+    let mut ranges: HashMap<&str, Vec<Usable>> = HashMap::new();
+    let mut indexes = HashMap::new();
     let mut leaves = Vec::new();
     let mut used: Vec<(PathBuf, bool)> = Vec::new();
-    for term in &recon.terms {
-        let Some(pieces) = xet.cover(&term.hash, term.range).await else {
-            return; // not everything is here yet
+    for (i, term) in recon.terms.iter().enumerate() {
+        if !ranges.contains_key(term.hash.as_str()) {
+            let usable = xet
+                .usable_ranges(&term.hash, None)
+                .await
+                .unwrap_or_default();
+            ranges.insert(&term.hash, usable);
+        }
+        let Some(pieces) = pieces(&ranges[term.hash.as_str()], term.range, &mut indexes).await
+        else {
+            // Not everything is here yet: remember where to look next time.
+            let mut hints = xet.first_missing.lock().unwrap();
+            if hints.len() >= MAX_MISSING_HINTS {
+                hints.clear();
+            }
+            hints.insert(file.to_string(), i);
+            return;
         };
         let mut size = 0u64;
         for p in pieces {
@@ -1387,18 +1468,23 @@ pub async fn verify_file(state: &SharedState, file: &str) {
             warn!("xet file {file}: cached chunk sizes disagree with its reconstruction");
         }
     }
+    xet.first_missing.lock().unwrap().remove(file);
     if used.iter().all(|(_, v)| *v) {
         return;
     }
     let expected = hash_from_hex(file).unwrap_or_default();
-    if file_hash(&leaves) == expected {
+    // Hashing every chunk hash of a big file is CPU work: keep it off the async workers.
+    let chunks = leaves.len();
+    let actual = tokio::task::spawn_blocking(move || file_hash(&leaves)).await;
+    let Ok(actual) = actual else { return };
+    if actual == expected {
         for (path, _) in used.iter().filter(|(_, v)| !*v) {
             if let Err(e) = crate::store::write_file_atomic(&verified_path(path), b"").await {
                 warn!("cannot mark {} verified: {e}", path.display());
             }
         }
         Metrics::inc(&state.metrics.xet_files_verified);
-        info!("xet file {file} verified ({} chunks)", leaves.len());
+        info!("xet file {file} verified ({chunks} chunks)");
     } else {
         Metrics::inc(&state.metrics.xet_verify_failures);
         warn!("xet file {file}: chunks do not hash to the file hash, dropping unverified ranges");
