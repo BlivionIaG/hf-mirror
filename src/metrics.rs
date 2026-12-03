@@ -180,7 +180,7 @@ pub struct Metrics {
     cache_store_blobs: AtomicU64,
     cache_store_bytes: AtomicU64,
     /// Bumped by `invalidate_cache_size`: a scan only publishes if it didn't change meanwhile.
-    cache_size_gen: AtomicU64,
+    cache_size_gen: std::sync::Mutex<u64>,
     /// Milliseconds after `started` of the last cache-size update, plus one (0: never).
     cache_size_at: AtomicU64,
     cache_size_refreshing: AtomicBool,
@@ -218,7 +218,7 @@ impl Default for Metrics {
             cache_xet_bytes: z(),
             cache_store_blobs: z(),
             cache_store_bytes: z(),
-            cache_size_gen: z(),
+            cache_size_gen: std::sync::Mutex::new(0),
             cache_size_at: z(),
             cache_size_refreshing: AtomicBool::new(false),
             started: Instant::now(),
@@ -318,7 +318,13 @@ impl Metrics {
 
     /// Make the next scrape recompute the cache-size gauges (e.g. after an eviction pass).
     pub fn invalidate_cache_size(&self) {
-        self.cache_size_gen.fetch_add(1, Ordering::AcqRel);
+        // Under the lock, so a scan that already passed its generation check can't publish
+        // a fresh timestamp after this (see `refresh_cache_size`).
+        let mut gen = self
+            .cache_size_gen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *gen += 1;
         self.cache_size_at.store(0, Ordering::Release);
     }
 
@@ -534,13 +540,18 @@ pub async fn refresh_cache_size(state: &SharedState) {
     let state = state.clone();
     let task = tokio::spawn(async move {
         let m = &state.metrics;
-        let gen = m.cache_size_gen.load(Ordering::Acquire);
+        let gen = *m.cache_size_gen.lock().unwrap_or_else(|e| e.into_inner());
         let b = state.store.blob_stats_split().await;
         let (ranges, xet_bytes, _) = crate::xet::stats(state.store.root()).await;
         // An eviction pass during the scan made it out of date: stay stale, rescan next time.
-        if m.cache_size_gen.load(Ordering::Acquire) == gen {
-            m.set_store_size(b.stores.0, b.stores.1);
-            m.publish_cache_size(b.shared.0, b.shared.1, ranges, xet_bytes);
+        // Check and publish under the lock invalidation takes. Only scrapes and eviction
+        // passes take it, never requests.
+        {
+            let current = m.cache_size_gen.lock().unwrap_or_else(|e| e.into_inner());
+            if *current == gen {
+                m.set_store_size(b.stores.0, b.stores.1);
+                m.publish_cache_size(b.shared.0, b.shared.1, ranges, xet_bytes);
+            }
         }
         state
             .metrics
@@ -659,6 +670,6 @@ mod tests {
         assert!(!m.cache_size_is_stale());
         m.invalidate_cache_size();
         assert!(m.cache_size_is_stale());
-        assert_eq!(m.cache_size_gen.load(Ordering::Relaxed), 1);
+        assert_eq!(*m.cache_size_gen.lock().unwrap(), 1);
     }
 }
