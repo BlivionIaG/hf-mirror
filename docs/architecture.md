@@ -25,7 +25,7 @@ flowchart LR
 
 | File | Responsibility |
 |---|---|
-| `src/main.rs` | CLI, env and config-file merge, server startup |
+| `src/main.rs` | CLI, env and config-file merge, server startup: header/idle timeouts, graceful shutdown on SIGTERM / Ctrl-C |
 | `src/config.rs` | `Config` with defaults; TOML parsing |
 | `src/hub.rs` | Parsing and validating Hub URLs (`/{repo}/resolve/{rev}/{file}`, `/api/{type}s/{repo}`), building upstream URLs |
 | `src/server.rs` | HTTP handlers: resolve metadata, serve files, background downloads, `/api` proxy and cache, error format |
@@ -36,6 +36,7 @@ flowchart LR
 | `src/mcp.rs` | MCP endpoint (`/mcp`) exposing the admin operations as tools |
 | `src/usage.rs` | Disk usage: filesystem free space, cache vs limit, size per repo and per project |
 | `src/evict.rs` | Cache size limit: LRU eviction of unpinned blobs and XET chunk ranges |
+| `src/localtime.rs` | Local calendar time (date + minute) for project schedules, via the C library's `localtime_r` |
 | `src/projects.rs` | Replication projects: definitions, quota, daily schedule, bandwidth limit, sync runs and pins |
 | `src/xet.rs` | XET chunk cache: token route, CAS endpoints (reconstructions, xorb ranges), sealed tokens, chunk parsing, XET hashing and verification |
 
@@ -137,6 +138,8 @@ sequenceDiagram
 ### 3. `/api/*`
 
 Proxied to upstream, with the request body streamed and no redirect following. A successful JSON `GET` up to 32 MiB is saved to `meta/api/`. When upstream answers 5xx or 429, can't be reached, or `--offline` is set, the saved copy is served with `X-Mirror-Cache: stale`. This is what lets `snapshot_download` work offline: it calls `/api/models/{repo}/revision/{rev}` and `/tree/…` before downloading files.
+
+Every distinct URL (query string included) is its own entry, so `meta/api/` is bounded: entries older than 30 days, then the oldest entries past 1 GiB, are deleted. Each node prunes hourly and after writing 64 MiB of new entries.
 
 Other paths return 404. The mirror doesn't proxy the Hub website.
 
@@ -246,7 +249,7 @@ How the nodes coordinate:
 - Readers on other nodes follow the owner's `.part` through the shared filesystem. If the owner's lease expires mid-stream, they return an error, and the client's retry picks up the new owner.
 - Metadata and API cache files are written with temp files and `rename`, so concurrent writers just last-write-win with identical content.
 
-What the shared filesystem must provide: atomic `rename` within a directory, `O_EXCL` create, and mtime updates. NFSv3/v4, CephFS, and any local filesystem do. Object storage mounted through FUSE (s3fs) generally doesn't. Use NFS or JuiceFS in front of it.
+What the shared filesystem must provide: atomic `rename` within a directory, `O_EXCL` create, and mtime updates. NFSv3/v4, CephFS, and any local filesystem do. Object storage mounted through FUSE (s3fs) generally doesn't. Hard links are needed once, to create `xet/secret` so that nodes starting together agree on one key. Use NFS or JuiceFS in front of it.
 
 The worst case is a race at the exact moment a stale lock is taken over. Two nodes could then write the same `.part` together, the checksum would fail, and the download would be retried. Correctness never depends on the lock, only efficiency.
 

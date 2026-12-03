@@ -21,11 +21,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::localtime::{Date, DateTime};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::{info, warn};
@@ -225,12 +225,10 @@ impl Schedule {
     }
 
     /// If `now` is inside a window: (the day that window opened, when it closes).
-    pub fn window(&self, now: NaiveDateTime) -> Option<(NaiveDate, Option<NaiveDateTime>)> {
-        let t = now.time().num_seconds_from_midnight() / 60;
-        let today = now.date();
-        let at = |d: NaiveDate, m: u32| {
-            d.and_time(NaiveTime::from_hms_opt(m / 60, m % 60, 0).unwrap_or_default())
-        };
+    pub fn window(&self, now: DateTime) -> Option<(Date, Option<DateTime>)> {
+        let t = now.minute;
+        let today = now.date;
+        let at = |d: Date, m: u32| d.at(m);
         match self.end {
             None => (t >= self.start).then_some((today, None)),
             Some(end) if self.start < end => {
@@ -238,10 +236,10 @@ impl Schedule {
             }
             Some(end) => {
                 if t >= self.start {
-                    let tomorrow = today.succ_opt()?;
+                    let tomorrow = today.succ();
                     Some((today, Some(at(tomorrow, end))))
                 } else if t < end {
-                    Some((today.pred_opt()?, Some(at(today, end))))
+                    Some((today.pred(), Some(at(today, end))))
                 } else {
                     None
                 }
@@ -662,7 +660,7 @@ async fn start(
     state: &SharedState,
     spec: ProjectSpec,
     trigger: &str,
-    window: Option<(NaiveDate, Option<NaiveDateTime>)>,
+    window: Option<(Date, Option<DateTime>)>,
 ) -> OpResult {
     if state.config.offline {
         return Err(OpError {
@@ -727,7 +725,7 @@ async fn start(
         node: std::env::var("HOSTNAME").unwrap_or_default(),
         started_at: now(),
         status: "running".into(),
-        deadline: deadline.map(|d| d.format("%Y-%m-%d %H:%M").to_string()),
+        deadline: deadline.map(|d| d.to_string()),
         repos: spec
             .repos
             .iter()
@@ -789,7 +787,7 @@ async fn run_sync(
     state: &SharedState,
     spec: &ProjectSpec,
     run: &Arc<Run>,
-    deadline: Option<NaiveDateTime>,
+    deadline: Option<DateTime>,
     lease: &crate::store::Lease,
 ) {
     let set = |i: usize, f: &dyn Fn(&mut RepoRecord)| f(&mut run.record.lock().unwrap().repos[i]);
@@ -1073,12 +1071,12 @@ pub fn start_scheduler(state: &SharedState) {
         loop {
             tokio::time::sleep(SCHEDULER_TICK).await;
             let Some(state) = weak.upgrade() else { return };
-            tick(&state, chrono::Local::now().naive_local()).await;
+            tick(&state, DateTime::now_local()).await;
         }
     });
 }
 
-async fn tick(state: &SharedState, now: NaiveDateTime) {
+async fn tick(state: &SharedState, now: DateTime) {
     for (spec, _) in state.projects.all().await {
         let Some(schedule) = spec
             .schedule
@@ -1172,8 +1170,8 @@ pub fn routes() -> Router<SharedState> {
 mod tests {
     use super::*;
 
-    fn dt(s: &str) -> NaiveDateTime {
-        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
+    fn dt(s: &str) -> DateTime {
+        DateTime::parse(s).unwrap()
     }
 
     #[test]
@@ -1196,18 +1194,18 @@ mod tests {
         assert_eq!(s.window(dt("2026-12-02 00:59")), None);
         assert_eq!(
             s.window(dt("2026-12-02 01:00")),
-            Some((dt("2026-12-02 00:00").date(), Some(dt("2026-12-02 06:00"))))
+            Some((dt("2026-12-02 00:00").date, Some(dt("2026-12-02 06:00"))))
         );
         assert_eq!(s.window(dt("2026-12-02 06:00")), None);
 
         let night = Schedule::parse("22:30-04:00").unwrap();
         assert_eq!(
             night.window(dt("2026-12-02 23:00")),
-            Some((dt("2026-12-02 00:00").date(), Some(dt("2026-12-03 04:00"))))
+            Some((dt("2026-12-02 00:00").date, Some(dt("2026-12-03 04:00"))))
         );
         assert_eq!(
             night.window(dt("2026-12-03 03:59")),
-            Some((dt("2026-12-02 00:00").date(), Some(dt("2026-12-03 04:00"))))
+            Some((dt("2026-12-02 00:00").date, Some(dt("2026-12-03 04:00"))))
         );
         assert_eq!(night.window(dt("2026-12-03 12:00")), None);
 
@@ -1215,7 +1213,7 @@ mod tests {
         assert_eq!(open.window(dt("2026-12-02 02:00")), None);
         assert_eq!(
             open.window(dt("2026-12-02 15:00")),
-            Some((dt("2026-12-02 00:00").date(), None))
+            Some((dt("2026-12-02 00:00").date, None))
         );
 
         for bad in ["25:00", "1:60", "01:00-01:00", "nightly", "01:000"] {

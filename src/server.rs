@@ -66,6 +66,7 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
     let state = Arc::new(AppState::new(config)?);
     crate::projects::start_scheduler(&state);
     crate::evict::start(&state);
+    start_api_cache_pruning(&state);
     Ok(Router::new()
         .route(
             "/health",
@@ -82,6 +83,22 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
             check_host,
         ))
         .with_state(state))
+}
+
+/// Keep `meta/api/` bounded even when nothing writes to it for a while (old entries expire).
+fn start_api_cache_pruning(state: &SharedState) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let weak = Arc::downgrade(state);
+    tokio::spawn(async move {
+        loop {
+            let Some(state) = weak.upgrade() else { return };
+            state.store.spawn_prune_api();
+            drop(state);
+            tokio::time::sleep(crate::store::API_PRUNE_INTERVAL).await;
+        }
+    });
 }
 
 impl AppState {

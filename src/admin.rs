@@ -497,7 +497,7 @@ pub(crate) struct FetchOptions {
     /// Throttle for the downloads this job starts.
     pub limit: Option<Arc<RateLimit>>,
     /// Don't start new files after this (local time); in-flight files finish.
-    pub deadline: Option<chrono::NaiveDateTime>,
+    pub deadline: Option<crate::localtime::DateTime>,
     /// Also receives each fetched file as soon as it is in the store.
     pub sink: Option<Arc<Mutex<Vec<FetchedFile>>>>,
     /// Shared budget: one permit per file in flight (across every job using it).
@@ -530,7 +530,7 @@ pub(crate) async fn fetch_files(
     let fetched = Mutex::new(Vec::new());
     let past_deadline = || {
         opts.deadline
-            .is_some_and(|d| chrono::Local::now().naive_local() >= d)
+            .is_some_and(|d| crate::localtime::DateTime::now_local() >= d)
     };
     futures_util::stream::iter(files)
         .for_each_concurrent(opts.concurrency.max(1), |(path, size)| {

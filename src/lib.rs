@@ -4,6 +4,7 @@ pub mod config;
 pub mod evict;
 pub mod hosts;
 pub mod hub;
+pub mod localtime;
 pub mod mcp;
 pub mod metrics;
 pub mod projects;

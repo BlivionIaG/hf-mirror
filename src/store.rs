@@ -60,10 +60,23 @@ pub struct FileMeta {
     pub xet_hash: Option<String>,
 }
 
+/// Cached `/api` responses are kept at most this long (only served when upstream is down).
+const API_CACHE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
+/// Upper bound on `meta/api/`: any client can add entries (one per distinct URL), so without
+/// one it could fill the disk. Oldest entries go first.
+pub const API_CACHE_MAX_BYTES: u64 = 1 << 30;
+/// Prune `meta/api/` after this many bytes were written to it by this process...
+const API_PRUNE_AFTER_BYTES: u64 = 64 << 20;
+/// ...and at least this often anyway.
+pub const API_PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
+
 pub struct Store {
     root: PathBuf,
     tmp_prefix: String,
     tmp_counter: AtomicU64,
+    /// Bytes written to `meta/api/` since the last prune.
+    api_written: AtomicU64,
+    api_pruning: Arc<AtomicBool>,
 }
 
 impl Store {
@@ -88,6 +101,8 @@ impl Store {
             root,
             tmp_prefix: format!("{}-{nanos:x}", std::process::id()),
             tmp_counter: AtomicU64::new(0),
+            api_written: AtomicU64::new(0),
+            api_pruning: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -217,6 +232,28 @@ impl Store {
         data.push(b'\n');
         data.extend_from_slice(body);
         self.write_atomic(&self.api_path(key), &data).await;
+        let written = self
+            .api_written
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        if written + data.len() as u64 >= API_PRUNE_AFTER_BYTES {
+            self.spawn_prune_api();
+        }
+    }
+
+    /// Prune `meta/api/` in the background (at most one pass at a time per process).
+    pub fn spawn_prune_api(&self) {
+        if self.api_pruning.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.api_written.store(0, Ordering::Relaxed);
+        let (dir, busy) = (self.root.join("meta/api"), self.api_pruning.clone());
+        tokio::task::spawn_blocking(move || {
+            let removed = prune_api_dir(&dir, API_CACHE_MAX_BYTES, API_CACHE_MAX_AGE);
+            if removed > 0 {
+                tracing::info!("pruned {removed} cached API responses");
+            }
+            busy.store(false, Ordering::Release);
+        });
     }
 
     /// Best-effort atomic write; metadata is a cache, so failures are only logged.
@@ -1113,6 +1150,38 @@ fn eof_error() -> std::io::Error {
     )
 }
 
+/// Delete cached API responses older than `max_age`, then the oldest ones until the
+/// directory holds at most `max_bytes`. Returns how many were removed.
+fn prune_api_dir(dir: &Path, max_bytes: u64, max_age: Duration) -> usize {
+    let now = SystemTime::now();
+    let mut entries: Vec<(SystemTime, u64, PathBuf)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            m.is_file()
+                .then(|| (m.modified().unwrap_or(now), m.len(), e.path()))
+        })
+        .collect();
+    entries.sort_by_key(|(t, _, _)| *t);
+    let mut total: u64 = entries.iter().map(|(_, len, _)| len).sum();
+    let mut removed = 0;
+    for (mtime, len, path) in entries {
+        let too_old = now.duration_since(mtime).unwrap_or_default() > max_age;
+        // Temp files of a write in progress are young; they only go once old.
+        let is_tmp = path.to_string_lossy().contains(".tmp.");
+        if !too_old && (total <= max_bytes || is_tmp) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+            removed += 1;
+        }
+    }
+    removed
+}
+
 // ---- catalog ------------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -1369,6 +1438,30 @@ mod tests {
         // Nothing but the lock is left behind.
         let names: Vec<_> = std::fs::read_dir(dir.path().join("p")).unwrap().collect();
         assert_eq!(names.len(), 1);
+    }
+
+    #[test]
+    fn api_cache_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        for i in 0..10u64 {
+            let p = dir.path().join(format!("{i:064}"));
+            std::fs::write(&p, vec![0u8; 100]).unwrap();
+            let t = old + Duration::from_secs(i);
+            std::fs::File::open(&p).unwrap().set_modified(t).unwrap();
+        }
+        // Over 500 bytes: the 5 oldest go.
+        assert_eq!(
+            prune_api_dir(dir.path(), 500, Duration::from_secs(86400)),
+            5
+        );
+        assert!(!dir.path().join(format!("{:064}", 4)).exists());
+        assert!(dir.path().join(format!("{:064}", 5)).exists());
+        // Everything older than the max age goes, whatever the size.
+        assert_eq!(
+            prune_api_dir(dir.path(), u64::MAX, Duration::from_secs(60)),
+            5
+        );
     }
 
     #[tokio::test]
