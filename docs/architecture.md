@@ -25,7 +25,7 @@ flowchart LR
 
 | File | Responsibility |
 |---|---|
-| `src/main.rs` | CLI, env and config-file merge, server startup: header/idle timeouts, graceful shutdown on SIGTERM / Ctrl-C |
+| `src/main.rs` | CLI, env and config-file merge, server startup (main listener, optional `metrics_listen`): header/idle timeouts, graceful shutdown of both on SIGTERM / Ctrl-C |
 | `src/config.rs` | `Config` with defaults; TOML parsing |
 | `src/hub.rs` | Parsing and validating Hub URLs (`/{repo}/resolve/{rev}/{file}`, `/api/{type}s/{repo}`), building upstream URLs |
 | `src/server.rs` | HTTP handlers: resolve metadata, serve files, background downloads, `/api` proxy and cache, error format |
@@ -33,7 +33,7 @@ flowchart LR
 | `src/access.rs` | Allow/deny rules on repo ids (case-insensitive globs, optional repo-type prefix) |
 | `src/glob.rs` | Anchored glob matching (`*`, and `?` for file paths) for access rules and include filters |
 | `src/hosts.rs` | `Host` header allowlist against DNS rebinding (`allowed_hosts`) |
-| `src/metrics.rs` | Prometheus counters for `/metrics` |
+| `src/metrics.rs` | Prometheus metrics for `/metrics`: atomic counters, gauges and the upstream latency histogram, the `upstream()` helper every upstream request goes through, served-bytes body wrapper |
 | `src/admin.rs` | Admin operations: catalog, repo status, prefetch jobs, stats, search; `/_mirror/*` routes |
 | `src/mcp.rs` | MCP endpoint (`/mcp`) exposing the admin operations as tools |
 | `src/usage.rs` | Disk usage: filesystem free space, cache vs limit, size per repo and per project |
@@ -324,6 +324,15 @@ With `max_cache_size` set, `src/evict.rs` runs a pass every minute on each node.
 - if a request finds the blob gone between `HEAD` and `GET`, `open_blob` just downloads it again. Metadata is never evicted, so offline answers keep working for files that are still on disk.
 
 Pinned bytes count toward the limit but are never removed. If they alone exceed it, the pass logs a warning and reports `over_limit`.
+
+## Metrics
+
+`src/metrics.rs` renders the Prometheus text format (0.0.4) by hand from atomics (`Relaxed`; no locks or allocation on the request path). Labels are small fixed sets (`source`, `kind`, `le`, `version`), never repo names or URLs, so cardinality is constant.
+
+- **Upstream requests** all go through `Metrics::upstream(request)`: Hub `HEAD`s, `/api` proxying, file and XET range downloads (each attempt), XET tokens and reconstructions, admin listings and search. It records time to response headers in a fixed-bucket histogram (redirects followed by the download client are included) and counts connect/timeout/request failures and 4xx/5xx answers. A 4xx is often expected (a missing optional file is a 404), so it is a separate `kind`. Bodies that break off mid-download count as `body`, content failing its checksum or XET chunk parsing as `verify` (seen by `fetch_with_retries` through `Download::integrity_failures`).
+- **Served bytes** are counted by wrapping the response body stream (`count_served`), so they are what was actually sent, not `Content-Length`. `source="upstream"` is a request that started while the object was still downloading (a miss); `"cache"` a complete blob or XET range.
+- **Cache size gauges** need the disk, so they are never computed per scrape: a scrape recomputes them (`blob_stats` + `xet::stats`, in their own task, one at a time) only when they are older than a minute, and every eviction pass stores what its own scan found after deleting. They count complete objects only (`.part` files are not included); XET bytes include each range's `.hashes`/`.verified` siblings, like eviction.
+- **`metrics_listen`** builds a second router (`server::apps`) over the same state with only `/metrics` and `/health`, and the main router then drops `/metrics`. That listener skips the `Host` allowlist: it only serves read-only numbers, with no credentials, CORS or side effects for a DNS-rebinding page to abuse, and Prometheus scrapes by `IP:port` or a discovered name. Keep it on an internal interface or network.
 
 ## Out of scope (by design)
 

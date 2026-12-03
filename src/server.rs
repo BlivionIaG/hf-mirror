@@ -27,7 +27,7 @@ use tracing::{debug, info, warn};
 use crate::access::{AccessControl, Decision};
 use crate::config::Config;
 use crate::hub::{self, is_commit, ApiTarget, RepoType, ResolvePath};
-use crate::metrics::Metrics;
+use crate::metrics::{InFlight, Metrics, Source, UpstreamError};
 use crate::projects::RateLimit;
 use crate::store::{normalize_etag, Download, FileMeta, Store};
 
@@ -68,17 +68,30 @@ pub type SharedState = Arc<AppState>;
 /// A file and the token scope its metadata is looked up with.
 type InflightKey = (ResolvePath, Option<String>);
 
+/// The mirror's HTTP apps, sharing one state.
+pub struct Apps {
+    /// Everything (the public mirror port). Serves `/metrics` too unless `metrics_listen` is set.
+    pub main: Router,
+    /// Only `/metrics` and `/health`, for `metrics_listen` (`None` when it isn't set).
+    pub metrics: Option<Router>,
+}
+
+/// The main app (see `apps`). With `metrics_listen` set it has no `/metrics`.
 pub fn router(config: Config) -> anyhow::Result<Router> {
+    Ok(apps(config)?.main)
+}
+
+pub fn apps(config: Config) -> anyhow::Result<Apps> {
     let state = Arc::new(AppState::new(config)?);
     crate::projects::start_scheduler(&state);
     crate::evict::start(&state);
     start_api_cache_pruning(&state);
-    Ok(Router::new()
-        .route(
-            "/health",
-            get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
-        )
-        .route("/metrics", get(metrics))
+    let separate_metrics = state.config.metrics_listen.is_some();
+    let mut main = Router::new().route("/health", get(health));
+    if !separate_metrics {
+        main = main.route("/metrics", get(metrics));
+    }
+    let main = main
         .merge(crate::admin::routes())
         .merge(crate::projects::routes())
         .merge(crate::mcp::routes())
@@ -88,7 +101,21 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
             state.clone(),
             check_host,
         ))
-        .with_state(state))
+        .with_state(state.clone());
+    // No `Host` check here: this listener only serves read-only counters, has no CORS or
+    // credentials a rebinding page could exploit, and Prometheus scrapes it by `IP:port`
+    // or by whatever name service discovery gives it.
+    let metrics = separate_metrics.then(|| {
+        Router::new()
+            .route("/health", get(health))
+            .route("/metrics", get(metrics))
+            .with_state(state)
+    });
+    Ok(Apps { main, metrics })
+}
+
+async fn health() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({"status": "ok"}))
 }
 
 /// Keep `meta/api/` bounded even when nothing writes to it for a while (old entries expire).
@@ -215,9 +242,14 @@ async fn check_host(
 }
 
 async fn metrics(State(state): State<SharedState>) -> impl IntoResponse {
+    crate::metrics::refresh_cache_size(&state).await;
+    let max = state.config.max_cache_size.map(|m| m.0);
     (
-        [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-        state.metrics.render(),
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        state.metrics.render(max),
     )
 }
 
@@ -329,11 +361,13 @@ async fn resolve(
             return error(StatusCode::BAD_GATEWAY, "CacheError", &e.to_string());
         }
     };
-    Metrics::inc(if reader.is_complete() {
-        &state.metrics.cache_hits
+    let source = if reader.is_complete() {
+        Metrics::inc(&state.metrics.cache_hits);
+        Source::Cache
     } else {
-        &state.metrics.cache_misses
-    });
+        Metrics::inc(&state.metrics.cache_misses);
+        Source::Upstream
+    };
 
     let (start, end) = range.unwrap_or((0, meta.size.unwrap_or(u64::MAX)));
     let end = (end != u64::MAX).then_some(end);
@@ -349,7 +383,9 @@ async fn resolve(
     }
     match reader.stream(start, end).await {
         Ok(stream) => builder
-            .body(Body::from_stream(stream))
+            .body(Body::from_stream(crate::metrics::count_served(
+                &state, source, stream,
+            )))
             .unwrap_or_else(internal),
         Err(e) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -447,7 +483,7 @@ async fn file_meta(
     if let Some(auth) = state.upstream_auth(headers, true) {
         req = req.header(header::AUTHORIZATION, auth);
     }
-    let resp = match req.send().await {
+    let resp = match state.metrics.upstream(req).await {
         Ok(resp) => resp,
         Err(e) => {
             warn!("upstream unreachable for {url}: {e}");
@@ -618,6 +654,7 @@ async fn download(
     let Ok(_slot) = state.download_slots.acquire().await else {
         return;
     };
+    let _in_flight = InFlight::new(&state.metrics.downloads_in_flight);
     let url = rp.upstream_url(&state.config.upstream, &dl.meta.commit);
     let started = Instant::now();
     let what = format!("{}/{}", rp.repo, rp.file);
@@ -652,6 +689,7 @@ pub(crate) async fn fetch_with_retries(
     request: impl Fn(u64) -> reqwest::RequestBuilder,
 ) -> bool {
     let size = dl.meta.size;
+    let mut verify_failures = dl.integrity_failures();
     for attempt in 1..=DOWNLOAD_ATTEMPTS {
         let mut offset = dl.existing_len().await.unwrap_or(0);
         if size.is_some_and(|s| offset > s) {
@@ -665,7 +703,7 @@ pub(crate) async fn fetch_with_retries(
             )
             .await
         } else {
-            match request(offset).send().await {
+            match state.metrics.upstream(request(offset)).await {
                 Ok(resp) if resp.status() == StatusCode::PARTIAL_CONTENT => {
                     dl.write_from(offset, counted(state, resp, limit)).await
                 }
@@ -683,6 +721,11 @@ pub(crate) async fn fetch_with_retries(
                 Err(e) => Err(format!("request failed: {e}")),
             }
         };
+        let failures = dl.integrity_failures();
+        if failures > verify_failures {
+            verify_failures = failures;
+            state.metrics.upstream_error(UpstreamError::Verify);
+        }
         match outcome {
             Ok(true) => {
                 Metrics::inc(&state.metrics.downloads_completed);
@@ -705,13 +748,17 @@ pub(crate) fn counted(
 ) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>>
 {
     let state = state.clone();
-    let stream = resp.bytes_stream().inspect(move |chunk| {
-        if let Ok(c) = chunk {
+    let stream = resp.bytes_stream().inspect(move |chunk| match chunk {
+        Ok(c) => {
             state
                 .metrics
                 .upstream_bytes
                 .fetch_add(c.len() as u64, Ordering::Relaxed);
         }
+        Err(e) => state.metrics.upstream_error(match UpstreamError::of(e) {
+            UpstreamError::Timeout => UpstreamError::Timeout,
+            _ => UpstreamError::Body,
+        }),
     });
     match limit.clone() {
         None => Box::pin(stream),
@@ -834,7 +881,7 @@ async fn api(state: SharedState, req: Request) -> Response {
         upstream = upstream.body(reqwest::Body::wrap_stream(body.into_data_stream()));
     }
 
-    let resp = match upstream.send().await {
+    let resp = match state.metrics.upstream(upstream).await {
         Ok(resp) => resp,
         Err(e) => {
             warn!("upstream unreachable for {url}: {e}");

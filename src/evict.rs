@@ -188,6 +188,15 @@ pub async fn run(state: &SharedState) -> OpResult {
         }
     }
 
+    // What the cache holds (complete objects), kept up to date below for the metrics gauges.
+    let (mut n_blobs, mut blob_bytes, mut n_ranges, mut range_bytes) = (0u64, 0u64, 0u64, 0u64);
+    for b in &blobs {
+        match b.etag {
+            Some(_) => (n_blobs, blob_bytes) = (n_blobs + 1, blob_bytes + b.size),
+            None => (n_ranges, range_bytes) = (n_ranges + 1, range_bytes + b.size),
+        }
+    }
+
     let pinned = state.projects.pinned().await;
     let is_pinned = |e: &Entry| e.etag.as_ref().is_some_and(|t| pinned.contains_key(t));
     for b in &blobs {
@@ -227,6 +236,16 @@ pub async fn run(state: &SharedState) -> OpResult {
             };
             match removed {
                 Ok(()) => {
+                    match b.etag {
+                        Some(_) => {
+                            n_blobs -= 1;
+                            blob_bytes -= b.size;
+                        }
+                        None => {
+                            n_ranges -= 1;
+                            range_bytes -= b.size;
+                        }
+                    }
                     used = used.saturating_sub(b.size);
                     freed += b.size;
                     evicted += 1;
@@ -254,6 +273,9 @@ pub async fn run(state: &SharedState) -> OpResult {
             );
         }
     }
+    state
+        .metrics
+        .set_cache_size(n_blobs, blob_bytes, n_ranges, range_bytes);
     Ok(json!({
         "enabled": true,
         "max_cache_size": max,

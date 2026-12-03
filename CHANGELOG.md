@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- More Prometheus metrics at `/metrics`: bytes sent to clients by source (`hfmirror_served_bytes_total{source="cache"|"upstream"}`, XET ranges included), upstream errors by kind (`hfmirror_upstream_errors_total{kind=...}`: connect, timeout, request, body, status_4xx, status_5xx, verify), an upstream time-to-headers histogram (`hfmirror_upstream_request_duration_seconds`), in-flight downloads and XET range fetches, cache size gauges (`hfmirror_cache_blobs`, `_blob_bytes`, `_xet_ranges`, `_xet_bytes`, refreshed at most every minute or after an eviction pass), `hfmirror_max_cache_size_bytes`, `hfmirror_build_info` and `hfmirror_process_start_time_seconds`. Existing metric names are unchanged.
+- `metrics_listen` (`--metrics-listen`, `HF_MIRROR_METRICS_LISTEN`): serve `/metrics` and `/health` on a separate address, without the `Host` check, and stop serving `/metrics` on the main port. Unset, `/metrics` stays on the main port as before. Graceful shutdown covers both listeners.
+- `GET /_mirror/stats` counters include bytes served by source and in-flight downloads.
+
 ## 0.3.0
 
 Upgrading from 0.2.0 needs no config change. The cache directory format is unchanged.

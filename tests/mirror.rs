@@ -1635,3 +1635,192 @@ async fn disk_usage_reports_free_space_and_size_per_repo() {
     assert_eq!(v["repos"].as_array().unwrap().len(), 0, "{resp}");
     assert_eq!(v["cache"]["blobs"], 3);
 }
+
+/// Scrape `/metrics` at `url` and return the value of every sample, keyed by name+labels.
+async fn scrape(url: String) -> std::collections::HashMap<String, f64> {
+    let resp = client().get(url).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/plain; version=0.0.4"));
+    resp.text()
+        .await
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| {
+            let (k, v) = l.rsplit_once(' ').unwrap();
+            (k.to_string(), v.parse().unwrap())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn metrics_count_hits_misses_bytes_and_latency() {
+    let hub = fake_hub(300_000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |c| c.xet = false).await;
+    let url = format!("{base}/org/model/resolve/main/weights.bin");
+
+    let m0 = scrape(format!("{base}/metrics")).await;
+    assert_eq!(m0["hfmirror_cache_hits_total"], 0.0);
+    assert_eq!(m0["hfmirror_cache_blobs"], 0.0);
+    assert_eq!(m0["hfmirror_upstream_request_duration_seconds_count"], 0.0);
+    assert!(m0.contains_key(&format!(
+        "hfmirror_build_info{{version=\"{}\"}}",
+        env!("CARGO_PKG_VERSION")
+    )));
+    assert!(!m0.contains_key("hfmirror_max_cache_size_bytes"));
+
+    // Miss: downloaded while served.
+    let body = client()
+        .get(&url)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(body.len(), 300_000);
+    // Hit: from the cache, and a range of it.
+    let body = client()
+        .get(&url)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(body.len(), 300_000);
+    let part = client()
+        .get(&url)
+        .header(header::RANGE, "bytes=0-99")
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(part.len(), 100);
+    // A 404 upstream is counted as a 4xx error.
+    let missing = client()
+        .get(format!("{base}/org/model/resolve/main/missing.bin"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+
+    let m = scrape(format!("{base}/metrics")).await;
+    assert_eq!(m["hfmirror_cache_misses_total"], 1.0);
+    assert_eq!(m["hfmirror_cache_hits_total"], 2.0);
+    assert_eq!(m["hfmirror_upstream_bytes_total"], 300_000.0);
+    assert_eq!(
+        m["hfmirror_served_bytes_total{source=\"upstream\"}"],
+        300_000.0
+    );
+    assert_eq!(
+        m["hfmirror_served_bytes_total{source=\"cache\"}"],
+        300_100.0
+    );
+    assert_eq!(
+        m["hfmirror_upstream_errors_total{kind=\"status_4xx\"}"],
+        1.0
+    );
+    assert_eq!(m["hfmirror_upstream_errors_total{kind=\"connect\"}"], 0.0);
+    // 4 metadata HEADs + 1 file GET, each timed once.
+    let count = m["hfmirror_upstream_request_duration_seconds_count"];
+    assert_eq!(count, 5.0);
+    assert_eq!(
+        m["hfmirror_upstream_request_duration_seconds_bucket{le=\"+Inf\"}"],
+        count
+    );
+    assert!(m["hfmirror_upstream_request_duration_seconds_sum"] > 0.0);
+    // Cache-size gauges are not rescanned on every scrape...
+    assert_eq!(m["hfmirror_cache_blobs"], 0.0);
+
+    // ...but a fresh process sharing the cache sees the blob on its first scrape.
+    let other = mirror(&hub, dir.path(), |c| {
+        c.xet = false;
+        c.max_cache_size = Some(hf_mirror::projects::ByteSize(1 << 30));
+    })
+    .await;
+    let m = scrape(format!("{other}/metrics")).await;
+    assert_eq!(m["hfmirror_cache_blobs"], 1.0);
+    assert_eq!(m["hfmirror_cache_blob_bytes"], 300_000.0);
+    assert_eq!(m["hfmirror_max_cache_size_bytes"], (1u64 << 30) as f64);
+
+    // The download task has let go of its in-flight slot.
+    for _ in 0..100 {
+        let m = scrape(format!("{base}/metrics")).await;
+        if m["hfmirror_downloads_in_flight"] == 0.0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("download still counted in flight");
+}
+
+#[tokio::test]
+async fn metrics_listen_moves_metrics_off_the_main_port() {
+    let hub = fake_hub(1000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        cache_dir: dir.path().to_path_buf(),
+        upstream: format!("http://{}", hub.addr.lock().unwrap().unwrap()),
+        metrics_listen: Some("127.0.0.1:0".parse().unwrap()),
+        xet: false,
+        ..Default::default()
+    };
+    let apps = hf_mirror::server::apps(config).unwrap();
+    let main = format!("http://{}", spawn(apps.main).await);
+    let metrics = format!("http://{}", spawn(apps.metrics.unwrap()).await);
+
+    // Gone from the public port.
+    let resp = client()
+        .get(format!("{main}/metrics"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    // Served on the metrics port, whatever the Host (Prometheus scrapes by IP:port), and
+    // sharing state with the main app.
+    client()
+        .get(format!("{main}/org/model/resolve/main/weights.bin"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let resp = client()
+        .get(format!("{metrics}/metrics"))
+        .header(header::HOST, "attacker.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let m = scrape(format!("{metrics}/metrics")).await;
+    assert_eq!(m["hfmirror_cache_misses_total"], 1.0);
+    let resp = client()
+        .get(format!("{metrics}/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    // Nothing else is reachable there.
+    let resp = client()
+        .get(format!("{metrics}/org/model/resolve/main/weights.bin"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    // The main port still checks Host.
+    let resp = client()
+        .get(format!("{main}/health"))
+        .header(header::HOST, "attacker.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 421);
+}

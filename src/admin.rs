@@ -201,7 +201,7 @@ pub(crate) async fn upstream_listing(
         if let Some(auth) = state.upstream_auth(&HeaderMap::new(), true) {
             req = req.header(header::AUTHORIZATION, auth);
         }
-        req.send()
+        state.metrics.upstream(req)
     };
     let upstream_err =
         |e: reqwest::Error| OpError::new(StatusCode::BAD_GATEWAY, format!("upstream: {e}"));
@@ -646,6 +646,9 @@ pub async fn stats(state: &SharedState) -> OpResult {
             "downloads_completed": load(&m.downloads_completed),
             "downloads_failed": load(&m.downloads_failed),
             "upstream_bytes": load(&m.upstream_bytes),
+            "served_cache_bytes": load(&m.served_cache_bytes),
+            "served_upstream_bytes": load(&m.served_upstream_bytes),
+            "downloads_in_flight": load(&m.downloads_in_flight),
             "offline_fallbacks": load(&m.offline_fallbacks),
             "access_denied": load(&m.access_denied),
             "evicted_blobs": load(&m.evicted_blobs),
@@ -672,15 +675,14 @@ pub async fn search(state: &SharedState, query: &str, t: RepoType, limit: u64) -
     }
     let limit = limit.clamp(1, 50);
     let url = format!("{}/api/{}", state.config.upstream, t.plural());
+    let req = state.api_client.get(url).query(&[
+        ("search", query),
+        ("limit", &(limit * 2).to_string()),
+        ("sort", "downloads"),
+    ]);
     let resp = state
-        .api_client
-        .get(url)
-        .query(&[
-            ("search", query),
-            ("limit", &(limit * 2).to_string()),
-            ("sort", "downloads"),
-        ])
-        .send()
+        .metrics
+        .upstream(req)
         .await
         .map_err(|e| OpError::new(StatusCode::BAD_GATEWAY, format!("upstream: {e}")))?;
     if !resp.status().is_success() {

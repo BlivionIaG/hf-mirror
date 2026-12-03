@@ -125,20 +125,69 @@ openssl rand -hex 24      # put it in HF_MIRROR_ADMIN_TOKEN
 
 ## 6. Monitoring
 
-`GET /metrics` exposes Prometheus counters:
+`GET /metrics` exposes Prometheus metrics (text format 0.0.4). Counters are per process: they restart from 0 when the mirror restarts, and with several nodes each node reports its own (sum them in queries).
 
-| Metric | Meaning |
-|---|---|
-| `hfmirror_cache_hits_total` | File requests served from a complete blob |
-| `hfmirror_cache_misses_total` | File requests that needed (or joined) a download |
-| `hfmirror_downloads_completed_total` / `_failed_total` | Upstream downloads verified and stored / given up |
-| `hfmirror_upstream_bytes_total` | Bytes pulled from Hugging Face (your cap) |
-| `hfmirror_offline_fallbacks_total` | Answers served from cache because upstream was down |
-| `hfmirror_access_denied_total` | Requests blocked by allow/deny lists |
-| `hfmirror_evicted_blobs_total` / `_bytes_total` | Files and XET chunk ranges, and bytes, removed to stay under `max_cache_size` |
-| `hfmirror_xet_reconstructions_total` | XET file reconstructions served to `hf_xet` clients |
-| `hfmirror_xet_range_hits_total` / `_misses_total` | XET chunk ranges served from cache / fetched upstream |
-| `hfmirror_xet_files_verified_total` / `hfmirror_xet_verify_failures_total` | Whole files checked against their XET hash / that failed (should stay 0) |
+| Metric | Type | Meaning |
+|---|---|---|
+| `hfmirror_cache_hits_total` | counter | File requests served from a complete blob |
+| `hfmirror_cache_misses_total` | counter | File requests that needed (or joined) a download |
+| `hfmirror_served_bytes_total{source="cache"\|"upstream"}` | counter | Bytes actually sent to clients (files and XET ranges): from a complete cached object, or streamed while it downloads |
+| `hfmirror_upstream_bytes_total` | counter | Bytes pulled from Hugging Face, files and XET ranges (your cap) |
+| `hfmirror_downloads_completed_total` / `_failed_total` | counter | Upstream downloads verified and stored / given up |
+| `hfmirror_upstream_errors_total{kind=...}` | counter | Failed upstream requests: `connect`, `timeout`, `request` (other failures before a response), `body` (download cut off), `status_4xx`, `status_5xx`, `verify` (checksum or XET chunk check failed). 4xx includes ordinary not-found answers for optional files |
+| `hfmirror_upstream_request_duration_seconds` | histogram | Upstream time to response headers (metadata, API, downloads, XET); buckets 0.05 s to 30 s |
+| `hfmirror_downloads_in_flight` | gauge | File downloads from upstream running on this node |
+| `hfmirror_xet_range_fetches_in_flight` | gauge | XET xorb range downloads running on this node |
+| `hfmirror_cache_blobs` / `hfmirror_cache_blob_bytes` | gauge | Complete files in the cache and their size |
+| `hfmirror_cache_xet_ranges` / `hfmirror_cache_xet_bytes` | gauge | Cached XET ranges and their size (with their indexes) |
+| `hfmirror_max_cache_size_bytes` | gauge | `max_cache_size`, only when set |
+| `hfmirror_offline_fallbacks_total` | counter | Answers served from cache because upstream was down |
+| `hfmirror_access_denied_total` | counter | Requests blocked by allow/deny lists |
+| `hfmirror_evicted_blobs_total` / `_bytes_total` | counter | Files and XET chunk ranges, and bytes, removed to stay under `max_cache_size` |
+| `hfmirror_xet_reconstructions_total` | counter | XET file reconstructions served to `hf_xet` clients |
+| `hfmirror_xet_range_hits_total` / `_misses_total` | counter | XET chunk ranges served from cache / fetched upstream |
+| `hfmirror_xet_files_verified_total` / `hfmirror_xet_verify_failures_total` | counter | Whole files checked against their XET hash / that failed (should stay 0) |
+| `hfmirror_build_info{version="..."}` | gauge | Always 1 |
+| `hfmirror_process_start_time_seconds` | gauge | Process start, Unix time |
+
+The cache size gauges read the disk, so they are not recomputed on every scrape: at most once a minute, and after each eviction pass. Partial downloads are not included. `GET /_mirror/usage` has the exact, per-repo picture.
+
+**Separate metrics port.** By default `/metrics` is on the mirror port, so anyone who can download through the mirror can read it. Set `metrics_listen = "0.0.0.0:9101"` (`HF_MIRROR_METRICS_LISTEN`, `--metrics-listen`) to serve `/metrics` and `/health` on their own port and drop `/metrics` from the main one. That listener has no `Host` check (Prometheus scrapes by `IP:port`, and it only serves read-only numbers), so publish it only to your monitoring network: in Docker, don't map it on the host, or bind it to an internal address (`"10.0.0.2:9101:9101"`).
+
+Scrape config:
+
+```yaml
+scrape_configs:
+  - job_name: hf-mirror
+    scrape_interval: 30s
+    static_configs:
+      - targets: ["mirror.lan:9101"]   # or mirror.lan:8080 without metrics_listen
+```
+
+In Kubernetes, uncomment the `metrics` port and the `prometheus.io/*` annotations in `deploy/k8s/deployment.yaml` (for annotation-based discovery), or point a `PodMonitor` at the `metrics` port.
+
+Useful queries:
+
+```promql
+# Cache hit ratio (whole files), last hour
+sum(rate(hfmirror_cache_hits_total[1h]))
+  / (sum(rate(hfmirror_cache_hits_total[1h])) + sum(rate(hfmirror_cache_misses_total[1h])))
+
+# Bandwidth saved: share of bytes served that didn't come from upstream
+sum(rate(hfmirror_served_bytes_total{source="cache"}[1h]))
+  / sum(rate(hfmirror_served_bytes_total[1h]))
+
+# Upstream p95 time to headers
+histogram_quantile(0.95, sum by (le) (rate(hfmirror_upstream_request_duration_seconds_bucket[5m])))
+
+# Upstream failures per second (ignoring 4xx, mostly normal not-found answers)
+sum by (kind) (rate(hfmirror_upstream_errors_total{kind!="status_4xx"}[5m]))
+
+# Cache fill against the limit
+(hfmirror_cache_blob_bytes + hfmirror_cache_xet_bytes) / hfmirror_max_cache_size_bytes
+```
+
+Alert ideas: `hfmirror_xet_verify_failures_total` or `hfmirror_upstream_errors_total{kind="verify"}` increasing, a high `status_5xx`/`connect`/`timeout` rate (Hugging Face unreachable, clients served from cache only), cache fill above 1 (pinned data alone exceeds the limit).
 
 Logs go to stdout. Use `RUST_LOG=hf_mirror=debug` for per-request detail. `RUST_LOG` takes a level or comma-separated `target=level` pairs (`hf_mirror=debug,reqwest=info`); an invalid value falls back to `hf_mirror=info`.
 

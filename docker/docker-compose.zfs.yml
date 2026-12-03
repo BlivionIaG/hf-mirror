@@ -20,6 +20,9 @@ services:
     user: "10001:10001"
     ports:
       - "8080:8080"
+      # Prometheus metrics on their own port (with HF_MIRROR_METRICS_LISTEN below);
+      # no Host check there, so bind it to an internal address only.
+      # - "127.0.0.1:9101:9101"
     volumes:
       - cache:/var/lib/hf-mirror
       # Optional: allow/deny lists and other settings.
@@ -32,6 +35,7 @@ services:
       # - HF_MIRROR_ADMIN_TOKEN=change-me-to-a-long-random-string   # enables /_mirror and /mcp
       # - HF_MIRROR_XET=false   # disable chunk-level XET cache (serve whole files over HTTP)
       # - HF_MIRROR_PUBLIC_URL=https://hf.example.com   # required for XET URLs behind a TLS proxy
+      # - HF_MIRROR_METRICS_LISTEN=0.0.0.0:9101   # /metrics off the main port, on 9101
       # Leave ~10% of the dataset quota free (eviction trims down to 90% of this):
       # - HF_MIRROR_MAX_CACHE_SIZE=1800GB
     # Hardening: the mirror writes only to its cache volume and needs no

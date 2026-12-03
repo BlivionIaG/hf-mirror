@@ -45,6 +45,7 @@ Everything works without a config file. Settings come from flags, environment va
 | Flag | Env | Default | |
 |---|---|---|---|
 | `--listen` | `HF_MIRROR_LISTEN` | `0.0.0.0:8080` | |
+| `--metrics-listen` | `HF_MIRROR_METRICS_LISTEN` | none | Separate address (e.g. `0.0.0.0:9101`) for `/metrics` and `/health`; `/metrics` then leaves the main port |
 | `--cache-dir` | `HF_MIRROR_CACHE_DIR` | `/var/lib/hf-mirror` | Any local or shared filesystem |
 | `--upstream` | `HF_MIRROR_UPSTREAM` | `https://huggingface.co` | |
 | `--hf-token` | `HF_TOKEN` | none | Used for gated/private repos when the client sends no token |
@@ -181,7 +182,7 @@ Each node is stateless. Mount the same `cache_dir` on all of them (NFS, CephFS, 
 | `GET /api/{type}s/{repo}/xet-read-token/{rev}` | XET token for `hf_xet`, pointing it at the mirror (with `xet = true`) |
 | `GET /_xet/v{1,2}/reconstructions/{hash}`, `GET /_xet/fetch/…` | The mirror's XET CAS endpoints (with `xet = true`) |
 | `GET /health` | Liveness |
-| `GET /metrics` | Prometheus counters: cache hits/misses, downloads, upstream bytes, offline fallbacks |
+| `GET /metrics` | Prometheus metrics: hits/misses, bytes served and fetched, cache size, upstream errors and latency, in-flight downloads ([details](docs/deployment.md#6-monitoring)). On `metrics_listen` instead when it is set |
 | `/_mirror/*` | Admin API (prefetch, catalog, stats, search), needs the admin token |
 | `POST /mcp` | MCP endpoint, needs the admin token |
 

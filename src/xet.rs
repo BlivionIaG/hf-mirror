@@ -60,7 +60,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::hub::RepoType;
-use crate::metrics::Metrics;
+use crate::metrics::{InFlight, Metrics, Source};
 use crate::server::{error, hv, SharedState};
 use crate::store::{sibling, Check, Download, FileMeta};
 
@@ -753,7 +753,7 @@ pub async fn token(
         if let Some(auth) = state.upstream_auth(&headers, true) {
             req = req.header(header::AUTHORIZATION, auth);
         }
-        match req.send().await {
+        match state.metrics.upstream(req).await {
             Ok(resp) if resp.status().is_success() => {
                 let h = resp.headers().clone();
                 let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -1105,7 +1105,7 @@ async fn upstream_recon(
     if let Some((a, b)) = range {
         req = req.header(header::RANGE, format!("bytes={a}-{}", b - 1));
     }
-    let resp = match req.send().await {
+    let resp = match state.metrics.upstream(req).await {
         Ok(resp) => resp,
         Err(e) => {
             warn!("xet CAS unreachable for {file}: {e}");
@@ -1279,7 +1279,7 @@ async fn fetch(
             if streams.len() == pieces.len() {
                 Metrics::inc(&state.metrics.xet_range_hits);
                 let body = futures_util::stream::iter(streams).flatten();
-                return range_response(Ok(body), &bytes);
+                return range_response(&state, Source::Cache, Ok(body), &bytes);
             }
         } else {
             warn!("cached ranges of xorb {xorb} disagree with upstream sizes for chunks {range}");
@@ -1324,15 +1324,19 @@ async fn fetch(
             return error(StatusCode::BAD_GATEWAY, "CacheError", &e.to_string());
         }
     };
-    Metrics::inc(if reader.is_complete() {
-        &state.metrics.xet_range_hits
+    let source = if reader.is_complete() {
+        Metrics::inc(&state.metrics.xet_range_hits);
+        Source::Cache
     } else {
-        &state.metrics.xet_range_misses
-    });
-    range_response(reader.stream(0, Some(len)).await, &bytes)
+        Metrics::inc(&state.metrics.xet_range_misses);
+        Source::Upstream
+    };
+    range_response(&state, source, reader.stream(0, Some(len)).await, &bytes)
 }
 
 fn range_response(
+    state: &SharedState,
+    source: Source,
     stream: std::io::Result<
         impl futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static,
     >,
@@ -1347,7 +1351,9 @@ fn range_response(
                 header::CONTENT_RANGE,
                 format!("bytes {}-{}/*", bytes.start, bytes.end),
             )
-            .body(Body::from_stream(stream))
+            .body(Body::from_stream(crate::metrics::count_served(
+                state, source, stream,
+            )))
             .unwrap_or_else(|e| {
                 error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1374,6 +1380,7 @@ async fn download_range(
     let Ok(_slot) = state.download_slots.acquire().await else {
         return;
     };
+    let _in_flight = InFlight::new(&state.metrics.xet_range_fetches_in_flight);
     let what = dl.meta.file.clone();
     // Always a `Range` request: the object is a slice of the xorb. URLs signed for one range
     // may ignore it and answer 200 with exactly that range.

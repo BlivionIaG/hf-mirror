@@ -413,6 +413,7 @@ impl Store {
                         _guard: guard,
                         progress,
                         local: self.local.clone(),
+                        integrity_failures: 0,
                     }));
                     return Ok(BlobReader {
                         file: reader_file,
@@ -660,6 +661,8 @@ pub struct Download {
     /// Wakes local readers (see `LocalWrites`).
     progress: Arc<watch::Sender<u64>>,
     local: Arc<LocalWrites>,
+    /// Times the downloaded content failed verification (for metrics).
+    integrity_failures: u32,
 }
 
 impl Drop for Download {
@@ -812,6 +815,7 @@ impl Download {
     /// Throw away the bad data: unlink the part file (readers still holding the old one notice
     /// it never gets published) and start a fresh, empty one for the next attempt.
     async fn fail_integrity(&mut self, msg: String) -> String {
+        self.integrity_failures += 1;
         let _ = tokio::fs::remove_file(&self.part).await;
         match tokio::fs::OpenOptions::new()
             .create(true)
@@ -826,6 +830,11 @@ impl Download {
         }
         self.bump();
         msg
+    }
+
+    /// How many times the content written so far failed verification.
+    pub fn integrity_failures(&self) -> u32 {
+        self.integrity_failures
     }
 
     /// Release the lock without publishing (keeps the part file for a later resume).
