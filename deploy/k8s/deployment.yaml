@@ -17,6 +17,11 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: hf-mirror
+      # Annotation-based Prometheus discovery, with HF_MIRROR_METRICS_LISTEN below.
+      # annotations:
+      #   prometheus.io/scrape: "true"
+      #   prometheus.io/port: "9101"
+      #   prometheus.io/path: /metrics
     spec:
       securityContext:
         runAsNonRoot: true
@@ -36,6 +41,8 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+            # - name: metrics
+            #   containerPort: 9101
           env:
             - name: RUST_LOG
               value: hf_mirror=info
@@ -48,6 +55,9 @@ spec:
             #   value: "false"
             # - name: HF_MIRROR_PUBLIC_URL
             #   value: "https://hf.example.com"   # required behind a TLS Ingress/proxy
+            # Serve /metrics on its own port (not through the Service/Ingress clients use).
+            # - name: HF_MIRROR_METRICS_LISTEN
+            #   value: "0.0.0.0:9101"
             # Secrets, from:
             #   kubectl -n hf-mirror create secret generic hf-mirror \
             #     --from-literal=HF_TOKEN=hf_xxx \

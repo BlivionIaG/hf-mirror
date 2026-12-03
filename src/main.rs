@@ -17,6 +17,9 @@ struct Cli {
     config: Option<PathBuf>,
     #[arg(long, env = "HF_MIRROR_LISTEN")]
     listen: Option<SocketAddr>,
+    /// Serve `/metrics` (and `/health`) on this separate address instead of the main one.
+    #[arg(long, env = "HF_MIRROR_METRICS_LISTEN")]
+    metrics_listen: Option<SocketAddr>,
     #[arg(long, env = "HF_MIRROR_CACHE_DIR")]
     cache_dir: Option<PathBuf>,
     #[arg(long, env = "HF_MIRROR_UPSTREAM")]
@@ -97,6 +100,9 @@ async fn main() -> anyhow::Result<()> {
     if let Some(v) = cli.listen {
         config.listen = v;
     }
+    if cli.metrics_listen.is_some() {
+        config.metrics_listen = cli.metrics_listen;
+    }
     if let Some(v) = cli.cache_dir {
         config.cache_dir = v;
     }
@@ -170,8 +176,27 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
-    let app = hf_mirror::server::router(config)?;
-    serve(listener, app).await;
+    let metrics_listener = match config.metrics_listen {
+        Some(addr) => {
+            info!("metrics (/metrics, /health) on {addr}, not on the main port");
+            Some(tokio::net::TcpListener::bind(addr).await?)
+        }
+        None => None,
+    };
+    let apps = hf_mirror::server::apps(config)?;
+    // One signal handler; both listeners drain in parallel within the same grace period.
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = stop.send(true);
+    });
+    let main = serve(listener, apps.main, stopped.clone());
+    match (metrics_listener, apps.metrics) {
+        (Some(l), Some(app)) => {
+            tokio::join!(main, serve(l, app, stopped));
+        }
+        _ => main.await,
+    }
     Ok(())
 }
 
@@ -181,8 +206,13 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// On shutdown, in-flight requests get this long to finish (Docker kills after 10 s).
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(8);
 
-/// Like `axum::serve`, plus header/idle timeouts and graceful shutdown on SIGTERM/Ctrl-C.
-async fn serve(listener: tokio::net::TcpListener, app: axum::Router) {
+/// Like `axum::serve`, plus header/idle timeouts and graceful shutdown once `stop` turns true
+/// (on SIGTERM/Ctrl-C).
+async fn serve(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
     use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
     use hyper_util::server::conn::auto::Builder;
 
@@ -197,7 +227,7 @@ async fn serve(listener: tokio::net::TcpListener, app: axum::Router) {
         .keep_alive_interval(Duration::from_secs(30))
         .keep_alive_timeout(Duration::from_secs(20));
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
-    let mut shutdown = std::pin::pin!(shutdown_signal());
+    let mut shutdown = std::pin::pin!(stop.wait_for(|stop| *stop));
     loop {
         let (stream, _) = tokio::select! {
             accepted = listener.accept() => match accepted {
@@ -219,13 +249,18 @@ async fn serve(listener: tokio::net::TcpListener, app: axum::Router) {
             let _ = conn.await;
         });
     }
-    info!("shutting down: waiting up to {SHUTDOWN_GRACE:?} for in-flight requests");
+    let addr = listener
+        .local_addr()
+        .map_or_else(|_| "?".to_string(), |a| a.to_string());
+    info!("shutting down {addr}: waiting up to {SHUTDOWN_GRACE:?} for in-flight requests");
     drop(listener);
     if tokio::time::timeout(SHUTDOWN_GRACE, graceful.shutdown())
         .await
         .is_err()
     {
-        warn!("in-flight requests still running after {SHUTDOWN_GRACE:?}, exiting anyway");
+        warn!(
+            "in-flight requests on {addr} still running after {SHUTDOWN_GRACE:?}, exiting anyway"
+        );
     }
 }
 
@@ -270,5 +305,14 @@ mod tests {
 
         let cli = Cli::try_parse_from(["hf-mirror", "--no-xet"]).unwrap();
         assert!(cli.no_xet);
+    }
+
+    #[test]
+    fn cli_metrics_listen() {
+        let cli = Cli::try_parse_from(["hf-mirror"]).unwrap();
+        assert_eq!(cli.metrics_listen, None);
+        let cli = Cli::try_parse_from(["hf-mirror", "--metrics-listen", "127.0.0.1:9101"]).unwrap();
+        assert_eq!(cli.metrics_listen.map(|a| a.port()), Some(9101));
+        assert!(Cli::try_parse_from(["hf-mirror", "--metrics-listen", "nope"]).is_err());
     }
 }

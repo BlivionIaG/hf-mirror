@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     /// Address to listen on.
     pub listen: SocketAddr,
+    /// Separate address serving only `/metrics` and `/health` (no `Host` check). When set,
+    /// `/metrics` is no longer served on `listen`.
+    pub metrics_listen: Option<SocketAddr>,
     /// Where blobs and metadata are stored. Can be shared by several nodes (NFS, ZFS dataset...).
     pub cache_dir: PathBuf,
     /// Upstream Hub endpoint.
@@ -88,6 +91,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             listen: SocketAddr::from(([0, 0, 0, 0], 8080)),
+            metrics_listen: None,
             cache_dir: PathBuf::from("/var/lib/hf-mirror"),
             upstream: "https://huggingface.co".to_string(),
             hf_token: None,
@@ -129,6 +133,7 @@ mod tests {
     fn empty_file_gives_defaults() {
         let c = Config::parse("").unwrap();
         assert_eq!(c.listen.to_string(), "0.0.0.0:8080");
+        assert_eq!(c.metrics_listen, None);
         assert_eq!(c.upstream, "https://huggingface.co");
         assert!(!c.offline);
         assert!(c.xet);
@@ -146,6 +151,7 @@ mod tests {
         let c = Config::parse(
             r#"
 listen = "127.0.0.1:9000"
+metrics_listen = "127.0.0.1:9101"
 cache_dir = "/data"
 upstream = "https://hf.example.com/"
 offline = true
@@ -156,6 +162,7 @@ deny = ["org/secret"]
         )
         .unwrap();
         assert_eq!(c.listen.port(), 9000);
+        assert_eq!(c.metrics_listen.map(|a| a.port()), Some(9101));
         assert_eq!(c.upstream, "https://hf.example.com");
         assert!(c.offline);
         assert_eq!(c.access.allow, vec!["org/*"]);

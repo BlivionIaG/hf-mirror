@@ -254,6 +254,11 @@ pub async fn run(state: &SharedState) -> OpResult {
             );
         }
     }
+    if evicted > 0 {
+        // Rescan on the next scrape (project stores included) rather than publish this
+        // pass's `blobs/`-only view.
+        state.metrics.invalidate_cache_size();
+    }
     Ok(json!({
         "enabled": true,
         "max_cache_size": max,

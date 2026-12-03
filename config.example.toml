@@ -1,9 +1,16 @@
 # All settings are optional; these are the defaults.
 # CLI flags / env vars (HF_MIRROR_LISTEN, HF_MIRROR_CACHE_DIR, HF_MIRROR_UPSTREAM,
 # HF_TOKEN, HF_MIRROR_OFFLINE, HF_MIRROR_MAX_CACHE_SIZE, HF_MIRROR_ADMIN_TOKEN,
-# HF_MIRROR_ALLOWED_HOSTS, HF_MIRROR_XET, HF_MIRROR_PUBLIC_URL) override this file.
+# HF_MIRROR_ALLOWED_HOSTS, HF_MIRROR_XET, HF_MIRROR_PUBLIC_URL,
+# HF_MIRROR_METRICS_LISTEN) override this file.
 
 listen = "0.0.0.0:8080"
+
+# Serve Prometheus metrics (/metrics, plus /health) on a separate address, so the
+# public mirror port doesn't expose them. Unset = /metrics on `listen`.
+# No Host check on this listener (it is scraped by IP:port); keep it off the public
+# network. Env: HF_MIRROR_METRICS_LISTEN.
+# metrics_listen = "0.0.0.0:9101"
 cache_dir = "/var/lib/hf-mirror"
 upstream = "https://huggingface.co"
 

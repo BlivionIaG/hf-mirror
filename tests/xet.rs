@@ -361,6 +361,25 @@ async fn xet_clients_fetch_chunks_through_the_mirror_once() {
         metrics.contains("hfmirror_xet_files_verified_total 1"),
         "{metrics}"
     );
+    // Range bytes are counted both ways: fetched once upstream, served three times.
+    let n = up.segment.len();
+    assert!(
+        metrics.contains(&format!("hfmirror_upstream_bytes_total {n}\n")),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains(&format!(
+            "hfmirror_served_bytes_total{{source=\"upstream\"}} {n}\n"
+        )),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains(&format!(
+            "hfmirror_served_bytes_total{{source=\"cache\"}} {}\n",
+            2 * n
+        )),
+        "{metrics}"
+    );
 }
 
 #[tokio::test]
