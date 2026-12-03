@@ -72,8 +72,6 @@ pub const API_PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 
 pub struct Store {
     root: PathBuf,
-    tmp_prefix: String,
-    tmp_counter: AtomicU64,
     /// Bytes written to `meta/api/` since the last prune.
     api_written: AtomicU64,
     api_pruning: Arc<AtomicBool>,
@@ -93,14 +91,8 @@ impl Store {
             std::fs::create_dir_all(root.join(dir))
                 .map_err(|e| anyhow::anyhow!("cannot create {}: {e}", root.join(dir).display()))?;
         }
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
         Ok(Self {
             root,
-            tmp_prefix: format!("{}-{nanos:x}", std::process::id()),
-            tmp_counter: AtomicU64::new(0),
             api_written: AtomicU64::new(0),
             api_pruning: Arc::new(AtomicBool::new(false)),
         })
@@ -259,21 +251,10 @@ impl Store {
     /// Best-effort atomic write; metadata is a cache, so failures are only logged.
     /// Returns whether the write succeeded.
     pub(crate) async fn write_atomic(&self, path: &Path, data: &[u8]) -> bool {
-        let n = self.tmp_counter.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("tmp.{}.{n}", self.tmp_prefix));
-        let result = async {
-            if let Some(parent) = path.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            tokio::fs::write(&tmp, data).await?;
-            tokio::fs::rename(&tmp, path).await
-        }
-        .await;
-        match result {
+        match write_file_atomic(path, data).await {
             Ok(()) => true,
             Err(e) => {
                 tracing::warn!("failed to write {}: {e}", path.display());
-                let _ = tokio::fs::remove_file(&tmp).await;
                 false
             }
         }
@@ -283,12 +264,6 @@ impl Store {
 
     pub fn blob_path(&self, etag: &str) -> PathBuf {
         self.root.join("blobs").join(blob_name(etag))
-    }
-
-    fn sibling(blob: &Path, ext: &str) -> PathBuf {
-        let mut s = blob.as_os_str().to_owned();
-        s.push(ext);
-        PathBuf::from(s)
     }
 
     /// Open a blob for reading, starting a download through `fetch` if it isn't cached yet.
@@ -326,8 +301,8 @@ impl Store {
                 .await
                 .map_err(BlobError::Io)?;
         }
-        let part = Self::sibling(&blob, ".part");
-        let lock = Self::sibling(&blob, ".lock");
+        let part = sibling(&blob, ".part");
+        let lock = sibling(&blob, ".lock");
         let mut fetch = Some(fetch);
 
         for _ in 0..20 {
@@ -460,7 +435,7 @@ impl Store {
     /// Errors if the download stops (lock released or stale) without publishing.
     pub async fn wait_blob(&self, etag: &str) -> Result<(), String> {
         let blob = self.blob_path(etag);
-        let lock = Self::sibling(&blob, ".lock");
+        let lock = sibling(&blob, ".lock");
         let mut missing_lock_checks = 0;
         loop {
             if tokio::fs::try_exists(&blob).await.unwrap_or(false) {
@@ -550,7 +525,7 @@ impl Store {
 
     /// [`Self::hold_blob`] for any cached object (blob or XET range).
     async fn hold_path(&self, blob: &Path) -> bool {
-        let lock = Self::sibling(blob, ".lock");
+        let lock = sibling(blob, ".lock");
         let exists = || async { tokio::fs::try_exists(blob).await.unwrap_or(false) };
         // The lock is held briefly by eviction, or by a download that just published.
         for _ in 0..50 {
@@ -587,7 +562,7 @@ impl Store {
         Some(BlobReader {
             file,
             blob: path.to_path_buf(),
-            lock: Self::sibling(path, ".lock"),
+            lock: sibling(path, ".lock"),
             size: Some(len),
             complete: true,
             touched: None,
@@ -775,14 +750,30 @@ impl Download {
     }
 }
 
+/// `path` with `ext` appended (`blobs/x` -> `blobs/x.lock`).
+pub(crate) fn sibling(path: &Path, ext: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(ext);
+    PathBuf::from(s)
+}
+
+/// A temp name next to `path` that no other writer uses, on this node or another one sharing
+/// the cache (containers often all run as PID 1, so the PID alone is not enough).
+pub(crate) fn temp_path(path: &Path) -> PathBuf {
+    static PREFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let prefix = PREFIX.get_or_init(|| {
+        let mut r = [0u8; 6];
+        let _ = getrandom::fill(&mut r);
+        format!("{}-{}", std::process::id(), hex::encode(r))
+    });
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    sibling(path, &format!(".tmp.{prefix}.{n}"))
+}
+
 /// Write-to-temp + rename, for files other nodes may read at any time.
 pub(crate) async fn write_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let tmp = path.with_extension(format!(
-        "tmp.{}.{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
+    let tmp = temp_path(path);
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -830,7 +821,7 @@ async fn take_over_stale_lock(path: &Path) {
     let Ok(stale_token) = tokio::fs::read_to_string(path).await else {
         return;
     };
-    let aside = Store::sibling(path, &format!(".stale.{}", lock_token()));
+    let aside = sibling(path, &format!(".stale.{}", lock_token()));
     if tokio::fs::rename(path, &aside).await.is_err() {
         return; // someone else moved or removed it
     }

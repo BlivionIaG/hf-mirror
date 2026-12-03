@@ -48,7 +48,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
@@ -61,8 +61,8 @@ use tracing::{debug, info, warn};
 
 use crate::hub::RepoType;
 use crate::metrics::Metrics;
-use crate::server::{error, SharedState};
-use crate::store::{Check, Download, FileMeta};
+use crate::server::{error, hv, SharedState};
+use crate::store::{sibling, Check, Download, FileMeta};
 
 /// Unverified ranges are served to others for this long, then fetched again.
 const UNVERIFIED_TTL: Duration = Duration::from_secs(6 * 3600);
@@ -74,7 +74,6 @@ const MAX_RECON_ENTRIES: usize = 10_000;
 /// Mirror tokens issued without an upstream token (offline / upstream down) expire quickly,
 /// so clients come back for a real one once upstream is reachable.
 const OFFLINE_TOKEN_TTL: Duration = Duration::from_secs(15 * 60);
-const DOWNLOAD_ATTEMPTS: usize = 4;
 const HASHES_ENTRY: usize = 40;
 
 const DATA_KEY: [u8; 32] = [
@@ -389,12 +388,7 @@ fn load_or_create_key(path: &Path) -> anyhow::Result<[u8; 32]> {
     // Written in full to a temp file, then linked into place: `link` fails if the name exists,
     // so concurrent first starts agree on one key, and nobody can read a half-written one.
     // Unique per process: nodes sharing the cache often all run as PID 1.
-    let mut rnd = [0u8; 8];
-    getrandom::fill(&mut rnd).map_err(|e| anyhow::anyhow!("no OS randomness: {e}"))?;
-    let tmp = sibling(
-        path,
-        &format!(".tmp.{}.{}", std::process::id(), hex::encode(rnd)),
-    );
+    let tmp = crate::store::temp_path(path);
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -442,12 +436,6 @@ async fn segment_state(path: &Path) -> Option<SegmentState> {
     } else {
         SegmentState::Unverified
     })
-}
-
-fn sibling(path: &Path, ext: &str) -> PathBuf {
-    let mut s = path.as_os_str().to_owned();
-    s.push(ext);
-    PathBuf::from(s)
 }
 
 pub fn hashes_path(segment: &Path) -> PathBuf {
@@ -809,10 +797,6 @@ fn relay_error(resp: reqwest::Response) -> Response {
             "bad upstream answer",
         )
     })
-}
-
-fn hv(s: &str) -> HeaderValue {
-    HeaderValue::from_str(s).unwrap_or_else(|_| HeaderValue::from_static("invalid"))
 }
 
 // ---- reconstructions -------------------------------------------------------------------------
@@ -1356,61 +1340,22 @@ async fn download_range(
     let Ok(_slot) = state.download_slots.acquire().await else {
         return;
     };
-    let len = bytes.end - bytes.start + 1;
-    for attempt in 1..=DOWNLOAD_ATTEMPTS {
-        let mut offset = dl.existing_len().await.unwrap_or(0);
-        if offset > len {
-            offset = 0;
-        }
-        let outcome = if offset == len {
-            dl.write_from(
-                offset,
-                futures_util::stream::empty::<Result<bytes::Bytes, String>>(),
-            )
-            .await
-        } else {
-            let req = state.download_client.get(&url).header(
-                header::RANGE,
-                format!("bytes={}-{}", bytes.start + offset, bytes.end),
-            );
-            match req.send().await {
-                Ok(resp) if resp.status() == StatusCode::PARTIAL_CONTENT => {
-                    dl.write_from(offset, crate::server::counted(&state, resp, &None))
-                        .await
-                }
-                // A 200 of exactly `len` bytes is the range itself (URLs signed for one range
-                // may ignore `Range`), or the whole object when that is the range.
-                Ok(resp)
-                    if resp.status() == StatusCode::OK && resp.content_length() == Some(len) =>
-                {
-                    dl.write_from(0, crate::server::counted(&state, resp, &None))
-                        .await
-                }
-                Ok(resp) => Err(format!("upstream returned {}", resp.status())),
-                Err(e) => Err(format!("request failed: {e}")),
-            }
-        };
-        match outcome {
-            Ok(true) => {
-                Metrics::inc(&state.metrics.downloads_completed);
-                drop(dl);
-                verify_file(&state, &file).await;
-                return;
-            }
-            Ok(false) => warn!(
-                "download of {} interrupted (attempt {attempt}), resuming",
-                dl.meta.file
-            ),
-            Err(e) => warn!(
-                "download of {} failed (attempt {attempt}): {e}",
-                dl.meta.file
-            ),
-        }
-        tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+    let what = dl.meta.file.clone();
+    // Always a `Range` request: the object is a slice of the xorb. URLs signed for one range
+    // may ignore it and answer 200 with exactly that range.
+    let stored = crate::server::fetch_with_retries(&state, &mut dl, &what, &None, |offset| {
+        state.download_client.get(&url).header(
+            header::RANGE,
+            format!("bytes={}-{}", bytes.start + offset, bytes.end),
+        )
+    })
+    .await;
+    if stored {
+        drop(dl);
+        verify_file(&state, &file).await;
+    } else {
+        dl.abandon();
     }
-    Metrics::inc(&state.metrics.downloads_failed);
-    warn!("giving up on {}", dl.meta.file);
-    dl.abandon();
 }
 
 // ---- verification ----------------------------------------------------------------------------

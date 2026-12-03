@@ -27,6 +27,7 @@ use tracing::{info, warn};
 
 use crate::admin::{OpError, OpResult};
 use crate::server::SharedState;
+use crate::store::sibling;
 
 /// How often each node checks the cache size.
 const INTERVAL: Duration = Duration::from_secs(60);
@@ -47,12 +48,6 @@ struct Entry {
     /// Bytes freed by deleting it (an XET range counts its `.hashes`/`.verified` too).
     size: u64,
     mtime: SystemTime,
-}
-
-fn sibling(path: &Path, ext: &str) -> PathBuf {
-    let mut s = path.as_os_str().to_owned();
-    s.push(ext);
-    PathBuf::from(s)
 }
 
 fn files(dir: &Path) -> Vec<(String, PathBuf, std::fs::Metadata)> {

@@ -2,6 +2,7 @@ pub mod access;
 pub mod admin;
 pub mod config;
 pub mod evict;
+pub mod glob;
 pub mod hosts;
 pub mod hub;
 pub mod localtime;
