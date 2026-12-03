@@ -46,6 +46,11 @@ cargo build --release
 
 A systemd unit is straightforward: `ExecStart=/usr/local/bin/hf-mirror --cache-dir /tank/hf-mirror`, `Environment=HF_TOKEN=…`, `Restart=always`.
 
+### Stopping and timeouts
+
+- On `SIGTERM` (`docker stop`, systemd) or Ctrl-C the mirror stops accepting connections and gives in-flight requests up to 8 s to finish, inside Docker's default 10 s. A download cut short is resumed from its partial file by the next request, on any node.
+- Over HTTP/1, clients must send their request headers within 30 s, which is also how long an idle kept-alive connection stays open. HTTP/2 connections are kept in check with keep-alive pings instead. Responses themselves have no time limit, so slow downloads of large files are fine.
+
 ## 2. Clients
 
 Set this once per machine, for example in `~/.bashrc`, `/etc/environment` or the container env:
@@ -129,8 +134,11 @@ openssl rand -hex 24      # put it in HF_MIRROR_ADMIN_TOKEN
 | `hfmirror_offline_fallbacks_total` | Answers served from cache because upstream was down |
 | `hfmirror_access_denied_total` | Requests blocked by allow/deny lists |
 | `hfmirror_evicted_blobs_total` / `_bytes_total` | Files and XET chunk ranges, and bytes, removed to stay under `max_cache_size` |
+| `hfmirror_xet_reconstructions_total` | XET file reconstructions served to `hf_xet` clients |
+| `hfmirror_xet_range_hits_total` / `_misses_total` | XET chunk ranges served from cache / fetched upstream |
+| `hfmirror_xet_files_verified_total` / `hfmirror_xet_verify_failures_total` | Whole files checked against their XET hash / that failed (should stay 0) |
 
-Logs go to stdout. Use `RUST_LOG=hf_mirror=debug` for per-request detail.
+Logs go to stdout. Use `RUST_LOG=hf_mirror=debug` for per-request detail. `RUST_LOG` takes a level or comma-separated `target=level` pairs (`hf_mirror=debug,reqwest=info`); an invalid value falls back to `hf_mirror=info`.
 
 ## 7. Disk usage
 
@@ -142,6 +150,6 @@ HF_MIRROR_MAX_CACHE_SIZE=2TB
 
 `GET /_mirror/usage` (or the `disk_usage` MCP tool) shows the free space on the cache filesystem, how much room is left before the limit, and how much each model takes, largest first, with what is pinned and what could be evicted.
 
-Leave some room under the ZFS quota or disk size, because a limit is enforced once a minute and only down to 90% of it. Models you always want are best kept in a replication project: they are pinned and never evicted. `GET /_mirror/stats` shows the limit and how much is pinned, and `POST /_mirror/evict` runs a pass now.
+Leave some room under the ZFS quota or disk size, because a limit is enforced once a minute and only down to 90% of it. While the cache is well under the limit, the mirror skips the full scan and only counts what it writes, rescanning at least every 10 minutes. Models you always want are best kept in a replication project: they are pinned and never evicted. `GET /_mirror/stats` shows the limit and how much is pinned, and `POST /_mirror/evict` runs a pass now.
 
 Without a limit, watch `du -sh cache_dir/blobs` or set a ZFS quota. You can also delete blobs by hand: a deleted file is simply downloaded again the next time someone asks for it.
