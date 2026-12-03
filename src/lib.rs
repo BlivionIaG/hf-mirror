@@ -11,5 +11,7 @@ pub mod metrics;
 pub mod projects;
 pub mod server;
 pub mod store;
+pub mod stores;
 pub mod usage;
 pub mod xet;
+pub mod zfs;

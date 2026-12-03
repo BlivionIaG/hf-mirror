@@ -54,6 +54,7 @@ Everything works without a config file. Settings come from flags, environment va
 | `--allowed-hosts` | `HF_MIRROR_ALLOWED_HOSTS` | none | Extra host names clients use in `HF_ENDPOINT` (comma-separated, `*.example.com` ok) |
 | `--xet` | `HF_MIRROR_XET` | `true` | Chunk-level XET cache for `hf_xet` clients (`--no-xet` or `HF_MIRROR_XET=false` disables) |
 | `--public-url` | `HF_MIRROR_PUBLIC_URL` | none | URL clients reach the mirror at, for XET URLs behind a TLS reverse proxy |
+| `--project-storage` | `HF_MIRROR_PROJECT_STORAGE` | `shared` | Where replication projects keep their files: `shared`, `directories` (`stores/<project>/`, any filesystem), `datasets` (one ZFS dataset per project, see [docs/zfs.md](docs/zfs.md#per-project-datasets)) |
 | `--config` | `HF_MIRROR_CONFIG` | none | TOML file: also `revision_ttl_secs`, `max_concurrent_downloads`, `[access]`, `[[projects]]` |
 
 ### Access control (allow/deny lists)
@@ -127,6 +128,8 @@ curl -H "Authorization: Bearer $TOKEN" -X DELETE http://mirror.lan:8080/_mirror/
 
 Set `TZ` (e.g. `TZ=Europe/Paris`) so schedules follow your local time; the Docker image ships the time zone data.
 
+With `project_storage = "directories"` or `"datasets"`, each project's pinned files live in a store of their own, `stores/<project>/`. On ZFS, `hf-mirror zfs sync` (run on the host, never in the container) makes each store a dataset with the project's quota as `refquota`, `recordsize=1M` and compression off, and snapshots it after each sync. See [docs/zfs.md](docs/zfs.md#per-project-datasets).
+
 ## Cache size limit
 
 Set `HF_MIRROR_MAX_CACHE_SIZE=2TB` (or `max_cache_size` in the config file) and the mirror keeps the cache (full files in `blobs/` and the XET chunk cache) under it. Once a minute, if the cache is over the limit, it deletes the least recently used files until it is back under 90% of the limit. It never deletes:
@@ -140,7 +143,7 @@ An evicted file is simply downloaded again the next time someone asks for it. If
 
 - [docs/architecture.md](docs/architecture.md): cache layout, request flow, XET handling, integrity checks, multi-node design.
 - [docs/deployment.md](docs/deployment.md): single ZFS host, client setup, offline use, HA with a VIP and shared storage, monitoring.
-- [docs/zfs.md](docs/zfs.md): ZFS dataset properties, a named Docker volume on a dataset, Kubernetes with OpenEBS ZFS LocalPV.
+- [docs/zfs.md](docs/zfs.md): ZFS dataset properties, a named Docker volume on a dataset, Kubernetes with OpenEBS ZFS LocalPV, and one dataset per replication project (ZFS quotas and snapshots, `hf-mirror zfs`).
 
 ## How it works
 

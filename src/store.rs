@@ -73,6 +73,8 @@ pub const API_PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 
 pub struct Store {
     root: PathBuf,
+    /// Which project stores readers may use (see `crate::stores`).
+    project_storage: crate::config::ProjectStorage,
     local: Arc<LocalWrites>,
     /// Bytes written to `meta/api/` since the last prune.
     api_written: AtomicU64,
@@ -117,10 +119,17 @@ impl Store {
         }
         Ok(Self {
             root,
+            project_storage: Default::default(),
             local: Arc::default(),
             api_written: AtomicU64::new(0),
             api_pruning: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Set `project_storage` (default: `shared`).
+    pub fn with_project_storage(mut self, mode: crate::config::ProjectStorage) -> Self {
+        self.project_storage = mode;
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -292,8 +301,43 @@ impl Store {
 
     // ---- blobs ----------------------------------------------------------------------------
 
+    /// Where a blob lives in the shared cache (and where it is downloaded to).
     pub fn blob_path(&self, etag: &str) -> PathBuf {
         self.root.join("blobs").join(blob_name(etag))
+    }
+
+    /// Where a blob lives in a project's store (see `crate::stores`).
+    pub fn store_blob_path(&self, project: &str, etag: &str) -> PathBuf {
+        self.root
+            .join(crate::stores::DIR)
+            .join(project)
+            .join("blobs")
+            .join(blob_name(etag))
+    }
+
+    /// A complete copy of the blob in a project store, if the shared cache has none.
+    async fn store_copy(&self, etag: &str) -> Option<PathBuf> {
+        let root = self.root.clone();
+        let name = blob_name(etag);
+        let mode = self.project_storage;
+        tokio::task::spawn_blocking(move || {
+            crate::stores::readable_store_dirs(&root, mode)
+                .into_iter()
+                .map(|(_, dir)| dir.join("blobs").join(&name))
+                .find(|p| p.is_file())
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Where the complete blob is: the shared cache, else a project store.
+    pub async fn locate_blob(&self, etag: &str) -> Option<PathBuf> {
+        let shared = self.blob_path(etag);
+        if tokio::fs::try_exists(&shared).await.unwrap_or(false) {
+            return Some(shared);
+        }
+        self.store_copy(etag).await
     }
 
     /// Open a blob for reading, starting a download through `fetch` if it isn't cached yet.
@@ -309,8 +353,28 @@ impl Store {
         F: FnOnce(Download) -> Fut,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
-        self.open_object(self.blob_path(&meta.etag), meta, Check::Etag, fetch)
-            .await
+        // A project's pinned files may live in its store instead of `blobs/`. Never download
+        // into a store: if the copy there vanished meanwhile, fall back to the shared cache.
+        let shared = self.blob_path(&meta.etag);
+        if !tokio::fs::try_exists(&shared).await.unwrap_or(false) {
+            if let Some(path) = self.store_copy(&meta.etag).await {
+                if let Some(reader) = self.open_complete(&path).await {
+                    return Ok(reader);
+                }
+            }
+        }
+        let reader = self.open_object(shared, meta, Check::Etag, fetch).await?;
+        // A settle may have moved the blob into a store between the check above and the
+        // open: serve that copy rather than wait on a download (or fail when offline). A
+        // download started meanwhile still finishes; the next settle drops its copy.
+        if !reader.is_complete() {
+            if let Some(path) = self.store_copy(&meta.etag).await {
+                if let Some(store_reader) = self.open_complete(&path).await {
+                    return Ok(store_reader);
+                }
+            }
+        }
+        Ok(reader)
     }
 
     /// `open_blob` for any content-checked object stored at `blob` (e.g. XET xorb segments),
@@ -476,6 +540,9 @@ impl Store {
     /// Wait until a blob that is being downloaded (by any node) is published.
     /// Errors if the download stops (lock released or stale) without publishing.
     pub async fn wait_blob(&self, etag: &str) -> Result<(), String> {
+        if self.store_copy(etag).await.is_some() {
+            return Ok(());
+        }
         let blob = self.blob_path(etag);
         let lock = sibling(&blob, ".lock");
         let mut missing_lock_checks = 0;
@@ -501,23 +568,33 @@ impl Store {
     /// Everything the metadata cache knows about, with how much of it is in `blobs/`.
     pub async fn catalog(&self) -> Vec<CachedRepo> {
         let root = self.root.clone();
-        tokio::task::spawn_blocking(move || scan_catalog(&root))
+        let mode = self.project_storage;
+        tokio::task::spawn_blocking(move || scan_catalog(&root, mode))
             .await
             .unwrap_or_default()
     }
 
-    /// (number of complete blobs, their total size, downloads in progress).
+    /// (number of complete blobs, their total size, downloads in progress), project stores
+    /// included (a blob copied into two stores counts twice: it takes the space twice).
     pub async fn blob_stats(&self) -> (u64, u64, u64) {
-        let dir = self.root.join("blobs");
+        let root = self.root.clone();
+        let mode = self.project_storage;
         tokio::task::spawn_blocking(move || {
             let (mut count, mut bytes, mut partial) = (0, 0, 0);
-            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.ends_with(".part") {
-                    partial += 1;
-                } else if !name.contains('.') {
-                    count += 1;
-                    bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let dirs = std::iter::once(root.join("blobs")).chain(
+                crate::stores::readable_store_dirs(&root, mode)
+                    .into_iter()
+                    .map(|(_, d)| d.join("blobs")),
+            );
+            for dir in dirs {
+                for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.ends_with(".part") {
+                        partial += 1;
+                    } else if !name.contains('.') {
+                        count += 1;
+                        bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    }
                 }
             }
             (count, bytes, partial)
@@ -552,7 +629,9 @@ impl Store {
 
     /// Mark a cached blob as recently used (for LRU eviction).
     pub async fn touch_blob(&self, etag: &str) {
-        let blob = self.blob_path(etag);
+        let Some(blob) = self.locate_blob(etag).await else {
+            return;
+        };
         if let Ok(mtime) = tokio::fs::metadata(&blob).await.and_then(|m| m.modified()) {
             touch_if_old(&blob, mtime).await;
         }
@@ -562,11 +641,17 @@ impl Store {
     /// also takes before deleting), bump its last-used time and check it is still there. True
     /// means the blob is cached and protected from eviction for at least `evict::GRACE`.
     pub async fn hold_blob(&self, etag: &str) -> bool {
-        self.hold_path(&self.blob_path(etag)).await
+        if self.hold_path(&self.blob_path(etag)).await {
+            return true;
+        }
+        match self.store_copy(etag).await {
+            Some(path) => self.hold_path(&path).await,
+            None => false,
+        }
     }
 
     /// [`Self::hold_blob`] for any cached object (blob or XET range).
-    async fn hold_path(&self, blob: &Path) -> bool {
+    pub(crate) async fn hold_path(&self, blob: &Path) -> bool {
         let lock = sibling(blob, ".lock");
         let exists = || async { tokio::fs::try_exists(blob).await.unwrap_or(false) };
         // The lock is held briefly by eviction, or by a download that just published.
@@ -614,9 +699,7 @@ impl Store {
 
     /// Whether the blob is fully cached.
     pub async fn has_blob(&self, etag: &str) -> bool {
-        tokio::fs::try_exists(self.blob_path(etag))
-            .await
-            .unwrap_or(false)
+        self.locate_blob(etag).await.is_some()
     }
 }
 
@@ -1321,7 +1404,8 @@ pub fn parse_repo_dir(name: &str) -> Option<(RepoType, String)> {
     Some((repo_type, rest.replace("--", "/")))
 }
 
-fn scan_catalog(root: &Path) -> Vec<CachedRepo> {
+fn scan_catalog(root: &Path, mode: crate::config::ProjectStorage) -> Vec<CachedRepo> {
+    let stores = crate::stores::readable_store_dirs(root, mode);
     let mut repos: std::collections::BTreeMap<String, CachedRepo> = Default::default();
     // Make sure `repos` has an entry for this metadata directory; false if the name is foreign.
     let ensure = |repos: &mut std::collections::BTreeMap<String, CachedRepo>, dir: &str| -> bool {
@@ -1398,8 +1482,11 @@ fn scan_catalog(root: &Path) -> Vec<CachedRepo> {
                     continue;
                 };
                 rev.files_known += 1;
-                let blob = root.join("blobs").join(blob_name(&meta.etag));
-                if let Ok(m) = std::fs::metadata(&blob) {
+                let name = blob_name(&meta.etag);
+                let blob = std::iter::once(root.join("blobs").join(&name))
+                    .chain(stores.iter().map(|(_, d)| d.join("blobs").join(&name)))
+                    .find(|p| p.is_file());
+                if let Some(m) = blob.and_then(|b| std::fs::metadata(b).ok()) {
                     rev.files_cached += 1;
                     rev.bytes_cached += m.len();
                 }
@@ -1427,7 +1514,7 @@ fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn blob_name(etag: &str) -> String {
+pub(crate) fn blob_name(etag: &str) -> String {
     if is_hex(etag, 64) || is_hex(etag, 40) {
         etag.to_string()
     } else {
