@@ -66,6 +66,14 @@ allow = []
 deny = []
 # deny = ["*/private-*", "spaces/*"]
 
+# Where replication projects keep their pinned files (env: HF_MIRROR_PROJECT_STORAGE):
+# "shared"      in blobs/ with every other cached file (default);
+# "directories" in stores/<project>/, created by the mirror: any filesystem (local, NFS, iSCSI);
+# "datasets"    in stores/<project>/ once it is a ZFS dataset created on the host by
+#               `hf-mirror zfs sync`: ZFS enforces the quota and snapshots each sync.
+# See docs/zfs.md#per-project-datasets.
+project_storage = "shared"
+
 # Replication projects: repo sets kept in the mirror on purpose. Syncing one
 # (POST /_mirror/projects/<name>/sync, the sync_project MCP tool, or its daily
 # schedule) downloads what's missing and pins the files, so cache eviction

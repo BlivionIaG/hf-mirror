@@ -4,7 +4,8 @@
 //! Hand-rolled on purpose: a few dozen series of plain atomics (`Relaxed`, no locks on the
 //! request path) don't need a metrics crate. Labels are fixed small sets, never repo names or
 //! URLs. Cache-size gauges are the only values that need the disk: they are refreshed at most
-//! every `CACHE_SIZE_REFRESH` on scrape, and after every eviction pass (which scans anyway).
+//! every `CACHE_SIZE_REFRESH` on scrape, and on the next scrape after an eviction pass deleted
+//! something.
 
 use std::fmt::Write as _;
 use std::future::Future;
@@ -288,7 +289,7 @@ impl Metrics {
         self.served_counter(source).load(Ordering::Relaxed)
     }
 
-    /// Record cache sizes computed elsewhere (an eviction pass's scan).
+    /// Record cache sizes (from a refresh scan).
     pub fn set_cache_size(&self, blobs: u64, blob_bytes: u64, xet_ranges: u64, xet_bytes: u64) {
         self.cache_blobs.store(blobs, Ordering::Relaxed);
         self.cache_blob_bytes.store(blob_bytes, Ordering::Relaxed);
@@ -296,6 +297,11 @@ impl Metrics {
         self.cache_xet_bytes.store(xet_bytes, Ordering::Relaxed);
         let now = self.started.elapsed().as_millis() as u64 + 1;
         self.cache_size_at.store(now, Ordering::Relaxed);
+    }
+
+    /// Make the next scrape recompute the cache-size gauges (e.g. after an eviction pass).
+    pub fn invalidate_cache_size(&self) {
+        self.cache_size_at.store(0, Ordering::Relaxed);
     }
 
     fn cache_size_is_stale(&self) -> bool {
@@ -619,5 +625,7 @@ mod tests {
         assert!(m.cache_size_is_stale());
         m.set_cache_size(0, 0, 0, 0);
         assert!(!m.cache_size_is_stale());
+        m.invalidate_cache_size();
+        assert!(m.cache_size_is_stale());
     }
 }

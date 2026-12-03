@@ -150,7 +150,7 @@ openssl rand -hex 24      # put it in HF_MIRROR_ADMIN_TOKEN
 | `hfmirror_build_info{version="..."}` | gauge | Always 1 |
 | `hfmirror_process_start_time_seconds` | gauge | Process start, Unix time |
 
-The cache size gauges read the disk, so they are not recomputed on every scrape: at most once a minute, and after each eviction pass. Partial downloads are not included. `GET /_mirror/usage` has the exact, per-repo picture.
+The cache size gauges read the disk, so they are not recomputed on every scrape: at most once a minute, and on the next scrape after an eviction pass. Project stores are included. Partial downloads are not included. `GET /_mirror/usage` has the exact, per-repo picture.
 
 **Separate metrics port.** By default `/metrics` is on the mirror port, so anyone who can download through the mirror can read it. Set `metrics_listen = "0.0.0.0:9101"` (`HF_MIRROR_METRICS_LISTEN`, `--metrics-listen`) to serve `/metrics` and `/health` on their own port and drop `/metrics` from the main one. That listener has no `Host` check (Prometheus scrapes by `IP:port`, and it only serves read-only numbers), so publish it only to your monitoring network: in Docker, don't map it on the host, or bind it to an internal address (`"10.0.0.2:9101:9101"`).
 

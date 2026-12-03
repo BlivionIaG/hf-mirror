@@ -25,6 +25,14 @@ services:
       # - "127.0.0.1:9101:9101"
     volumes:
       - cache:/var/lib/hf-mirror
+      # Per-project datasets (project_storage = "datasets", after `hf-mirror zfs init` on the
+      # host, see docs/zfs.md): bind stores/ on its own with slave propagation, so project
+      # datasets mounted on the host later show up here. Nothing propagates back.
+      # - type: bind
+      #   source: ${HF_MIRROR_DATASET_PATH:-/tank/hf-mirror}/stores
+      #   target: /var/lib/hf-mirror/stores
+      #   bind:
+      #     propagation: rslave
       # Optional: allow/deny lists and other settings.
       # - ../config.toml:/etc/hf-mirror/config.toml:ro
     environment:
@@ -38,6 +46,8 @@ services:
       # - HF_MIRROR_METRICS_LISTEN=0.0.0.0:9101   # /metrics off the main port, on 9101
       # Leave ~10% of the dataset quota free (eviction trims down to 90% of this):
       # - HF_MIRROR_MAX_CACHE_SIZE=1800GB
+      # Replication projects in their own dataset each (see the stores mount above):
+      # - HF_MIRROR_PROJECT_STORAGE=datasets
     # Hardening: the mirror writes only to its cache volume and needs no
     # capabilities (it listens on 8080, not a privileged port).
     read_only: true

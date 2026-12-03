@@ -46,6 +46,34 @@ pub struct Config {
     pub max_cache_size: Option<crate::projects::ByteSize>,
     /// Replication projects: repo sets kept in sync and pinned (see `projects.rs`).
     pub projects: Vec<crate::projects::ProjectSpec>,
+    /// Where a replication project's pinned files live (see `stores.rs`).
+    pub project_storage: ProjectStorage,
+}
+
+/// Where replication projects keep their pinned files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum ProjectStorage {
+    /// In the shared `blobs/` directory, like every other cached file.
+    #[default]
+    Shared,
+    /// In `stores/<project>/`, a directory the mirror creates on the cache's filesystem.
+    /// Works on any filesystem (local, NFS, iSCSI); quotas are only the mirror's own.
+    Directories,
+    /// In `stores/<project>/`, only once it is a separate mount (a ZFS dataset created on the
+    /// host by `hf-mirror zfs sync`): the filesystem enforces the quota and can snapshot it.
+    /// Until then the project's files stay in the shared cache.
+    Datasets,
+}
+
+impl ProjectStorage {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Directories => "directories",
+            Self::Datasets => "datasets",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -77,6 +105,7 @@ impl Default for Config {
             access: AccessConfig::default(),
             max_cache_size: None,
             projects: Vec::new(),
+            project_storage: ProjectStorage::Shared,
         }
     }
 }
@@ -167,6 +196,17 @@ include = ["*.json"]
             .collect();
         let c = Config::parse(&uncommented).unwrap();
         assert_eq!(c.projects[0].repos.len(), 2);
+    }
+
+    #[test]
+    fn parses_project_storage() {
+        assert_eq!(
+            Config::parse("").unwrap().project_storage,
+            ProjectStorage::Shared
+        );
+        let c = Config::parse("project_storage = \"datasets\"").unwrap();
+        assert_eq!(c.project_storage, ProjectStorage::Datasets);
+        assert!(Config::parse("project_storage = \"zfs\"").is_err());
     }
 
     #[test]

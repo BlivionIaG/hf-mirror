@@ -128,7 +128,7 @@ impl ProjectSpec {
     }
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && !name.starts_with('.')
         && name
@@ -310,6 +310,9 @@ struct RunRecord {
     /// Why the whole run failed, when it is not a single repo's fault.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// What moving the pinned files into the project's store did (see `stores.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    storage: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -441,7 +444,7 @@ impl Projects {
         out
     }
 
-    async fn get(&self, name: &str) -> Option<(ProjectSpec, bool)> {
+    pub(crate) async fn get(&self, name: &str) -> Option<(ProjectSpec, bool)> {
         if let Some(p) = self.config_project(name) {
             return Some((p.clone(), true));
         }
@@ -552,6 +555,7 @@ async fn view(state: &SharedState, spec: &ProjectSpec, from_config: bool) -> Val
         }
     }
     let syncing = last_run.as_ref().is_some_and(|r| r["status"] == "running");
+    let storage = crate::stores::info(state, &spec.name).await;
     json!({
         "name": spec.name,
         "source": if from_config { "config" } else { "api" },
@@ -561,6 +565,7 @@ async fn view(state: &SharedState, spec: &ProjectSpec, from_config: bool) -> Val
         "repos": spec.repos,
         "pinned_files": files,
         "pinned_bytes": bytes,
+        "storage": storage,
         "syncing": syncing,
         "last_scheduled_window": sync_state.last_window,
         "last_run": last_run,
@@ -609,7 +614,8 @@ pub async fn put(state: &SharedState, mut spec: ProjectSpec) -> OpResult {
     Ok(view(state, &spec, false).await)
 }
 
-/// Delete an API-managed project. Its blobs stay in the cache, no longer pinned.
+/// Delete an API-managed project. Its blobs stay in the cache, no longer pinned (and move back
+/// from its store to the shared cache).
 pub async fn delete(state: &SharedState, name: &str) -> OpResult {
     let p = &state.projects;
     if p.config_project(name).is_some() {
@@ -643,6 +649,20 @@ pub async fn delete(state: &SharedState, name: &str) -> OpResult {
         message: format!("cannot delete project: {e}"),
     })?;
     info!("project '{name}' deleted");
+    // Its store's files go back to the shared cache now (unpinned, so evictable).
+    if state.config.project_storage != crate::config::ProjectStorage::Shared {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let known = state
+                .projects
+                .all()
+                .await
+                .into_iter()
+                .map(|(p, _)| p.name)
+                .collect();
+            crate::stores::evacuate_orphans(&state, &known).await;
+        });
+    }
     Ok(json!({ "deleted": name }))
 }
 
@@ -1004,7 +1024,15 @@ async fn run_sync(
         None
     };
 
+    // 5. Move the pinned files into the project's own store, if it has one.
+    let storage = if failure.is_none() {
+        settle_store(state, spec, &lease.watch()).await
+    } else {
+        None
+    };
+
     let mut record = run.record.lock().unwrap();
+    record.storage = storage;
     if let Some(msg) = failure {
         warn!("project '{}': {msg}", spec.name);
         record.status = "failed".into();
@@ -1048,6 +1076,73 @@ async fn flush_pending(
     }
 }
 
+/// Settle the project's store (see `stores.rs`) under its sync lease. A note for the run
+/// record, `None` with `project_storage = "shared"`.
+async fn settle_store(
+    state: &SharedState,
+    spec: &ProjectSpec,
+    lease: &crate::store::LeaseWatch,
+) -> Option<String> {
+    if state.config.project_storage == crate::config::ProjectStorage::Shared {
+        return None;
+    }
+    let pinned = state.projects.pinned_files(spec).await;
+    Some(
+        match crate::stores::settle(state, &spec.name, &pinned, lease).await {
+            Ok((dir, done)) => {
+                let summary = done.summary(&dir);
+                if done.placed > 0 || done.released > 0 || done.full.is_some() {
+                    info!("project '{}': {summary}", spec.name);
+                }
+                summary
+            }
+            Err(e) => {
+                warn!(
+                    "project '{}': files kept in the shared cache: {e}",
+                    spec.name
+                );
+                format!("files kept in the shared cache: {e}")
+            }
+        },
+    )
+}
+
+/// Every `stores::MAINTAIN_INTERVAL`: settle the stores of projects not syncing anywhere
+/// (crash recovery, a dataset that appeared since the last sync) and empty orphan stores.
+async fn maintain_stores(state: &SharedState) {
+    if state.config.project_storage == crate::config::ProjectStorage::Shared {
+        return;
+    }
+    let all = state.projects.all().await;
+    let known: HashSet<String> = all.iter().map(|(p, _)| p.name.clone()).collect();
+    crate::stores::evacuate_orphans(state, &known).await;
+    for (spec, _) in all {
+        if state
+            .projects
+            .running
+            .lock()
+            .unwrap()
+            .contains_key(&spec.name)
+        {
+            continue;
+        }
+        let lock = state.projects.dir(&spec.name).join("sync.lock");
+        let Ok(Some(lease)) = state.store.try_lease(&lock).await else {
+            continue; // syncing on another node, which settles at the end
+        };
+        if state
+            .projects
+            .running
+            .lock()
+            .unwrap()
+            .contains_key(&spec.name)
+        {
+            continue;
+        }
+        settle_store(state, &spec, &lease.watch()).await;
+    }
+}
+
 /// Bytes pinned, each blob counted once.
 fn pinned_bytes(pins: &Pins) -> u64 {
     let mut seen = HashSet::new();
@@ -1068,10 +1163,15 @@ pub fn start_scheduler(state: &SharedState) {
     }
     let weak = Arc::downgrade(state);
     tokio::spawn(async move {
+        let mut last_maintenance: Option<std::time::Instant> = None;
         loop {
             tokio::time::sleep(SCHEDULER_TICK).await;
             let Some(state) = weak.upgrade() else { return };
             tick(&state, DateTime::now_local()).await;
+            if last_maintenance.is_none_or(|t| t.elapsed() >= crate::stores::MAINTAIN_INTERVAL) {
+                last_maintenance = Some(std::time::Instant::now());
+                maintain_stores(&state).await;
+            }
         }
     });
 }

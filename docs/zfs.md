@@ -1,6 +1,6 @@
 # ZFS storage
 
-The cache works on any filesystem, but ZFS is a good fit: checksums on disk, cheap snapshots, quotas, and large records for multi-GB weight files. This page covers giving hf-mirror its own dataset with Docker or Kubernetes, without hand-managing a host directory in the compose file.
+The cache works on any filesystem, but ZFS is a good fit: checksums on disk, cheap snapshots, quotas, and large records for multi-GB weight files. This page covers giving hf-mirror its own dataset with Docker or Kubernetes, without hand-managing a host directory in the compose file, and [one dataset per replication project](#per-project-datasets) with ZFS-enforced quotas and snapshots.
 
 | | Docker | Kubernetes |
 |---|---|---|
@@ -27,7 +27,7 @@ Snapshots of the cache are cheap and consistent enough to roll back to (a blob o
 
 ## No root anywhere
 
-The image is distroless (no shell, no package manager) and runs as uid/gid `10001`. Nothing in either setup runs as root inside a container: no root init container, no root sidecar, no volume plugin. The only privileged step is a one-time `zfs create` and `chown` by the host admin.
+The image is distroless (no shell, no package manager) and runs as uid/gid `10001`. Nothing in either setup runs as root inside a container: no root init container, no root sidecar, no volume plugin. The only privileged step is a one-time `zfs create` and `chown` by the host admin. With [per-project datasets](#per-project-datasets), `hf-mirror zfs sync` also runs as root, but on the host, from a systemd timer, outside any container.
 
 A new dataset's root is owned by `root:root` with mode `0755`, so the mirror can't write to it until it is handed over:
 
@@ -122,6 +122,80 @@ To grow the cache, raise the PVC's `storage` (the class allows expansion) and `H
 
 ZFS LocalPV volumes live on one node. For the two-node HA setup in [deployment.md](deployment.md#4-two-front-nodes--vip--shared-storage-ha), keep the dataset on the storage box and share it over NFS (an NFS CSI driver or a static NFS PV with `ReadWriteMany`) instead.
 
-## Possible follow-up
+## Per-project datasets
 
-The mirror doesn't know it runs on ZFS. A ZFS-aware mode could give each replication project its own child dataset with a matching `quota`, so ZFS enforces project quotas and per-project snapshots become possible. That isn't implemented; open an issue if you want it.
+By default every cached file lives in one directory, `blobs/`, and a replication project's quota is only the mirror's own check. With `project_storage` the mirror can keep each project's pinned files in a store of its own, `cache_dir/stores/<project>/`, and on ZFS that store can be a dataset:
+
+| `project_storage` | Where a project's files go | Quota enforced by | Works on |
+|---|---|---|---|
+| `shared` (default) | `blobs/`, with everything else | the mirror (before downloading) | anything |
+| `directories` | `stores/<project>/`, created by the mirror | the mirror | anything: local disk, NFS, an iSCSI LUN with ext4/xfs, a ZFS dataset |
+| `datasets` | `stores/<project>/`, once it is a separate mount | the mirror, then ZFS (`refquota`) | a ZFS dataset on the host, or exported over NFS from the storage box |
+
+Set it with `project_storage = "datasets"` in the config file or `HF_MIRROR_PROJECT_STORAGE=datasets`.
+
+How it works, in every mode but `shared`:
+
+- Files are always downloaded into `blobs/` and verified there. At the end of each sync, the node that ran it *settles* the project's store: files the project no longer pins go back to `blobs/` (where LRU eviction can drop them), then every pinned file is moved in. A store holds exactly the project's pinned files, so a snapshot of it is a complete copy of the project.
+- Moves are hard links when the store is on the same filesystem as `blobs/` (`directories`), so they cost nothing. Between datasets they are copies, written to a temp name, synced and renamed. On OpenZFS 2.2 or later with block cloning enabled, that copy within one pool can be a clone that takes no extra space or time; otherwise each pinned file is written twice, once.
+- Readers look in `blobs/` first, then in the stores. Nothing is ever downloaded into a store.
+- A file pinned by two projects is in both stores (one inode with `directories`, two copies with `datasets`, so each dataset's quota and snapshots stay self-contained).
+- `max_cache_size` and eviction only apply to `blobs/`: files that moved into a store no longer count against it.
+- Every 5 minutes, each node also settles projects nobody is syncing (catches up after a crash, or once a new dataset appears) and empties the stores of deleted projects back into `blobs/`.
+- `GET /_mirror/projects/<name>` (and the MCP `list_projects` tool) shows `storage`: the mode, whether the store is ready, its files and bytes, and for a separate filesystem its size and free space (for a dataset with a `refquota`, the quota). The run record has a `storage` line saying what the last settle did. `GET /_mirror/usage` adds `project_store_bytes` per repo.
+
+### `datasets`: the mirror stays unprivileged
+
+Creating and mounting a dataset needs root, and the container never gets it: no `/dev/zfs`, no capabilities, uid 10001, read-only root filesystem. Instead, the same binary has a host-side command that runs **on the machine that owns the pool**, as root:
+
+```bash
+# Once, before starting the mirror with project_storage = "datasets":
+hf-mirror zfs init --dataset tank/hf-mirror
+# Then every few minutes (systemd timer below):
+hf-mirror --config /etc/hf-mirror/config.toml zfs sync --dataset tank/hf-mirror
+```
+
+- `init` creates `tank/hf-mirror/stores`, mounted at `<cache>/stores`, owned by root with mode `0755` and `setuid=off,exec=off,devices=off`. Because it is a mountpoint owned by root, the mirror can read it but cannot create, rename or replace anything in it. That matters: mounting follows symlinks, and the rest of the cache directory belongs to uid 10001.
+- `sync` reads the projects (the `--config` file's `[[projects]]` plus API projects in `<cache>/projects/`) and, for each one:
+  - creates `tank/hf-mirror/stores/<project>` with `recordsize=1M`, `compression=off`, `atime=off`, `xattr=sa`, `setuid=off`, `exec=off`, `devices=off`, and `refquota` = the project quota + 2% + 1 GiB (none without a quota), then hands its root to `10001:10001` (`--uid`/`--gid` to change, for example with userns remapping);
+  - updates `refquota` when the project quota changes;
+  - after each sync that finished (`done` or `partial`), takes a snapshot `@hf-mirror-sync-YYYYMMDD-HHMMSS` (UTC) and keeps the last 7 (`--keep-snapshots`, 0 disables). It only ever destroys snapshots with that prefix;
+  - reports datasets of deleted projects, and never destroys them: the mirror moves their files back to `blobs/`, then `zfs destroy -r` is yours to run.
+- `-o PROP=VALUE` overrides a property of new datasets, `--dry-run` prints the `zfs` commands instead of running them.
+- Everything it reads from the cache directory is written by the mirror, so it treats it as untrusted: files are opened with `openat` and `O_NOFOLLOW` (a symlink planted there is not followed), project names are validated like the mirror does, sizes are capped, and `zfs` is run with an argument list, never a shell.
+
+Until a project's dataset exists and is mounted, the mirror leaves its files in `blobs/` (still pinned) and says so in the project's `storage` status. It never creates `stores/<project>` itself in this mode, and an unmounted dataset's empty mountpoint is ignored, so nothing lands on the parent dataset by accident.
+
+**Why root and not `zfs allow`?** Delegation lets a non-root user create datasets, set quotas and take snapshots, but on Linux a delegated user cannot mount: `zfs create` then fails with "filesystem successfully created, but it may only be mounted by root". The mirror needs the dataset mounted, so creation stays with root, on the host, outside the container. If you prefer to create project datasets by hand, snapshots alone can be delegated to an unprivileged host user (`zfs allow -u hfsnap snapshot,destroy,mount tank/hf-mirror/stores`; `mount` is required by `destroy` but no mount happens) and that user can run `hf-mirror zfs sync --keep-snapshots 7` with datasets already in place. A chown is still needed once per new dataset.
+
+**Compression.** `compression=off` is the default for project datasets, as weights don't compress. One cost: with compression off, ZFS stores a file's last record at full `recordsize`, so each file over 1 MiB can waste up to 1 MiB. The 2% + 1 GiB `refquota` headroom covers that for typical repos. `-o compression=lz4` (or `zle`) removes the padding for almost no CPU.
+
+#### systemd on the host
+
+Install the binary on the host from the image (it is static):
+
+```bash
+id=$(docker create ghcr.io/blivioniag/hf-mirror:latest)
+docker cp "$id":/usr/local/bin/hf-mirror /usr/local/sbin/hf-mirror && docker rm "$id"
+```
+
+Then [`deploy/systemd/hf-mirror-zfs.service`](../deploy/systemd/hf-mirror-zfs.service) and [`hf-mirror-zfs.timer`](../deploy/systemd/hf-mirror-zfs.timer) run `zfs sync` every 2 minutes:
+
+```bash
+cp deploy/systemd/hf-mirror-zfs.{service,timer} /etc/systemd/system/
+systemctl edit hf-mirror-zfs.service   # set HF_MIRROR_ZFS_DATASET, config path
+systemctl enable --now hf-mirror-zfs.timer
+journalctl -u hf-mirror-zfs.service
+```
+
+The unit runs as root but keeps only the capabilities `zfs` needs (`CAP_SYS_ADMIN` for the ioctl and mount, `CAP_CHOWN`, `CAP_FOWNER`, `CAP_DAC_OVERRIDE`), with no network and `/dev/zfs` as its only device. It can't use `ProtectSystem=` or `PrivateTmp=`: those give the service its own mount namespace, and the datasets it mounts would not be visible to the rest of the host.
+
+#### Docker
+
+The container must see datasets that are mounted after it started. The cache volume in [`docker-compose.zfs.yml`](../docker/docker-compose.zfs.yml) is a plain bind of the cache dataset, which does not carry mounts below it, so `stores/` gets a bind mount of its own with `propagation: rslave`: datasets mounted on the host later appear in the container, and nothing propagates back. Uncomment the `stores` lines in the compose file. If Docker refuses with "not a shared or slave mount", make the host mount shared once: `mount --make-rshared /tank/hf-mirror` (systemd hosts usually are already).
+
+#### NFS, iSCSI, Kubernetes
+
+- **NFS export of a ZFS dataset** (the HA setup in [deployment.md](deployment.md)): run `hf-mirror zfs` on the storage box, where the pool is. Project datasets must be exported with their parent: with `sharenfs` set on `tank/hf-mirror`, children inherit it; with `/etc/exports`, add `crossmnt` to the parent's export. NFSv4 clients then see each dataset as its own filesystem, so `datasets` works on every node, and ZFS enforces the quotas on the server. The mirror's locks (create-exclusive lock files with leases) and renames all stay inside one filesystem, which is what NFS makes atomic; moves between `blobs/` and a store are copy + rename, never a cross-filesystem rename. Check `storage.separate_filesystem` in `GET /_mirror/projects/<name>` on a client after the first `zfs sync`.
+- **iSCSI zvol (ext4/xfs on top)**: to the mirror it is an ordinary disk. Use `shared` or `directories`. Set the size on the zvol (`volsize`) and snapshot the zvol from the storage box (with the filesystem frozen or the mirror stopped for a consistent snapshot).
+- **Kubernetes with OpenEBS ZFS LocalPV**: one PVC is one dataset, and the pod can't mount new ones without privileges. Use `directories` there. A per-project setup is possible with a `hostPath` volume for `stores/` and `mountPropagation: HostToContainer`, with `hf-mirror zfs` on the node, but that ties the pod to the node.

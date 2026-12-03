@@ -156,7 +156,7 @@ impl AppState {
         };
         Ok(Self {
             xet,
-            store: Store::new(&config.cache_dir)?,
+            store: Store::new(&config.cache_dir)?.with_project_storage(config.project_storage),
             access: AccessControl::new(&config.access)?,
             hosts: crate::hosts::HostPolicy::new(&config.allowed_hosts),
             metrics: Metrics::default(),

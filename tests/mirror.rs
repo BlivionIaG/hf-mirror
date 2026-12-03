@@ -1870,3 +1870,183 @@ async fn upstream_body_and_send_failures_are_counted_once() {
     assert_eq!(m["hfmirror_upstream_errors_total{kind=\"connect\"}"], 1.0);
     assert_eq!(m["hfmirror_upstream_errors_total{kind=\"body\"}"], 0.0);
 }
+
+async fn get_weights(base: &str) -> Vec<u8> {
+    let resp = client()
+        .get(format!("{base}/org/model/resolve/main/weights.bin"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    resp.bytes().await.unwrap().to_vec()
+}
+
+async fn wait_for(what: &str, cond: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test]
+async fn project_stores_hold_exactly_the_pinned_files() {
+    use std::os::unix::fs::MetadataExt;
+    let hub = fake_hub(300_000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |c| {
+        c.admin_token = Some(ADMIN.into());
+        c.project_storage = hf_mirror::config::ProjectStorage::Directories;
+    })
+    .await;
+    let shared = dir.path().join("blobs").join(hub.sha());
+    let store = |p: &str| dir.path().join("stores").join(p).join("blobs");
+
+    // Cached by a client first: the sync then moves it out of the shared cache.
+    assert_eq!(get_weights(&base).await, hub.weights);
+    assert!(shared.is_file());
+    for name in ["llms", "other"] {
+        let (status, p) = admin_json(
+            reqwest::Method::PUT,
+            format!("{base}/_mirror/projects/{name}"),
+            Some(serde_json::json!({ "repos": [{ "repo": "org/model" }] })),
+        )
+        .await;
+        assert_eq!(status, 200, "{p}");
+        assert_eq!(p["storage"]["mode"], "directories");
+    }
+    admin_json(
+        reqwest::Method::POST,
+        format!("{base}/_mirror/projects/llms/sync"),
+        None,
+    )
+    .await;
+    let p = wait_project(&base, "llms").await;
+    assert_eq!(p["last_run"]["status"], "done", "{p}");
+    assert!(
+        p["last_run"]["storage"]
+            .as_str()
+            .unwrap()
+            .contains("2 files placed"),
+        "{p}"
+    );
+    assert_eq!(p["storage"]["files"], 2, "{p}");
+    assert_eq!(p["pinned_files"], 2, "{p}");
+    assert!(store("llms").join(hub.sha()).is_file());
+    assert!(!shared.exists(), "moved out of the shared cache");
+
+    // Served from the store, without downloading again.
+    let hits = hub.cdn_hits.load(Ordering::SeqCst);
+    assert_eq!(get_weights(&base).await, hub.weights);
+    assert_eq!(hub.cdn_hits.load(Ordering::SeqCst), hits);
+    assert!(!shared.exists());
+
+    // A second project pinning the same file gets its own link to it.
+    admin_json(
+        reqwest::Method::POST,
+        format!("{base}/_mirror/projects/other/sync"),
+        None,
+    )
+    .await;
+    let p = wait_project(&base, "other").await;
+    assert_eq!(p["last_run"]["status"], "done", "{p}");
+    let (a, b) = (
+        std::fs::metadata(store("llms").join(hub.sha())).unwrap(),
+        std::fs::metadata(store("other").join(hub.sha())).unwrap(),
+    );
+    assert_eq!(a.ino(), b.ino(), "same filesystem: hard link, no copy");
+    assert_eq!(hub.cdn_hits.load(Ordering::SeqCst), hits);
+
+    // Disk usage counts store files for their repo, not against the shared cache.
+    let (_, usage) = admin_json(reqwest::Method::GET, format!("{base}/_mirror/usage"), None).await;
+    assert_eq!(usage["project_storage"], "directories", "{usage}");
+    assert_eq!(usage["cache"]["blob_bytes"], 0, "{usage}");
+    assert_eq!(
+        usage["repos"][0]["project_store_bytes"],
+        (hub.weights.len() + CONFIG_JSON.len()) as u64,
+        "{usage}"
+    );
+
+    // Deleting a project empties and removes its store; the other one keeps its copy.
+    admin_json(
+        reqwest::Method::DELETE,
+        format!("{base}/_mirror/projects/llms"),
+        None,
+    )
+    .await;
+    let gone = dir.path().join("stores/llms");
+    wait_for("the deleted project's store to go", || !gone.exists()).await;
+    assert!(store("other").join(hub.sha()).is_file());
+    assert!(!shared.exists());
+
+    // Unpinned by a new definition: back to the shared cache, where eviction applies.
+    admin_json(
+        reqwest::Method::PUT,
+        format!("{base}/_mirror/projects/other"),
+        Some(serde_json::json!({ "repos": [{ "repo": "org/model", "include": ["*.json"] }] })),
+    )
+    .await;
+    admin_json(
+        reqwest::Method::POST,
+        format!("{base}/_mirror/projects/other/sync"),
+        None,
+    )
+    .await;
+    let p = wait_project(&base, "other").await;
+    assert_eq!(p["last_run"]["status"], "done", "{p}");
+    assert!(!store("other").join(hub.sha()).exists());
+    assert!(shared.is_file(), "released to the shared cache");
+    assert_eq!(get_weights(&base).await, hub.weights);
+    assert_eq!(hub.cdn_hits.load(Ordering::SeqCst), hits);
+}
+
+#[tokio::test]
+async fn dataset_stores_are_only_used_once_mounted() {
+    let hub = fake_hub(1000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |c| {
+        c.admin_token = Some(ADMIN.into());
+        c.project_storage = hf_mirror::config::ProjectStorage::Datasets;
+    })
+    .await;
+    admin_json(
+        reqwest::Method::PUT,
+        format!("{base}/_mirror/projects/llms"),
+        Some(serde_json::json!({ "repos": [{ "repo": "org/model" }] })),
+    )
+    .await;
+    admin_json(
+        reqwest::Method::POST,
+        format!("{base}/_mirror/projects/llms/sync"),
+        None,
+    )
+    .await;
+    let p = wait_project(&base, "llms").await;
+    assert_eq!(p["last_run"]["status"], "done", "{p}");
+    assert_eq!(p["storage"]["ready"], false, "{p}");
+    assert!(
+        p["last_run"]["storage"]
+            .as_str()
+            .unwrap()
+            .contains("not a dataset of its own"),
+        "{p}"
+    );
+    // Not created by the mirror (the host creates the dataset), files stay shared and pinned.
+    assert!(!dir.path().join("stores/llms").exists());
+    assert!(dir.path().join("blobs").join(hub.sha()).is_file());
+    assert_eq!(p["pinned_files"], 2);
+
+    // A plain directory where the dataset should be (not mounted) is not used either.
+    std::fs::create_dir_all(dir.path().join("stores/llms")).unwrap();
+    admin_json(
+        reqwest::Method::POST,
+        format!("{base}/_mirror/projects/llms/sync"),
+        None,
+    )
+    .await;
+    let p = wait_project(&base, "llms").await;
+    assert_eq!(p["storage"]["ready"], false, "{p}");
+    assert!(!dir.path().join("stores/llms/blobs").exists());
+}
