@@ -8,8 +8,7 @@ A small, single-binary cache for the Hugging Face Hub. Point every machine on yo
 </picture>
 
 - **Works with the official tools.** `huggingface_hub`, `hf download`, `transformers`, `diffusers`, vLLM, etc. You just set `HF_ENDPOINT`.
-- **XET-backed repos supported.** Most of the Hub is stored on XET now. By default the mirror fetches those files once and serves them over plain HTTP, and clients with `hf_xet` installed fall back to that path automatically, so nothing bypasses the mirror.
-- **Optional chunk-level XET cache.** With `xet = true` the mirror also acts as the XET storage server for `hf_xet` clients: they fetch deduplicated chunks from it, so a new revision or a fine-tune that shares most of its weights with something already cached only downloads the chunks that changed. Chunks are checked against the file's XET hash.
+- **XET-backed repos supported.** Most of the Hub is stored on XET now. The mirror acts as the XET storage server for `hf_xet` clients by default, caching deduplicated chunk ranges so a new revision or a fine-tune that shares most of its weights with something already cached only downloads the chunks that changed. Chunks are checked against the file's XET hash, and plain HTTP clients (or mirrors run with `xet = false` / `--no-xet` / `HF_MIRROR_XET=false`) still download whole verified files over HTTP so nothing bypasses the mirror.
 - **Integrity checked.** Each file is verified against the Hub's checksum before it's cached (sha256 for LFS/XET files, git sha1 for regular files). A corrupt download is thrown away and never served as complete.
 - **Streams while downloading.** The first client gets bytes as they arrive. Other clients asking for the same file at the same time join the same download, and range requests work too.
 - **Resumable.** Interrupted downloads continue from the partial file.
@@ -53,7 +52,7 @@ Everything works without a config file. Settings come from flags, environment va
 | `--max-cache-size` | `HF_MIRROR_MAX_CACHE_SIZE` | none | Size limit for cached files (`2TB`, `500GiB`); least recently used, unpinned files are evicted past it |
 | `--admin-token` | `HF_MIRROR_ADMIN_TOKEN` | none | Enables the admin API and MCP endpoint (16+ chars) |
 | `--allowed-hosts` | `HF_MIRROR_ALLOWED_HOSTS` | none | Extra host names clients use in `HF_ENDPOINT` (comma-separated, `*.example.com` ok) |
-| `--xet` | `HF_MIRROR_XET` | `false` | Chunk-level XET cache for `hf_xet` clients |
+| `--xet` | `HF_MIRROR_XET` | `true` | Chunk-level XET cache for `hf_xet` clients (`--no-xet` or `HF_MIRROR_XET=false` disables) |
 | `--public-url` | `HF_MIRROR_PUBLIC_URL` | none | URL clients reach the mirror at, for XET URLs behind a TLS reverse proxy |
 | `--config` | `HF_MIRROR_CONFIG` | none | TOML file: also `revision_ttl_secs`, `max_concurrent_downloads`, `[access]`, `[[projects]]` |
 

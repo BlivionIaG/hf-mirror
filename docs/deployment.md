@@ -61,7 +61,7 @@ Set this once per machine, for example in `~/.bashrc`, `/etc/environment` or the
 export HF_ENDPOINT=http://mirror.lan:8080
 ```
 
-That covers `hf` / `huggingface-cli`, `huggingface_hub`, `transformers`, `diffusers`, `datasets`, `sentence-transformers`, vLLM, TGI, and anything else built on `huggingface_hub`. Nothing else needs to change. `hf_xet` can stay installed: by default the mirror makes it fall back to plain HTTP, and with `xet = true` it fetches deduplicated chunks from the mirror instead (see below).
+That covers `hf` / `huggingface-cli`, `huggingface_hub`, `transformers`, `diffusers`, `datasets`, `sentence-transformers`, vLLM, TGI, and anything else built on `huggingface_hub`. Nothing else needs to change. `hf_xet` can stay installed: by default (`xet = true`) it fetches deduplicated chunks from the mirror (see below), or with `xet = false` it falls back to plain HTTP whole files.
 
 Each client still keeps its own `~/.cache/huggingface`. To avoid duplicating weights on the client too, point several tools at the same `HF_HOME`.
 
@@ -74,7 +74,7 @@ curl -s http://mirror.lan:8080/metrics | grep hfmirror_
 
 ### Chunk-level XET cache
 
-`xet = true` (or `HF_MIRROR_XET=true`) turns on the [XET chunk cache](architecture.md#xet-chunk-cache). Clients with `hf_xet` (installed by default with recent `huggingface_hub`) then download XET files chunk by chunk from the mirror, and anything sharing chunks with what is already cached, such as the next revision of a model or a fine-tune of it, only costs the chunks that differ. Clients without `hf_xet` keep getting whole files.
+`xet = true` (`HF_MIRROR_XET=true`, enabled by default) turns on the [XET chunk cache](architecture.md#xet-chunk-cache). Clients with `hf_xet` (installed by default with recent `huggingface_hub`) then download XET files chunk by chunk from the mirror, and anything sharing chunks with what is already cached, such as the next revision of a model or a fine-tune of it, only costs the chunks that differ. Clients without `hf_xet` keep getting whole files; set `xet = false` (or `HF_MIRROR_XET=false` / `--no-xet`) to disable chunk caching and serve all clients whole files over plain HTTP.
 
 - The URLs given to `hf_xet` are built from the `Host` the client used, over `http://`. Behind a TLS reverse proxy, set `public_url = "https://hf.example.com"`.
 - Nodes sharing `cache_dir` share the key in `xet/secret`, so a token issued by one node works on the others. Keep that file private: it seals the upstream XET tokens handed out to clients.

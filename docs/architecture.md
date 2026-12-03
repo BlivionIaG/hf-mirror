@@ -184,8 +184,8 @@ Most Hub repos now store large files in XET: files are cut into content-defined 
 
 The mirror never relays upstream's XET headers or tokens, from resolve or from `/api` (a token would be made from the mirror's `HF_TOKEN`, and the client would then bypass the mirror). What happens instead depends on `xet`:
 
-- **`xet = false` (default): whole files.** `huggingface_hub` treats the file as a normal HTTP download and GETs it from the mirror. `xetHash` is removed from API file listings too, because recent `huggingface_hub` versions use them to skip the HEAD. Upstream, the mirror downloads the file through the Hub's XET bridge (the resolve URL redirects there and serves the reassembled file over plain HTTP). The etag is still the file's sha256, so verification works as for LFS.
-- **`xet = true`: chunk-level XET cache.** The mirror plays the XET CAS server for `hf_xet` clients, below.
+- **`xet = true` (default): chunk-level XET cache.** The mirror plays the XET CAS server for `hf_xet` clients, below.
+- **`xet = false`: whole files.** `huggingface_hub` treats the file as a normal HTTP download and GETs it from the mirror. `xetHash` is removed from API file listings too, because recent `huggingface_hub` versions use them to skip the HEAD. Upstream, the mirror downloads the file through the Hub's XET bridge (the resolve URL redirects there and serves the reassembled file over plain HTTP). The etag is still the file's sha256, so verification works as for LFS.
 
 ## XET chunk cache
 

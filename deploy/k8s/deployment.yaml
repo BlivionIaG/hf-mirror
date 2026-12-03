@@ -43,8 +43,11 @@ spec:
               value: UTC   # local time for replication project schedules, e.g. Europe/Paris
             - name: HF_MIRROR_MAX_CACHE_SIZE
               value: 1800GB   # ~10% under the PVC size
+            # Chunk-level XET cache is enabled by default; set to "false" to serve whole HTTP files.
             # - name: HF_MIRROR_XET
-            #   value: "true"
+            #   value: "false"
+            # - name: HF_MIRROR_PUBLIC_URL
+            #   value: "https://hf.example.com"   # required behind a TLS Ingress/proxy
             # Secrets, from:
             #   kubectl -n hf-mirror create secret generic hf-mirror \
             #     --from-literal=HF_TOKEN=hf_xxx \
