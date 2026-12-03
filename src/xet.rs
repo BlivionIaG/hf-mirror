@@ -386,19 +386,23 @@ fn load_or_create_key(path: &Path) -> anyhow::Result<[u8; 32]> {
     }
     let mut key = [0u8; 32];
     getrandom::fill(&mut key).map_err(|e| anyhow::anyhow!("no OS randomness: {e}"))?;
+    // Written in full to a temp file, then linked into place: `link` fails if the name exists,
+    // so concurrent first starts agree on one key, and nobody can read a half-written one.
+    let tmp = sibling(path, &format!(".tmp.{}", std::process::id()));
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
+    opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    match opts.open(path) {
-        Ok(mut f) => {
-            std::io::Write::write_all(&mut f, hex::encode(key).as_bytes())?;
-            f.sync_all()?;
-            Ok(key)
-        }
+    let written = opts.open(&tmp).and_then(|mut f| {
+        std::io::Write::write_all(&mut f, hex::encode(key).as_bytes())?;
+        f.sync_all()
+    });
+    let linked = written.and_then(|()| std::fs::hard_link(&tmp, path));
+    let _ = std::fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Ok(key),
         // Another node created it first: use theirs.
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            std::thread::sleep(Duration::from_millis(100));
             let s = std::fs::read_to_string(path)?;
             parse(&s).ok_or_else(|| anyhow::anyhow!("{} is corrupt", path.display()))
         }
