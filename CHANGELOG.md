@@ -6,7 +6,7 @@ Upgrading from 0.2.0 needs no config change. The cache directory format is uncha
 
 ### Changed
 - The `/api` response cache is now bounded. Entries older than 30 days are pruned first, then the oldest past 1 GiB. Each node prunes hourly and after writing 64 MiB of new entries.
-- The server now requires request headers within 30 s, which also closes idle kept-alive connections. On `SIGTERM` (`docker stop`, systemd) it shuts down gracefully, giving in-flight requests up to 8 s.
+- Over HTTP/1 the server now requires request headers within 30 s, which also closes idle kept-alive connections; HTTP/2 connections get keep-alive pings. On `SIGTERM` (`docker stop`, systemd) it shuts down gracefully, giving in-flight requests up to 8 s.
 - TLS now uses the `ring` backend instead of `aws-lc-rs`. With a size-optimized release profile (hashing and crypto crates still at `opt-level = 3`), the binary is about half its previous size.
 - `RUST_LOG` takes a level or `target=level` pairs. An invalid value falls back to `hf_mirror=info`.
 - The minimum supported Rust version is now 1.88.

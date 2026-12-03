@@ -49,7 +49,7 @@ A systemd unit is straightforward: `ExecStart=/usr/local/bin/hf-mirror --cache-d
 ### Stopping and timeouts
 
 - On `SIGTERM` (`docker stop`, systemd) or Ctrl-C the mirror stops accepting connections and gives in-flight requests up to 8 s to finish, inside Docker's default 10 s. A download cut short is resumed from its partial file by the next request, on any node.
-- Clients must send their request headers within 30 s, which is also how long an idle kept-alive HTTP/1 connection stays open. Responses themselves have no time limit, so slow downloads of large files are fine.
+- Over HTTP/1, clients must send their request headers within 30 s, which is also how long an idle kept-alive connection stays open. HTTP/2 connections are kept in check with keep-alive pings instead. Responses themselves have no time limit, so slow downloads of large files are fine.
 
 ## 2. Clients
 
