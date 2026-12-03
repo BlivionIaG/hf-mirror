@@ -98,6 +98,8 @@ flowchart TD
     CM -- no --> G504["504 OfflineCacheMiss"]
 ```
 
+Concurrent lookups of the same file (and token scope) on one node are coalesced: the first one asks upstream, the others wait for it and reuse its answer.
+
 Response headers: `X-Repo-Commit`, `ETag` and `X-Linked-Etag` (both set to the etag), `X-Linked-Size`, `Content-Length` and `Accept-Ranges: bytes`. It returns 200 with no `Location`, so the client's next GET comes back to the mirror instead of going to the CDN.
 
 ### 2. `GET` on the same URL: bytes
@@ -210,10 +212,10 @@ sequenceDiagram
 
 - **Tokens and URLs are sealed.** The token given to the client and the `c=` capability in each fetch URL are XChaCha20-Poly1305 ciphertexts made with the key in `xet/secret` (created on first start, shared by nodes using the same `cache_dir`). They carry the repo, the token scope, an expiry, and the upstream CAS token or presigned URL. Clients can't read or alter them, so the mirror only ever fetches URLs upstream gave it, and the mirror's `HF_TOKEN` never leaks. Allow/deny rules are checked again on every reconstruction and fetch. An expired fetch URL gets a 403, which makes `hf_xet` ask for a fresh reconstruction.
 - **Cache unit: a xorb chunk range.** `xet/xorbs/<xx>/<xorb>/<start>-<end>` holds chunks `[start, end)` of a xorb exactly as upstream serves them (compressed). A request for chunks `[a, b)` is served from any cached ranges of that xorb that together cover it, so a file sharing chunks with an already cached one only downloads what's new. Downloads reuse the blob machinery: a `.lock` lease, a `.part` that other requests (on any node) stream from, resume after errors.
-- **Integrity.** Before a range is published, every chunk is parsed and decompressed (LZ4 / byte-grouped LZ4) and must match its declared size and the expected chunk count; each chunk's hash goes to `<range>.hashes`. Chunk hashes can only be checked as a whole: once every chunk of a file is in the cache, the mirror recomputes the file's XET hash (the Merkle tree over its chunk hashes) and compares it to the hash the client asked for. On a match the ranges get a `.verified` marker; on a mismatch the unverified ranges are deleted. An unverified range (for example one only fetched by a client reading part of a file) is reused for 6 h, then fetched again.
+- **Integrity.** Before a range is published, every chunk is parsed and decompressed (LZ4 / byte-grouped LZ4) and must match its declared size and the expected chunk count; each chunk's hash goes to `<range>.hashes`. Chunk hashes can only be checked as a whole: once every chunk of a file is in the cache, the mirror recomputes the file's XET hash (the Merkle tree over its chunk hashes) and compares it to the hash the client asked for. On a match the ranges get a `.verified` marker; on a mismatch the unverified ranges are deleted. An unverified range (for example one only fetched by a client reading part of a file) is reused for 6 h, then fetched again. Verification is attempted after every range download and reconstruction request, so it is coalesced per file (one pass at a time, rerun once if a range lands meanwhile), and a node remembers the first term it found missing and checks that one first, so passes made while a file is still downloading stop after one lookup.
 - **Offline and upstream down.** Each reconstruction is stored without its URLs (`xet/recon/`), and `xet/bind/<repo>/<scope>/<file>` records which repo, for which token scope, contains which file (learned from upstream's answers). When upstream can't be reached, the token route still issues a short-lived token, and a reconstruction is served from the cache only to a caller whose repo is known to hold that file. Ranged reconstruction requests are cut locally at chunk boundaries, the way the CAS does it.
 - **Protocol coverage.** Read-only: reconstructions (`v1` and `v2`, with `Range`) and range fetches. Uploads, shard and global-dedup queries are not served, and `xet-write-token` is refused like every other write. The mirror asks upstream for `v1` reconstructions.
-- **Eviction (not implemented yet).** A range with its `.hashes`/`.verified` siblings is the unit: deleting one only means the next request downloads it again. `xet/recon/` and `xet/bind/` are small and can be kept.
+- **Eviction.** A range with its `.hashes`/`.verified` siblings is the unit: deleting one only means the next request downloads it again. `xet/recon/` and `xet/bind/` are small and can be kept.
 
 Plain HTTP clients (no `hf_xet`) keep using the whole-file path, and the two caches are separate: a file in `blobs/` isn't reused for XET clients, and cached chunks aren't used to rebuild a file for HTTP clients.
 
@@ -225,6 +227,7 @@ Plain HTTP clients (no `hf_xet`) keep using the whole-file path, and the two cac
 | Regular git file (config.json, tokenizer…) | git blob sha1 (40 hex) | sha1 of `"blob <size>\0" + content` |
 | Unknown etag shape (not seen on the Hub) | — | refused (`502`), never cached |
 
+- The checksum is computed while the bytes are written. After a resume, only the part already on disk is read back first, so a finished download is never re-read in full before it is published.
 - The size is also enforced: upstream sending more bytes than `X-Linked-Size` aborts the download.
 - On a mismatch the `.part` is deleted and the download retried. Readers get an error instead of the last bytes, so no client ever receives a complete-looking corrupt file, and nothing bad lands in `blobs/`.
 - `sync_all` runs before the rename, so a power cut can't leave a truncated blob behind.

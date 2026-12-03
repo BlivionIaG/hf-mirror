@@ -54,6 +54,9 @@ pub struct AppState {
     pub(crate) download_client: reqwest::Client,
     pub(crate) download_slots: Semaphore,
     revisions: Mutex<HashMap<ResolvePath, (FileMeta, Instant)>>,
+    /// Upstream metadata lookups in flight, per file and token scope: concurrent requests for
+    /// the same file wait for the first one's answer instead of each asking upstream.
+    meta_inflight: Mutex<HashMap<InflightKey, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) jobs: crate::admin::Jobs,
     pub(crate) projects: crate::projects::Projects,
     /// XET CAS front (`config.xet`).
@@ -61,6 +64,9 @@ pub struct AppState {
 }
 
 pub type SharedState = Arc<AppState>;
+
+/// A file and the token scope its metadata is looked up with.
+type InflightKey = (ResolvePath, Option<String>);
 
 pub fn router(config: Config) -> anyhow::Result<Router> {
     let state = Arc::new(AppState::new(config)?);
@@ -131,6 +137,7 @@ impl AppState {
             download_client,
             download_slots: Semaphore::new(config.max_concurrent_downloads.max(1)),
             revisions: Mutex::new(HashMap::new()),
+            meta_inflight: Mutex::new(HashMap::new()),
             jobs: crate::admin::Jobs::default(),
             projects: crate::projects::Projects::new(&config)?,
             config,
@@ -419,6 +426,16 @@ async fn file_meta(
         return cached_meta(state, rp, scope.as_deref()).await;
     }
 
+    // One upstream lookup per file at a time. Whoever waited reuses its answer: it was
+    // obtained after they asked, so it is as fresh as their own would be (whatever the TTL).
+    let asked_at = Instant::now();
+    let _turn = InflightTurn::take(state, (rp.clone(), scope.clone())).await;
+    if let Some((meta, at)) = state.revisions.lock().unwrap().get(rp) {
+        if (*at >= asked_at || at.elapsed() < ttl) && visible(meta) {
+            return Ok(meta.clone());
+        }
+    }
+
     let url = rp.upstream_url(&state.config.upstream, &rp.revision);
     let mut req = state
         .api_client
@@ -511,6 +528,46 @@ async fn file_meta(
         }
     }
     Err(builder.body(Body::empty()).unwrap_or_else(internal))
+}
+
+/// Holds the per-file metadata lookup gate (see `AppState::meta_inflight`) until dropped.
+struct InflightTurn<'a> {
+    state: &'a AppState,
+    key: InflightKey,
+    gate: Arc<tokio::sync::Mutex<()>>,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl<'a> InflightTurn<'a> {
+    async fn take(state: &'a AppState, key: InflightKey) -> Self {
+        let gate = state
+            .meta_inflight
+            .lock()
+            .unwrap()
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        let guard = gate.clone().lock_owned().await;
+        Self {
+            state,
+            key,
+            gate,
+            _guard: guard,
+        }
+    }
+}
+
+impl Drop for InflightTurn<'_> {
+    fn drop(&mut self) {
+        // Waiters already hold the gate; later requests start a fresh one.
+        let mut inflight = self.state.meta_inflight.lock().unwrap();
+        if inflight
+            .get(&self.key)
+            .is_some_and(|g| Arc::ptr_eq(g, &self.gate))
+        {
+            inflight.remove(&self.key);
+        }
+    }
 }
 
 async fn cached_meta(
@@ -845,6 +902,10 @@ fn strip_xet_hashes(body: bytes::Bytes) -> bytes::Bytes {
             serde_json::Value::Array(items) => items.iter_mut().fold(false, |c, i| strip(i) | c),
             _ => false,
         }
+    }
+    // Most listings have no XET files: don't parse and re-serialize those.
+    if !body.windows(9).any(|w| w == b"\"xetHash\"") {
+        return body;
     }
     let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&body) else {
         return body;

@@ -625,6 +625,10 @@ impl Download {
     /// Stream `body` into the part file starting at `offset` (truncating anything after it),
     /// verify size + hash once complete, then publish the blob. Returns Ok(false) if the
     /// stream ended early (resumable), Err on integrity failure.
+    ///
+    /// The checksum is computed while writing (after re-reading only the part already on
+    /// disk, when resuming), so a finished download is not read back in full before it is
+    /// published.
     pub async fn write_from<S, E>(&mut self, offset: u64, body: S) -> Result<bool, String>
     where
         S: Stream<Item = Result<Bytes, E>> + Unpin,
@@ -632,6 +636,13 @@ impl Download {
     {
         let io = |e: std::io::Error| format!("write {}: {e}", self.part.display());
         self.file.set_len(offset).await.map_err(io)?;
+        let mut hasher = match self.check {
+            Check::Etag => Hasher::for_etag(&self.meta.etag, self.meta.size),
+            Check::XetChunks { .. } => None,
+        };
+        if let (Some(h), true) = (&mut hasher, offset > 0) {
+            h.update_from_file(&self.part, offset).await.map_err(io)?;
+        }
         self.file.seek(SeekFrom::Start(offset)).await.map_err(io)?;
         let mut written = offset;
         let mut buf = Vec::with_capacity(WRITE_BATCH);
@@ -640,6 +651,9 @@ impl Download {
         while let Some(chunk) = body.next().await {
             match chunk {
                 Ok(chunk) => {
+                    if let Some(h) = &mut hasher {
+                        h.update(&chunk);
+                    }
                     buf.extend_from_slice(&chunk);
                     if buf.len() >= WRITE_BATCH {
                         written += flush(&mut self.file, &mut buf).await.map_err(io)?;
@@ -672,10 +686,11 @@ impl Download {
                 return Ok(false);
             }
         }
-        self.finish().await.map(|_| true)
+        self.finish(hasher.map(Hasher::finish)).await.map(|_| true)
     }
 
-    async fn finish(&mut self) -> Result<(), String> {
+    /// `digest`: the content hash computed while writing, if it was.
+    async fn finish(&mut self, digest: Option<String>) -> Result<(), String> {
         if let Check::XetChunks { chunks } = self.check {
             let part = self.part.clone();
             let parsed =
@@ -691,7 +706,7 @@ impl Download {
                 .await
                 .map_err(|e| format!("write {}: {e}", hashes.display()))?;
         } else {
-            self.check_etag().await?;
+            self.check_etag(digest).await?;
         }
         self.file.sync_all().await.map_err(|e| e.to_string())?;
         tokio::fs::rename(&self.part, &self.blob)
@@ -700,10 +715,14 @@ impl Download {
         Ok(())
     }
 
-    async fn check_etag(&mut self) -> Result<(), String> {
-        let actual = hash_file(&self.part, &self.meta.etag, self.meta.size)
-            .await
-            .map_err(|e| format!("hash {}: {e}", self.part.display()))?;
+    async fn check_etag(&mut self, digest: Option<String>) -> Result<(), String> {
+        let actual = match digest {
+            Some(d) => Some(d),
+            // Not hashed while writing (git sha1 of a file of unknown size): read it back.
+            None => hash_file(&self.part, &self.meta.etag, self.meta.size)
+                .await
+                .map_err(|e| format!("hash {}: {e}", self.part.display()))?,
+        };
         match actual {
             Some(actual) if actual == self.meta.etag => {}
             Some(actual) => {
@@ -1043,20 +1062,27 @@ impl BlobReader {
     ) -> std::io::Result<impl Stream<Item = std::io::Result<Bytes>> + Send + 'static> {
         self.file.seek(SeekFrom::Start(start)).await?;
         let end = end.or(self.size);
-        let state = (self, start, end, false);
+        // One buffer per stream, reused once the consumer has dropped the previous chunk, and
+        // never zeroed (`read_buf` writes into spare capacity).
+        let state = (self, start, end, false, bytes::BytesMut::new());
         Ok(futures_util::stream::unfold(
             state,
-            |(mut r, pos, end, done)| async move {
+            |(mut r, pos, end, done, mut buf)| async move {
                 if done || end.is_some_and(|e| pos >= e) {
                     return None;
                 }
                 let want = end.map_or(READ_CHUNK, |e| READ_CHUNK.min((e - pos) as usize));
-                let mut buf = vec![0u8; want];
+                buf.clear();
+                buf.reserve(want);
                 loop {
-                    match r.file.read(&mut buf).await {
+                    match r
+                        .file
+                        .read_buf(&mut bytes::BufMut::limit(&mut buf, want))
+                        .await
+                    {
                         Ok(0) => {
                             if r.complete {
-                                return end.map(|_| (Err(eof_error()), (r, pos, end, true)));
+                                return end.map(|_| (Err(eof_error()), (r, pos, end, true, buf)));
                             }
                             // Writer still running? Published? Gone?
                             match r.published().await {
@@ -1065,7 +1091,7 @@ impl BlobReader {
                                     continue;
                                 }
                                 Ok(false) => {}
-                                Err(e) => return Some((Err(e), (r, pos, end, true))),
+                                Err(e) => return Some((Err(e), (r, pos, end, true, buf))),
                             }
                             let lock_alive = tokio::fs::try_exists(&r.lock).await.unwrap_or(false)
                                 && !lock_is_stale(&r.lock).await;
@@ -1077,21 +1103,20 @@ impl BlobReader {
                                         continue;
                                     }
                                     Ok(false) => {}
-                                    Err(e) => return Some((Err(e), (r, pos, end, true))),
+                                    Err(e) => return Some((Err(e), (r, pos, end, true, buf))),
                                 }
                                 let err = std::io::Error::other("upstream download failed");
-                                return Some((Err(err), (r, pos, end, true)));
+                                return Some((Err(err), (r, pos, end, true, buf)));
                             }
                             tokio::time::sleep(TAIL_POLL).await;
                         }
                         Ok(n) => {
-                            buf.truncate(n);
                             // Hold back the very last bytes of the file until the downloader has
                             // verified the checksum and published the blob, so a client never
                             // receives a complete-looking but corrupt file.
                             if !r.complete && r.size.is_some_and(|s| pos + n as u64 >= s) {
                                 if let Err(e) = r.wait_published().await {
-                                    return Some((Err(e), (r, pos, end, true)));
+                                    return Some((Err(e), (r, pos, end, true, buf)));
                                 }
                                 r.complete = true;
                             }
@@ -1113,9 +1138,10 @@ impl BlobReader {
                                     _ => {}
                                 }
                             }
-                            return Some((Ok(Bytes::from(buf)), (r, pos + n as u64, end, false)));
+                            let chunk = buf.split().freeze();
+                            return Some((Ok(chunk), (r, pos + n as u64, end, false, buf)));
                         }
-                        Err(e) => return Some((Err(e), (r, pos, end, true))),
+                        Err(e) => return Some((Err(e), (r, pos, end, true, buf))),
                     }
                 }
             },
@@ -1323,42 +1349,75 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(sha2::Sha256::digest(data))
 }
 
-/// Hash a file the way the Hub computes its etag: sha256 for LFS/XET files (64 hex chars),
-/// git blob sha1 for regular files (40 hex chars). `None` if the etag is neither.
-async fn hash_file(path: &Path, etag: &str, size: Option<u64>) -> std::io::Result<Option<String>> {
-    enum H {
-        Sha256(sha2::Sha256),
-        Sha1(sha1::Sha1),
+/// The Hub's etag hash: sha256 of the content for LFS/XET files (64 hex chars), git blob
+/// sha1 (`"blob {len}\0"` + content) for regular files (40 hex chars).
+enum Hasher {
+    Sha256(sha2::Sha256),
+    Sha1(sha1::Sha1),
+}
+
+impl Hasher {
+    /// `None` if `etag` is neither kind, or for a git sha1 whose length isn't known up front.
+    fn for_etag(etag: &str, size: Option<u64>) -> Option<Self> {
+        if is_hex(etag, 64) {
+            Some(Self::Sha256(sha2::Sha256::new()))
+        } else if is_hex(etag, 40) {
+            let mut h = sha1::Sha1::new();
+            h.update(format!("blob {}\0", size?).as_bytes());
+            Some(Self::Sha1(h))
+        } else {
+            None
+        }
     }
-    let mut h = if is_hex(etag, 64) {
-        H::Sha256(sha2::Sha256::new())
-    } else if is_hex(etag, 40) {
-        let len = match size {
-            Some(s) => s,
-            None => tokio::fs::metadata(path).await?.len(),
-        };
-        let mut h = sha1::Sha1::new();
-        h.update(format!("blob {len}\0").as_bytes());
-        H::Sha1(h)
-    } else {
+
+    fn update(&mut self, data: &[u8]) {
+        match self {
+            Self::Sha256(h) => h.update(data),
+            Self::Sha1(h) => h.update(data),
+        }
+    }
+
+    /// Feed the first `len` bytes of `path`.
+    async fn update_from_file(&mut self, path: &Path, len: u64) -> std::io::Result<()> {
+        let mut file = tokio::fs::File::open(path).await?.take(len);
+        let mut buf = vec![0u8; 1 << 20];
+        let mut read = 0;
+        loop {
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            self.update(&buf[..n]);
+            read += n as u64;
+        }
+        if read != len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "part file shorter than expected",
+            ));
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> String {
+        match self {
+            Self::Sha256(h) => hex::encode(h.finalize()),
+            Self::Sha1(h) => hex::encode(h.finalize()),
+        }
+    }
+}
+
+/// Hash a whole file the way the Hub computes its etag. `None` if the etag is neither kind.
+async fn hash_file(path: &Path, etag: &str, size: Option<u64>) -> std::io::Result<Option<String>> {
+    let len = match size {
+        Some(s) => s,
+        None => tokio::fs::metadata(path).await?.len(),
+    };
+    let Some(mut h) = Hasher::for_etag(etag, Some(len)) else {
         return Ok(None);
     };
-    let mut file = tokio::fs::File::open(path).await?;
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        match &mut h {
-            H::Sha256(h) => h.update(&buf[..n]),
-            H::Sha1(h) => h.update(&buf[..n]),
-        }
-    }
-    Ok(Some(match h {
-        H::Sha256(h) => hex::encode(h.finalize()),
-        H::Sha1(h) => hex::encode(h.finalize()),
-    }))
+    h.update_from_file(path, len).await?;
+    Ok(Some(h.finish()))
 }
 
 #[cfg(test)]
@@ -1384,6 +1443,28 @@ mod tests {
             hash_file(&p, etag, None).await.unwrap().as_deref(),
             Some(etag)
         );
+    }
+
+    #[tokio::test]
+    async fn streamed_hash_with_resumed_prefix_matches_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("f");
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&p, &data[..1_234_567]).unwrap();
+        for etag in ["a".repeat(64), "b".repeat(40)] {
+            let size = Some(data.len() as u64);
+            let mut h = Hasher::for_etag(&etag, size).unwrap();
+            h.update_from_file(&p, 1_234_567).await.unwrap();
+            h.update(&data[1_234_567..]);
+            let mut whole = Hasher::for_etag(&etag, size).unwrap();
+            whole.update(&data);
+            assert_eq!(h.finish(), whole.finish());
+        }
+        // A prefix longer than the file is an error, not a silently wrong hash.
+        let mut h = Hasher::for_etag(&"a".repeat(64), None).unwrap();
+        assert!(h.update_from_file(&p, 2_000_000).await.is_err());
+        // git sha1 needs the length up front.
+        assert!(Hasher::for_etag(&"b".repeat(40), None).is_none());
     }
 
     #[tokio::test]
