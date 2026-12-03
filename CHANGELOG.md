@@ -19,7 +19,7 @@ Upgrading from 0.2.0 needs no config change. The cache directory format is uncha
 - Eviction skips its full scan while the cache is well under `max_cache_size`, and rescans at least every 10 minutes.
 
 ### Security
-- All RustSec advisories are fixed, and `cargo audit` runs in CI on every push and daily.
+- All RustSec advisories are fixed, and `cargo audit` runs in CI on pull requests, pushes to master and daily.
 - GitHub Actions are pinned by commit SHA. CodeQL runs on the Rust code and the workflows. Images carry build provenance attestations.
 - Temporary file names are unique per process, so nodes sharing a cache directory never collide, even when every container runs as PID 1.
 - Dependabot keeps Cargo, Actions and Docker dependencies up to date.

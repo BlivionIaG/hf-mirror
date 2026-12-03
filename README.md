@@ -192,7 +192,7 @@ Needs Rust 1.88 or newer.
 ```bash
 cargo test     # unit + end-to-end tests against a fake Hub (no network needed)
 cargo clippy --all-targets -- -D warnings
-cargo audit    # RustSec advisories (CI runs it on every push and daily)
+cargo audit    # RustSec advisories (CI runs it on pull requests, pushes to master and daily)
 ```
 
 Changes per release are in [CHANGELOG.md](CHANGELOG.md).
