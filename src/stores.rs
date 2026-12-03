@@ -402,9 +402,6 @@ pub async fn evacuate_orphans(state: &SharedState, known: &HashSet<String>) {
         if state.config.project_storage == ProjectStorage::Datasets && !mounted {
             continue; // the empty mountpoint of a dataset that isn't mounted
         }
-        let Ok(Some(_lease)) = state.store.try_lease(&dir.join(".evacuate.lock")).await else {
-            continue;
-        };
         let b = dir.join("blobs");
         let blobs = tokio::task::spawn_blocking(move || list_blobs(&b))
             .await
@@ -412,8 +409,20 @@ pub async fn evacuate_orphans(state: &SharedState, known: &HashSet<String>) {
         if blobs.is_empty() && mounted {
             continue;
         }
+        // The project's own sync lease: a project re-created under the same name can't sync
+        // (and settle this store) while it is emptied, and is seen by the re-check below.
+        let project_dir = state.store.root().join("projects").join(&name);
+        let Ok(Some(lease)) = state.store.try_lease(&project_dir.join("sync.lock")).await else {
+            continue;
+        };
+        if state.projects.get(&name).await.is_some() {
+            continue; // re-created meanwhile: its own settle takes care of the store
+        }
         let mut moved = 0;
         for (blob, path) in &blobs {
+            if !lease.held().await {
+                break;
+            }
             match release(state, &name, blob, path).await {
                 Ok(true) => moved += 1,
                 Ok(false) => {}
@@ -426,10 +435,12 @@ pub async fn evacuate_orphans(state: &SharedState, known: &HashSet<String>) {
             );
         }
         if !mounted && moved == blobs.len() {
-            drop(_lease);
             let _ = tokio::fs::remove_dir(dir.join("blobs")).await;
             let _ = tokio::fs::remove_dir(&dir).await;
         }
+        drop(lease);
+        // Only if empty: the lease's directory, unless the project was re-created meanwhile.
+        let _ = tokio::fs::remove_dir(&project_dir).await;
     }
 }
 

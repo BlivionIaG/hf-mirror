@@ -444,7 +444,7 @@ impl Projects {
         out
     }
 
-    async fn get(&self, name: &str) -> Option<(ProjectSpec, bool)> {
+    pub(crate) async fn get(&self, name: &str) -> Option<(ProjectSpec, bool)> {
         if let Some(p) = self.config_project(name) {
             return Some((p.clone(), true));
         }
