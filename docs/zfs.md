@@ -12,7 +12,7 @@ The cache works on any filesystem, but ZFS is a good fit: checksums on disk, che
 
 | Property | Value | Why |
 |---|---|---|
-| `recordsize` | `1M` | Weights are large files read sequentially. Fewer, larger records mean less metadata and faster streaming. Small files (configs, JSON metadata) still use small records, since a file smaller than `recordsize` gets a single record of its own size. |
+| `recordsize` | `1M` | Weights are large files read sequentially. Fewer, larger records mean less metadata and faster streaming. Small files (configs, JSON metadata) still use small records, since a file smaller than `recordsize` gets a single record of its own size. Needs the pool's `large_blocks` feature, on by default for pools created by OpenZFS 0.6.5 or later: check with `zpool get feature@large_blocks tank` (`enabled` or `active`). Otherwise use `128K`. |
 | `compression` | `lz4` | Safetensors/GGUF weights barely compress, but lz4 gives up early on incompressible blocks, so it costs almost nothing, and it shrinks the JSON metadata and tokenizer files. `off` is fine too. Avoid `zstd` at high levels: CPU for no gain. |
 | `atime` | `off` | The mirror tracks "last used" for eviction with mtime, not atime ([architecture.md](architecture.md)), so access-time writes on every read are pure overhead. |
 | `xattr` | `sa` | Keeps extended attributes in the inode instead of hidden directories. Cheap and recommended on Linux. |
@@ -94,6 +94,8 @@ zfs list -r tank/k8s        # the new pvc-… dataset
 ```
 
 What the manifests do:
+
+- **`recordsize: 1M` on OpenEBS**: the driver's docs and CRD describe 128 Kbytes as the maximum, but v2.11.2 doesn't validate the value and passes it straight to `zfs create`, so 1M works on a pool with `large_blocks`. Check the result with `zfs get recordsize tank/k8s/pvc-…`. If your pool lacks the feature, or a future driver version starts enforcing its documented limit, set `"128k"` in the StorageClass: streaming is a little slower, nothing else changes.
 
 - **StorageClass `zfs-hf-mirror`**: `fstype: zfs` (a dataset, not a zvol with ext4 on top), the properties from the table above, `refquota` from the PVC size, `thinprovision: "yes"`, and `reclaimPolicy: Retain`, so deleting the PVC doesn't delete the cache. `volumeBindingMode: WaitForFirstConsumer` creates the dataset on the node where the pod lands. With several nodes, only some of which have the pool, uncomment `allowedTopologies`.
 - **PVC** `hf-mirror-cache`, `ReadWriteOnce`, 2 Ti.

@@ -9,7 +9,11 @@ parameters:
   # Parent dataset; must already exist on the node (zfs create tank/k8s).
   poolname: tank/k8s
   fstype: zfs            # a dataset, not a zvol formatted with ext4/xfs
-  recordsize: 1M         # model files are large and read sequentially
+  # Model files are large and read sequentially. Above 128k needs the pool's
+  # large_blocks feature (zpool get feature@large_blocks tank: enabled/active).
+  # OpenEBS documents 128k as its maximum but passes the value to `zfs create`
+  # unchanged; use "128k" if your pool lacks large_blocks. See docs/zfs.md.
+  recordsize: 1M
   compression: lz4       # aborts early on incompressible weights, shrinks JSON metadata
   atime: "off"           # the mirror tracks LRU with mtime itself (needs zfs-localpv >= 2.11)
   dedup: "off"           # the mirror already stores each file once, by content hash
