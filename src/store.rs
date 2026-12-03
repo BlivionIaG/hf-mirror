@@ -26,6 +26,7 @@ use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::watch;
 
 use crate::hub::{is_commit, ResolvePath, SEGMENT};
 
@@ -72,10 +73,31 @@ pub const API_PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 
 pub struct Store {
     root: PathBuf,
+    local: Arc<LocalWrites>,
     /// Bytes written to `meta/api/` since the last prune.
     api_written: AtomicU64,
     api_pruning: Arc<AtomicBool>,
 }
+
+/// Downloads running in this process, so local readers following one are woken when it
+/// writes instead of polling the filesystem (readers following another node's download
+/// still poll).
+#[derive(Default)]
+struct LocalWrites {
+    /// Object path -> progress counter, bumped on every flush and when the download ends.
+    writers: std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<watch::Sender<u64>>>>,
+    /// Bytes this process published (eviction uses it to skip scans; see `evict.rs`).
+    published: AtomicU64,
+}
+
+impl LocalWrites {
+    fn subscribe(&self, blob: &Path) -> Option<watch::Receiver<u64>> {
+        Some(self.writers.lock().unwrap().get(blob)?.subscribe())
+    }
+}
+
+/// How long a reader following a local download waits for news before checking anyway.
+const LOCAL_WAIT_MAX: Duration = Duration::from_secs(1);
 
 impl Store {
     pub fn new(root: impl Into<PathBuf>) -> anyhow::Result<Self> {
@@ -93,6 +115,7 @@ impl Store {
         }
         Ok(Self {
             root,
+            local: Arc::default(),
             api_written: AtomicU64::new(0),
             api_pruning: Arc::new(AtomicBool::new(false)),
         })
@@ -100,6 +123,11 @@ impl Store {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Total bytes of objects this process downloaded and published so far.
+    pub fn published_bytes(&self) -> u64 {
+        self.local.published.load(Ordering::Relaxed)
     }
 
     // ---- metadata -------------------------------------------------------------------------
@@ -335,6 +363,7 @@ impl Store {
                     size: Some(len),
                     complete: true,
                     touched: None,
+                    progress: None,
                 });
             }
 
@@ -366,13 +395,22 @@ impl Store {
                         .map_err(BlobError::Io)?;
                     let reader_file = tokio::fs::File::open(&part).await.map_err(BlobError::Io)?;
                     let guard = LockGuard::new(lock.clone(), token);
+                    let progress = Arc::new(watch::Sender::new(0));
+                    let watcher = progress.subscribe();
+                    self.local
+                        .writers
+                        .lock()
+                        .unwrap()
+                        .insert(blob.clone(), progress.clone());
                     tokio::spawn(start_fetch(Download {
                         meta: meta.clone(),
                         check,
                         part: part.clone(),
                         blob: blob.clone(),
                         file: part_file,
-                        guard,
+                        _guard: guard,
+                        progress,
+                        local: self.local.clone(),
                     }));
                     return Ok(BlobReader {
                         file: reader_file,
@@ -381,6 +419,7 @@ impl Store {
                         size: meta.size,
                         complete: false,
                         touched: None,
+                        progress: Some(watcher),
                     });
                 }
                 Ok(false) => {
@@ -422,6 +461,7 @@ impl Store {
                     size,
                     complete: false,
                     touched: None,
+                    progress: self.local.subscribe(blob),
                 }));
             }
             if !tokio::fs::try_exists(lock).await.unwrap_or(false) || lock_is_stale(lock).await {
@@ -566,6 +606,7 @@ impl Store {
             size: Some(len),
             complete: true,
             touched: None,
+            progress: None,
         })
     }
 
@@ -613,7 +654,23 @@ pub struct Download {
     pub part: PathBuf,
     pub blob: PathBuf,
     pub file: tokio::fs::File,
-    guard: LockGuard,
+    _guard: LockGuard,
+    /// Wakes local readers (see `LocalWrites`).
+    progress: Arc<watch::Sender<u64>>,
+    local: Arc<LocalWrites>,
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        // Dropping the last sender wakes the readers, which then check how it ended.
+        let mut writers = self.local.writers.lock().unwrap();
+        if writers
+            .get(&self.blob)
+            .is_some_and(|w| Arc::ptr_eq(w, &self.progress))
+        {
+            writers.remove(&self.blob);
+        }
+    }
 }
 
 impl Download {
@@ -657,6 +714,7 @@ impl Download {
                     buf.extend_from_slice(&chunk);
                     if buf.len() >= WRITE_BATCH {
                         written += flush(&mut self.file, &mut buf).await.map_err(io)?;
+                        self.bump();
                     }
                 }
                 Err(e) => {
@@ -673,6 +731,7 @@ impl Download {
             }
         }
         written += flush(&mut self.file, &mut buf).await.map_err(io)?;
+        self.bump();
 
         if let Some(e) = stream_err {
             tracing::warn!(
@@ -712,6 +771,9 @@ impl Download {
         tokio::fs::rename(&self.part, &self.blob)
             .await
             .map_err(|e| format!("publish {}: {e}", self.blob.display()))?;
+        let size = self.file.metadata().await.map(|m| m.len()).unwrap_or(0);
+        self.local.published.fetch_add(size, Ordering::Relaxed);
+        self.bump();
         Ok(())
     }
 
@@ -760,12 +822,17 @@ impl Download {
             Ok(fresh) => self.file = fresh,
             Err(e) => return format!("{msg}; and cannot recreate part file: {e}"),
         }
+        self.bump();
         msg
     }
 
     /// Release the lock without publishing (keeps the part file for a later resume).
     pub fn abandon(self) {
-        drop(self.guard);
+        drop(self);
+    }
+
+    fn bump(&self) {
+        self.progress.send_modify(|n| *n = n.wrapping_add(1));
     }
 }
 
@@ -1012,6 +1079,8 @@ pub struct BlobReader {
     complete: bool,
     /// Last "used" bump while streaming, so a long transfer keeps its blob from eviction.
     touched: Option<std::time::Instant>,
+    /// Progress of the download being followed, when it runs in this process.
+    progress: Option<watch::Receiver<u64>>,
 }
 
 impl BlobReader {
@@ -1040,7 +1109,20 @@ impl BlobReader {
         }
     }
 
-    async fn wait_published(&self) -> std::io::Result<()> {
+    /// Wait for the download being followed to make progress: woken by a local writer, or
+    /// a short poll when the writer is another node.
+    async fn wait_for_progress(&mut self) {
+        if let Some(rx) = &mut self.progress {
+            // A closed channel means the download ended: stop waiting on it and look now.
+            if let Ok(Err(_)) = tokio::time::timeout(LOCAL_WAIT_MAX, rx.changed()).await {
+                self.progress = None;
+            }
+            return;
+        }
+        tokio::time::sleep(TAIL_POLL).await;
+    }
+
+    async fn wait_published(&mut self) -> std::io::Result<()> {
         loop {
             if self.published().await? {
                 return Ok(());
@@ -1050,7 +1132,7 @@ impl BlobReader {
             if !alive && !self.published().await? {
                 return Err(std::io::Error::other("download failed"));
             }
-            tokio::time::sleep(TAIL_POLL).await;
+            self.wait_for_progress().await;
         }
     }
 
@@ -1108,7 +1190,7 @@ impl BlobReader {
                                 let err = std::io::Error::other("upstream download failed");
                                 return Some((Err(err), (r, pos, end, true, buf)));
                             }
-                            tokio::time::sleep(TAIL_POLL).await;
+                            r.wait_for_progress().await;
                         }
                         Ok(n) => {
                             // Hold back the very last bytes of the file until the downloader has
