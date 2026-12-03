@@ -1,0 +1,78 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hf-mirror
+  labels:
+    app.kubernetes.io/name: hf-mirror
+spec:
+  replicas: 1
+  # The volume is a local dataset on one node (ReadWriteOnce): stop the old pod
+  # before starting the new one.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hf-mirror
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: hf-mirror
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        # No root anywhere: kubelet gives the dataset's root to group 10001
+        # (group-writable, setgid) when it mounts it. OnRootMismatch skips the
+        # recursive walk once the top directory already matches, so restarts
+        # stay instant on a full cache.
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: hf-mirror
+          image: ghcr.io/blivioniag/hf-mirror:latest
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: RUST_LOG
+              value: hf_mirror=info
+            - name: TZ
+              value: UTC   # local time for replication project schedules, e.g. Europe/Paris
+            - name: HF_MIRROR_MAX_CACHE_SIZE
+              value: 1800GB   # ~10% under the PVC size
+            # - name: HF_MIRROR_XET
+            #   value: "true"
+            # Secrets, from:
+            #   kubectl -n hf-mirror create secret generic hf-mirror \
+            #     --from-literal=HF_TOKEN=hf_xxx \
+            #     --from-literal=HF_MIRROR_ADMIN_TOKEN=$(openssl rand -hex 24)
+            # - name: HF_TOKEN
+            #   valueFrom: {secretKeyRef: {name: hf-mirror, key: HF_TOKEN, optional: true}}
+            # - name: HF_MIRROR_ADMIN_TOKEN
+            #   valueFrom: {secretKeyRef: {name: hf-mirror, key: HF_MIRROR_ADMIN_TOKEN, optional: true}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 30
+            failureThreshold: 4
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+          volumeMounts:
+            - name: cache
+              mountPath: /var/lib/hf-mirror
+      volumes:
+        - name: cache
+          persistentVolumeClaim:
+            claimName: hf-mirror-cache

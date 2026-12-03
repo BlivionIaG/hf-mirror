@@ -141,6 +141,7 @@ An evicted file is simply downloaded again the next time someone asks for it. If
 
 - [docs/architecture.md](docs/architecture.md): cache layout, request flow, XET handling, integrity checks, multi-node design.
 - [docs/deployment.md](docs/deployment.md): single ZFS host, client setup, offline use, HA with a VIP and shared storage, monitoring.
+- [docs/zfs.md](docs/zfs.md): ZFS dataset properties, a named Docker volume on a dataset, Kubernetes with OpenEBS ZFS LocalPV.
 
 ## How it works
 
