@@ -26,7 +26,7 @@ curl http://localhost:8080/health
 - Tags: `latest` and `master` follow the default branch, `sha-<commit>` for every build, and a `vX.Y.Z` git tag publishes `X.Y.Z` and `X.Y`. Pin a version or sha tag for reproducible deploys.
 - No `HEALTHCHECK` (there is no shell or curl in the image). Probe `GET /health` from your orchestrator or load balancer instead.
 
-While the repository is private the package is private too: run `docker login ghcr.io` with a token that has `read:packages`, or make the package public in its GitHub package settings.
+The package's visibility is set separately from the repository's. If it is private, run `docker login ghcr.io` with a token that has `read:packages` first.
 
 To build it yourself, for one or both architectures (no QEMU needed, the builder cross-compiles):
 
