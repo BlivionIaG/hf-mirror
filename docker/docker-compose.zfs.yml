@@ -2,7 +2,7 @@
 # See docs/zfs.md. One-time setup on the host:
 #
 #   zfs create -o recordsize=1M -o compression=lz4 -o atime=off -o xattr=sa tank/hf-mirror
-#   chown 10001:10001 /tank/hf-mirror        # the container runs as uid 10001
+#   chown 10001:10001 /tank/hf-mirror && chmod 0750 /tank/hf-mirror
 #
 # Then:
 #
@@ -15,6 +15,9 @@
 services:
   hf-mirror:
     image: ghcr.io/blivioniag/hf-mirror:latest   # pin X.Y.Z or sha-<commit> in production
+    # Never root: the image already defaults to this, pinned here so an
+    # override or a future image can't change it.
+    user: "10001:10001"
     ports:
       - "8080:8080"
     volumes:
@@ -30,6 +33,8 @@ services:
       # - HF_MIRROR_XET=true   # chunk-level XET cache for hf_xet clients
       # Leave ~10% of the dataset quota free (eviction trims down to 90% of this):
       # - HF_MIRROR_MAX_CACHE_SIZE=1800GB
+    # Hardening: the mirror writes only to its cache volume and needs no
+    # capabilities (it listens on 8080, not a privileged port).
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -44,16 +49,3 @@ volumes:
       o: bind
       # The dataset's mountpoint (`zfs get -H -o value mountpoint tank/hf-mirror`).
       device: ${HF_MIRROR_DATASET_PATH:-/tank/hf-mirror}
-
-# Alternative: a ZFS volume plugin that creates the dataset itself
-# (docker-zfs-plugin, see docs/zfs.md for its maintenance status). Create it
-# once, then replace the `volumes:` block above with:
-#
-#   docker volume create -d zfs -o recordsize=1M -o compression=lz4 \
-#     -o atime=off -o xattr=sa --name=tank/docker/hf-mirror
-#   chown 10001:10001 "$(zfs get -H -o value mountpoint tank/docker/hf-mirror)"
-#
-# volumes:
-#   cache:
-#     name: tank/docker/hf-mirror
-#     external: true

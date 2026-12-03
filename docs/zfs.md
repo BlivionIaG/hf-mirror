@@ -4,9 +4,10 @@ The cache works on any filesystem, but ZFS is a good fit: checksums on disk, che
 
 | | Docker | Kubernetes |
 |---|---|---|
-| Dataset created by | you, once (`zfs create`), or a volume plugin | OpenEBS ZFS LocalPV, from a PVC |
+| Dataset created by | you, once (`zfs create`) | OpenEBS ZFS LocalPV, from a PVC |
 | Files | [`docker/docker-compose.zfs.yml`](../docker/docker-compose.zfs.yml) | [`deploy/k8s/`](../deploy/k8s/) (kustomize) |
-| Ownership for uid 10001 | `chown` once | init container, every start |
+| Ownership for uid 10001 | `chown` once on the host | `fsGroup` (kubelet) |
+| Anything running as root in a container | no | no |
 
 ## Dataset properties
 
@@ -24,24 +25,24 @@ The cache works on any filesystem, but ZFS is a good fit: checksums on disk, che
 
 Snapshots of the cache are cheap and consistent enough to roll back to (a blob only appears in `blobs/` once verified), but a lost cache is just downloaded again, so they are optional.
 
-## Permissions (distroless, uid 10001)
+## No root anywhere
 
-The image has no shell and runs as uid/gid `10001`. A new dataset's root is owned by `root:root` with mode `0755`, so the mirror can't write to it until it is handed over:
+The image is distroless (no shell, no package manager) and runs as uid/gid `10001`. Nothing in either setup runs as root inside a container: no root init container, no root sidecar, no volume plugin. The only privileged step is a one-time `zfs create` and `chown` by the host admin.
+
+A new dataset's root is owned by `root:root` with mode `0755`, so the mirror can't write to it until it is handed over:
 
 ```bash
 chown 10001:10001 /tank/hf-mirror
 chmod 0750 /tank/hf-mirror
 ```
 
-Only the top directory needs this. Everything the mirror creates below it is already owned by uid 10001. Don't run the container as root to avoid this step.
+Only the top directory needs this. Everything the mirror creates below it is already owned by uid 10001. Never "fix" a permission error by running the container as root.
 
 A side benefit on Docker: if the dataset ever fails to mount, the empty directory underneath is still owned by root, so the mirror fails loudly instead of filling the root filesystem.
 
 ## Docker
 
-### Recommended: named volume bound to a dataset
-
-No plugin needed. Create the dataset once, then the compose file declares a named volume (`hf-mirror-cache`) that Docker's built-in `local` driver binds to the dataset's mountpoint:
+Create the dataset once, then the compose file declares a named volume (`hf-mirror-cache`) that Docker's built-in `local` driver binds to the dataset's mountpoint. No third-party volume plugin is involved:
 
 ```bash
 zfs create -o recordsize=1M -o compression=lz4 -o atime=off -o xattr=sa \
@@ -55,6 +56,15 @@ docker volume inspect hf-mirror-cache
 
 `docker compose down -v` or `docker volume rm hf-mirror-cache` removes only Docker's record of the volume. The dataset and its data stay.
 
+The service in [`docker-compose.zfs.yml`](../docker/docker-compose.zfs.yml) is locked down:
+
+| Setting | Effect |
+|---|---|
+| `user: "10001:10001"` | Never root, even if the image's default user changed. |
+| `read_only: true` | The root filesystem is read-only. The mirror writes only to the cache volume and needs no `tmpfs`. |
+| `cap_drop: [ALL]` | No Linux capabilities. Port 8080 is unprivileged, so none are needed. |
+| `security_opt: [no-new-privileges:true]` | Nothing in the container can gain privileges through setuid binaries (there are none in the image anyway). |
+
 Make sure ZFS mounts before Docker starts containers. Most distributions do this already. If not:
 
 ```bash
@@ -64,15 +74,20 @@ systemctl edit docker
 # Requires=zfs-mount.service
 ```
 
-The compose file also runs the container with a read-only root filesystem, no capabilities and `no-new-privileges`. The mirror only writes to the cache directory.
+### The Docker daemon itself
 
-### Alternative: a ZFS volume plugin
+The container is unprivileged, but a default Docker daemon still runs as root on the host. If you want uid 10001 in the container not to be uid 10001 on the host either, use one of these. Only the `chown` target changes:
 
-A volume plugin creates a dataset per `docker volume create -d zfs …`. The best known one is [TrilliumIT/docker-zfs-plugin](https://github.com/TrilliumIT/docker-zfs-plugin): a host binary run by systemd, with driver name `zfs` and volume names that are full dataset paths, and ZFS properties passed as `-o`.
+- **User namespace remapping** (`"userns-remap": "default"` in `/etc/docker/daemon.json`): container uids map to the `dockremap` range in `/etc/subuid`. With a range starting at 100000, chown the dataset to `110001:110001` (start + 10001).
+- **Rootless Docker**: the daemon runs as your user. Container uid 0 is your own uid and uid N (N ≥ 1) is subuid start + N − 1, so with a range starting at 100000, chown to `110000:110000`. The user must be able to reach the dataset's mountpoint.
 
-Maintenance status, as of December 2026: **not maintained**. Its last commit is from February 2020 (v1.0.5). The forks are not active either: [csachs](https://github.com/csachs/docker-zfs-plugin) (scoped to a parent dataset, last commit January 2022) and [ZentriaMC](https://github.com/ZentriaMC/docker-zfs-plugin) (April 2022). A 2025 managed-plugin rewrite ([icefo/docker-zfs-plugin](https://github.com/icefo/docker-zfs-plugin)) is described by its author as a proof of concept. A storage plugin is in the path of every container start and runs as root, so we don't recommend depending on one for this. The only thing it saves over the setup above is the one-time `zfs create`.
+After the first start, `ls -ln /tank/hf-mirror` on the host shows which uid the mirror's files really get.
 
-If you use one anyway, see the commented block at the end of [`docker-compose.zfs.yml`](../docker/docker-compose.zfs.yml): create the volume with the properties above, `chown` its mountpoint, and declare it `external: true` in compose.
+### Why not a ZFS volume plugin
+
+A volume plugin would create the dataset on `docker volume create -d zfs …`. The best known one is [TrilliumIT/docker-zfs-plugin](https://github.com/TrilliumIT/docker-zfs-plugin). As of December 2026 it is **not maintained**: its last commit is from February 2020 (v1.0.5). The forks are not active either: [csachs](https://github.com/csachs/docker-zfs-plugin) (last commit January 2022) and [ZentriaMC](https://github.com/ZentriaMC/docker-zfs-plugin) (April 2022). A 2025 managed-plugin rewrite ([icefo/docker-zfs-plugin](https://github.com/icefo/docker-zfs-plugin)) is described by its author as a proof of concept.
+
+A plugin runs as root on the host, sits in the path of every container start, and here would only save the one-time `zfs create`. So the setup above doesn't use one.
 
 ## Kubernetes: OpenEBS ZFS LocalPV
 
@@ -100,7 +115,7 @@ What the manifests do:
 - **StorageClass `zfs-hf-mirror`**: `fstype: zfs` (a dataset, not a zvol with ext4 on top), the properties from the table above, `refquota` from the PVC size, `thinprovision: "yes"`, and `reclaimPolicy: Retain`, so deleting the PVC doesn't delete the cache. `volumeBindingMode: WaitForFirstConsumer` creates the dataset on the node where the pod lands. With several nodes, only some of which have the pool, uncomment `allowedTopologies`.
 - **PVC** `hf-mirror-cache`, `ReadWriteOnce`, 2 Ti.
 - **Deployment**, one replica with the `Recreate` strategy (a local dataset can't be mounted on two nodes, and two pods on the same node would just compete). It runs as uid 10001 with a read-only root filesystem and no capabilities, and is probed on `/health`. `HF_TOKEN` and `HF_MIRROR_ADMIN_TOKEN` are read from an optional Secret (commented out).
-- **Init container `chown-cache`** (busybox, as root with only `CHOWN` and `FOWNER`) hands the dataset's root to uid 10001. It changes the top directory only, so it is instant on a full cache. It is used instead of `securityContext.fsGroup` because the driver's CSIDriver object doesn't declare an `fsGroupPolicy`, so whether kubelet applies `fsGroup` depends on how the PV's fsType gets recorded, and when it does apply it, it walks every file on each start. A namespace enforcing the `restricted` Pod Security level rejects a root init container: there, `chown` the dataset on the node once instead and delete the init container.
+- **No root init container.** The pod sets `fsGroup: 10001` with `fsGroupChangePolicy: OnRootMismatch`: kubelet gives the new dataset's root to group 10001 (group-writable, setgid) when it mounts it, and skips the recursive walk on later starts once the top directory already matches. This works because the driver's provisioner records a filesystem type on the PV (`--default-fstype`), so kubelet applies `fsGroup` to these `ReadWriteOnce` volumes. The pod passes the `restricted` Pod Security level. If `kubectl -n hf-mirror logs deploy/hf-mirror` shows a permission error on the cache directory, check `ls -ld` on the dataset's mountpoint on the node: it should be group `10001` and group-writable.
 - **Service** on port 8080. Switch to `type: LoadBalancer` or add an Ingress so LAN clients can set `HF_ENDPOINT`.
 
 To grow the cache, raise the PVC's `storage` (the class allows expansion) and `HF_MIRROR_MAX_CACHE_SIZE` with it.
