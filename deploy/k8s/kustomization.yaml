@@ -1,0 +1,19 @@
+# hf-mirror on Kubernetes with its cache on OpenEBS ZFS LocalPV. See docs/zfs.md.
+#
+#   helm repo add openebs-zfslocalpv https://openebs.github.io/zfs-localpv
+#   helm install zfs-localpv openebs-zfslocalpv/zfs-localpv -n openebs --create-namespace
+#   kubectl apply -k deploy/k8s
+#
+# Edit storageclass.yaml (poolname, nodes) and pvc.yaml (size) first.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: hf-mirror
+resources:
+  - namespace.yaml
+  - storageclass.yaml
+  - pvc.yaml
+  - deployment.yaml
+  - service.yaml
+images:
+  - name: ghcr.io/blivioniag/hf-mirror
+    newTag: latest   # pin X.Y.Z or sha-<commit> in production

@@ -9,6 +9,8 @@ zfs create -o recordsize=1M -o compression=lz4 -o atime=off tank/hf-mirror
 chown 10001:10001 /tank/hf-mirror    # the container runs as uid 10001
 ```
 
+To use the dataset as a named Docker volume instead of a host path, or to run on Kubernetes with OpenEBS ZFS LocalPV, see [zfs.md](zfs.md).
+
 Run it with the prebuilt image from GitHub Container Registry:
 
 ```bash

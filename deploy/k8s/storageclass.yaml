@@ -1,0 +1,25 @@
+# Every PVC with this class gets its own ZFS dataset under `poolname`, created
+# with the properties below. Unset properties are inherited from the parent.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: zfs-hf-mirror
+provisioner: zfs.csi.openebs.io
+parameters:
+  # Parent dataset; must already exist on the node (zfs create tank/k8s).
+  poolname: tank/k8s
+  fstype: zfs            # a dataset, not a zvol formatted with ext4/xfs
+  recordsize: 1M         # model files are large and read sequentially
+  compression: lz4       # aborts early on incompressible weights, shrinks JSON metadata
+  atime: "off"           # the mirror tracks LRU with mtime itself (needs zfs-localpv >= 2.11)
+  dedup: "off"           # the mirror already stores each file once, by content hash
+  thinprovision: "yes"   # don't reserve the full PVC size up front
+  quotatype: refquota    # the PVC size limits the data, not snapshots
+reclaimPolicy: Retain    # deleting the PVC keeps the dataset and the cache
+allowVolumeExpansion: true
+volumeBindingMode: WaitForFirstConsumer
+# Uncomment to keep datasets on the node(s) that have the pool:
+# allowedTopologies:
+#   - matchLabelExpressions:
+#       - key: kubernetes.io/hostname
+#         values: [zfs-node-1]
