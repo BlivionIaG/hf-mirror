@@ -73,6 +73,8 @@ pub const API_PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 
 pub struct Store {
     root: PathBuf,
+    /// Which project stores readers may use (see `crate::stores`).
+    project_storage: crate::config::ProjectStorage,
     local: Arc<LocalWrites>,
     /// Bytes written to `meta/api/` since the last prune.
     api_written: AtomicU64,
@@ -117,10 +119,17 @@ impl Store {
         }
         Ok(Self {
             root,
+            project_storage: Default::default(),
             local: Arc::default(),
             api_written: AtomicU64::new(0),
             api_pruning: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Set `project_storage` (default: `shared`).
+    pub fn with_project_storage(mut self, mode: crate::config::ProjectStorage) -> Self {
+        self.project_storage = mode;
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -310,8 +319,9 @@ impl Store {
     async fn store_copy(&self, etag: &str) -> Option<PathBuf> {
         let root = self.root.clone();
         let name = blob_name(etag);
+        let mode = self.project_storage;
         tokio::task::spawn_blocking(move || {
-            crate::stores::store_dirs(&root)
+            crate::stores::readable_store_dirs(&root, mode)
                 .into_iter()
                 .map(|(_, dir)| dir.join("blobs").join(&name))
                 .find(|p| p.is_file())
@@ -353,7 +363,18 @@ impl Store {
                 }
             }
         }
-        self.open_object(shared, meta, Check::Etag, fetch).await
+        let reader = self.open_object(shared, meta, Check::Etag, fetch).await?;
+        // A settle may have moved the blob into a store between the check above and the
+        // open: serve that copy rather than wait on a download (or fail when offline). A
+        // download started meanwhile still finishes; the next settle drops its copy.
+        if !reader.is_complete() {
+            if let Some(path) = self.store_copy(&meta.etag).await {
+                if let Some(store_reader) = self.open_complete(&path).await {
+                    return Ok(store_reader);
+                }
+            }
+        }
+        Ok(reader)
     }
 
     /// `open_blob` for any content-checked object stored at `blob` (e.g. XET xorb segments),
@@ -547,7 +568,8 @@ impl Store {
     /// Everything the metadata cache knows about, with how much of it is in `blobs/`.
     pub async fn catalog(&self) -> Vec<CachedRepo> {
         let root = self.root.clone();
-        tokio::task::spawn_blocking(move || scan_catalog(&root))
+        let mode = self.project_storage;
+        tokio::task::spawn_blocking(move || scan_catalog(&root, mode))
             .await
             .unwrap_or_default()
     }
@@ -556,10 +578,11 @@ impl Store {
     /// included (a blob copied into two stores counts twice: it takes the space twice).
     pub async fn blob_stats(&self) -> (u64, u64, u64) {
         let root = self.root.clone();
+        let mode = self.project_storage;
         tokio::task::spawn_blocking(move || {
             let (mut count, mut bytes, mut partial) = (0, 0, 0);
             let dirs = std::iter::once(root.join("blobs")).chain(
-                crate::stores::store_dirs(&root)
+                crate::stores::readable_store_dirs(&root, mode)
                     .into_iter()
                     .map(|(_, d)| d.join("blobs")),
             );
@@ -1381,8 +1404,8 @@ pub fn parse_repo_dir(name: &str) -> Option<(RepoType, String)> {
     Some((repo_type, rest.replace("--", "/")))
 }
 
-fn scan_catalog(root: &Path) -> Vec<CachedRepo> {
-    let stores = crate::stores::store_dirs(root);
+fn scan_catalog(root: &Path, mode: crate::config::ProjectStorage) -> Vec<CachedRepo> {
+    let stores = crate::stores::readable_store_dirs(root, mode);
     let mut repos: std::collections::BTreeMap<String, CachedRepo> = Default::default();
     // Make sure `repos` has an entry for this metadata directory; false if the name is foreign.
     let ensure = |repos: &mut std::collections::BTreeMap<String, CachedRepo>, dir: &str| -> bool {

@@ -109,12 +109,12 @@ fn scan_blobs(dir: &Path) -> (HashMap<String, Blob>, u64) {
     (blobs, partial_bytes)
 }
 
-fn scan(root: &Path) -> Scan {
+fn scan(root: &Path, mode: crate::config::ProjectStorage) -> Scan {
     let (blobs, partial_bytes) = scan_blobs(&root.join("blobs"));
     let mut stored = HashMap::new();
     let mut stored_bytes: HashMap<String, u64> = HashMap::new();
     let mut inodes = HashSet::new();
-    for (_, dir) in crate::stores::store_dirs(root) {
+    for (_, dir) in crate::stores::readable_store_dirs(root, mode) {
         for (name, b) in scan_blobs(&dir.join("blobs")).0 {
             if inodes.insert(inode(&dir.join("blobs").join(&name))) {
                 *stored_bytes.entry(name.clone()).or_insert(0) += b.size;
@@ -200,8 +200,9 @@ fn scan(root: &Path) -> Scan {
 pub async fn disk_usage(state: &SharedState, limit: usize, repo: Option<&str>) -> OpResult {
     let root = state.store.root().to_path_buf();
     let fs_root = root.clone();
+    let mode = state.config.project_storage;
     let (scan, space) =
-        tokio::task::spawn_blocking(move || (scan(&fs_root), filesystem_space(&fs_root)))
+        tokio::task::spawn_blocking(move || (scan(&fs_root, mode), filesystem_space(&fs_root)))
             .await
             .map_err(|e| crate::admin::OpError {
                 status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,

@@ -56,6 +56,16 @@ pub fn store_dirs(root: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
+/// The stores readers may use: with `datasets`, only those that are separate mounts (files in
+/// an unmounted dataset's mountpoint are outside its quota and snapshots, so they don't count).
+pub fn readable_store_dirs(root: &Path, mode: ProjectStorage) -> Vec<(String, PathBuf)> {
+    let mut dirs = store_dirs(root);
+    if mode == ProjectStorage::Datasets {
+        dirs.retain(|(_, d)| is_separate_mount(d));
+    }
+    dirs
+}
+
 /// Whether `dir` is the root of a filesystem other than its parent's (a mounted dataset, an
 /// NFS export of one, any mount). Same-filesystem bind mounts don't count.
 #[cfg(unix)]
@@ -325,8 +335,9 @@ async fn place(
     }
     let root = state.store.root().to_path_buf();
     let name = blob_name(etag);
+    let mode = state.config.project_storage;
     let other = tokio::task::spawn_blocking(move || {
-        store_dirs(&root)
+        readable_store_dirs(&root, mode)
             .into_iter()
             .map(|(_, d)| d.join("blobs").join(&name))
             .find(|p| exists(p))
@@ -364,9 +375,10 @@ async fn release(
         return Ok(false);
     };
     let (n, p, own) = (name.to_string(), project.to_string(), path.to_path_buf());
+    let mode = state.config.project_storage;
     let elsewhere = tokio::task::spawn_blocking(move || {
         exists(&root.join("blobs").join(&n))
-            || store_dirs(&root)
+            || readable_store_dirs(&root, mode)
                 .into_iter()
                 .filter(|(other, _)| *other != p)
                 .any(|(_, d)| {
