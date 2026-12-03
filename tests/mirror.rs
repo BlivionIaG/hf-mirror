@@ -1968,6 +1968,15 @@ async fn project_stores_hold_exactly_the_pinned_files() {
         (hub.weights.len() + CONFIG_JSON.len()) as u64,
         "{usage}"
     );
+    // Metrics keep the shared cache (what max_cache_size covers) apart from the stores,
+    // which count once per store.
+    let m = scrape(format!("{base}/metrics")).await;
+    assert_eq!(m["hfmirror_cache_blob_bytes"], 0.0);
+    assert_eq!(m["hfmirror_project_store_blobs"], 4.0);
+    assert_eq!(
+        m["hfmirror_project_store_bytes"],
+        (2 * (hub.weights.len() + CONFIG_JSON.len())) as f64
+    );
 
     // Deleting a project empties and removes its store; the other one keeps its copy.
     admin_json(

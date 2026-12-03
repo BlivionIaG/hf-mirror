@@ -138,7 +138,8 @@ openssl rand -hex 24      # put it in HF_MIRROR_ADMIN_TOKEN
 | `hfmirror_upstream_request_duration_seconds` | histogram | Upstream time to response headers (metadata, API, downloads, XET); buckets 0.05 s to 30 s |
 | `hfmirror_downloads_in_flight` | gauge | File downloads from upstream running on this node |
 | `hfmirror_xet_range_fetches_in_flight` | gauge | XET xorb range downloads running on this node |
-| `hfmirror_cache_blobs` / `hfmirror_cache_blob_bytes` | gauge | Complete files in the cache and their size |
+| `hfmirror_cache_blobs` / `hfmirror_cache_blob_bytes` | gauge | Complete files in the shared cache (`blobs/`, what eviction and `max_cache_size` cover) and their size |
+| `hfmirror_project_store_blobs` / `hfmirror_project_store_bytes` | gauge | Files in replication project stores (`project_storage = directories` or `datasets`), outside eviction; a file in two stores counts twice |
 | `hfmirror_cache_xet_ranges` / `hfmirror_cache_xet_bytes` | gauge | Cached XET ranges and their size (with their indexes) |
 | `hfmirror_max_cache_size_bytes` | gauge | `max_cache_size`, only when set |
 | `hfmirror_offline_fallbacks_total` | counter | Answers served from cache because upstream was down |
@@ -150,7 +151,7 @@ openssl rand -hex 24      # put it in HF_MIRROR_ADMIN_TOKEN
 | `hfmirror_build_info{version="..."}` | gauge | Always 1 |
 | `hfmirror_process_start_time_seconds` | gauge | Process start, Unix time |
 
-The cache size gauges read the disk, so they are not recomputed on every scrape: at most once a minute, and on the next scrape after an eviction pass. Project stores are included. Partial downloads are not included. `GET /_mirror/usage` has the exact, per-repo picture.
+The cache size gauges read the disk, so they are not recomputed on every scrape: at most once a minute, and on the next scrape after an eviction pass. Partial downloads are not included. `GET /_mirror/usage` has the exact, per-repo picture.
 
 **Separate metrics port.** By default `/metrics` is on the mirror port, so anyone who can download through the mirror can read it. Set `metrics_listen = "0.0.0.0:9101"` (`HF_MIRROR_METRICS_LISTEN`, `--metrics-listen`) to serve `/metrics` and `/health` on their own port and drop `/metrics` from the main one. That listener has no `Host` check (Prometheus scrapes by `IP:port`, and it only serves read-only numbers), so publish it only to your monitoring network: in Docker, don't map it on the host, or bind it to an internal address (`"10.0.0.2:9101:9101"`).
 
@@ -183,7 +184,7 @@ histogram_quantile(0.95, sum by (le) (rate(hfmirror_upstream_request_duration_se
 # Upstream failures per second (ignoring 4xx, mostly normal not-found answers)
 sum by (kind) (rate(hfmirror_upstream_errors_total{kind!="status_4xx"}[5m]))
 
-# Cache fill against the limit
+# Cache fill against the limit (project stores are outside it)
 (hfmirror_cache_blob_bytes + hfmirror_cache_xet_bytes) / hfmirror_max_cache_size_bytes
 ```
 
