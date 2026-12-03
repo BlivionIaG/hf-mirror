@@ -103,6 +103,8 @@ fn start_api_cache_pruning(state: &SharedState) {
 
 impl AppState {
     pub fn new(config: Config) -> anyhow::Result<Self> {
+        // reqwest is built without a default TLS crypto backend; use ring (no-op if set).
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let user_agent = concat!("hf-mirror/", env!("CARGO_PKG_VERSION"));
         let api_client = reqwest::Client::builder()
             .user_agent(user_agent)
@@ -551,17 +553,44 @@ async fn download(
     };
     let url = rp.upstream_url(&state.config.upstream, &dl.meta.commit);
     let started = Instant::now();
-    info!(
-        "downloading {}/{} ({:?} bytes)",
-        rp.repo, rp.file, dl.meta.size
-    );
+    let what = format!("{}/{}", rp.repo, rp.file);
+    info!("downloading {what} ({:?} bytes)", dl.meta.size);
+    let stored = fetch_with_retries(&state, &mut dl, &what, &limit, |offset| {
+        let mut req = state.download_client.get(&url);
+        if let Some(auth) = &auth {
+            req = req.header(header::AUTHORIZATION, auth.clone());
+        }
+        if offset > 0 {
+            req = req.header(header::RANGE, format!("bytes={offset}-"));
+        }
+        req
+    })
+    .await;
+    if stored {
+        info!("stored {what} in {:.1?}", started.elapsed());
+    } else {
+        dl.abandon();
+    }
+}
 
+/// Stream an upstream object into `dl` (resuming from what is already in its part file),
+/// verify it and publish it, retrying transient failures. `request(offset)` builds the GET
+/// for the bytes from `offset` on (a `Range` request when it isn't 0, or always for objects
+/// that are themselves a range of something bigger). Returns whether it was stored.
+pub(crate) async fn fetch_with_retries(
+    state: &SharedState,
+    dl: &mut Download,
+    what: &str,
+    limit: &Option<Arc<RateLimit>>,
+    request: impl Fn(u64) -> reqwest::RequestBuilder,
+) -> bool {
+    let size = dl.meta.size;
     for attempt in 1..=DOWNLOAD_ATTEMPTS {
         let mut offset = dl.existing_len().await.unwrap_or(0);
-        if dl.meta.size.is_some_and(|s| offset > s) {
+        if size.is_some_and(|s| offset > s) {
             offset = 0;
         }
-        let outcome = if dl.meta.size == Some(offset) && offset > 0 {
+        let outcome = if size == Some(offset) && offset > 0 {
             // Already fully downloaded by a previous run: just verify and publish.
             dl.write_from(
                 offset,
@@ -569,19 +598,19 @@ async fn download(
             )
             .await
         } else {
-            let mut req = state.download_client.get(&url);
-            if let Some(auth) = &auth {
-                req = req.header(header::AUTHORIZATION, auth.clone());
-            }
-            if offset > 0 {
-                req = req.header(header::RANGE, format!("bytes={offset}-"));
-            }
-            match req.send().await {
-                Ok(resp) if resp.status() == StatusCode::PARTIAL_CONTENT && offset > 0 => {
-                    dl.write_from(offset, counted(&state, resp, &limit)).await
+            match request(offset).send().await {
+                Ok(resp) if resp.status() == StatusCode::PARTIAL_CONTENT => {
+                    dl.write_from(offset, counted(state, resp, limit)).await
                 }
-                Ok(resp) if resp.status() == StatusCode::OK => {
-                    dl.write_from(0, counted(&state, resp, &limit)).await
+                // The whole object (a server ignoring `Range`): start over, unless its length
+                // says it is something else.
+                Ok(resp)
+                    if resp.status() == StatusCode::OK
+                        && (resp.content_length().is_none()
+                            || size.is_none()
+                            || resp.content_length() == size) =>
+                {
+                    dl.write_from(0, counted(state, resp, limit)).await
                 }
                 Ok(resp) => Err(format!("upstream returned {}", resp.status())),
                 Err(e) => Err(format!("request failed: {e}")),
@@ -590,28 +619,16 @@ async fn download(
         match outcome {
             Ok(true) => {
                 Metrics::inc(&state.metrics.downloads_completed);
-                info!(
-                    "stored {}/{} in {:.1?}",
-                    rp.repo,
-                    rp.file,
-                    started.elapsed()
-                );
-                return;
+                return true;
             }
-            Ok(false) => warn!(
-                "download of {}/{} interrupted (attempt {attempt}), resuming",
-                rp.repo, rp.file
-            ),
-            Err(e) => warn!(
-                "download of {}/{} failed (attempt {attempt}): {e}",
-                rp.repo, rp.file
-            ),
+            Ok(false) => warn!("download of {what} interrupted (attempt {attempt}), resuming"),
+            Err(e) => warn!("download of {what} failed (attempt {attempt}): {e}"),
         }
         tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
     }
     Metrics::inc(&state.metrics.downloads_failed);
-    warn!("giving up on {}/{}", rp.repo, rp.file);
-    dl.abandon();
+    warn!("giving up on {what}");
+    false
 }
 
 pub(crate) fn counted(
@@ -895,7 +912,7 @@ fn is_verifiable_etag(etag: &str) -> bool {
     (etag.len() == 40 || etag.len() == 64) && etag.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn hv(s: &str) -> HeaderValue {
+pub(crate) fn hv(s: &str) -> HeaderValue {
     HeaderValue::from_str(s).unwrap_or_else(|_| HeaderValue::from_static("invalid"))
 }
 

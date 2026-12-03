@@ -14,9 +14,8 @@
 //!
 //! Deny is checked first; an empty allow list allows everything not denied.
 
-use regex::{Regex, RegexBuilder};
-
 use crate::config::AccessConfig;
+use crate::glob::Glob;
 use crate::hub::RepoType;
 
 #[derive(Clone, Default)]
@@ -29,7 +28,7 @@ pub struct AccessControl {
 struct Rule {
     pattern: String,
     repo_type: Option<RepoType>,
-    regex: Regex,
+    glob: Glob,
 }
 
 /// Outcome of an access check, with the rule responsible (for logs).
@@ -71,7 +70,7 @@ impl AccessControl {
 
 impl Rule {
     fn matches(&self, repo_type: RepoType, repo: &str) -> bool {
-        self.repo_type.is_none_or(|t| t == repo_type) && self.regex.is_match(repo)
+        self.repo_type.is_none_or(|t| t == repo_type) && self.glob.is_match(repo)
     }
 }
 
@@ -89,19 +88,10 @@ fn compile(patterns: &[String]) -> anyhow::Result<Vec<Rule>> {
                 Some(("spaces", rest)) => (Some(RepoType::Space), rest),
                 _ => (None, trimmed),
             };
-            let body = glob
-                .split('*')
-                .map(regex::escape)
-                .collect::<Vec<_>>()
-                .join(".*");
-            let regex = RegexBuilder::new(&format!("^{body}$"))
-                .case_insensitive(true)
-                .build()
-                .map_err(|e| anyhow::anyhow!("invalid access pattern '{p}': {e}"))?;
             Ok(Rule {
                 pattern: trimmed.to_string(),
                 repo_type,
-                regex,
+                glob: Glob::repo_pattern(glob),
             })
         })
         .collect()

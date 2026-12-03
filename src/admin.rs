@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
+use crate::glob::Glob;
 use crate::hub::{is_valid_repo_id, RepoType, ResolvePath, SEGMENT};
 use crate::projects::RateLimit;
 use crate::server::{ensure_cached, error, SharedState};
@@ -177,24 +178,8 @@ pub(crate) fn check_repo(state: &SharedState, t: RepoType, repo: &str) -> Result
 }
 
 /// fnmatch-style patterns, like `allow_patterns` in huggingface_hub (`*` also matches `/`).
-pub(crate) fn compile_include(patterns: &[String]) -> Result<Vec<regex::Regex>, OpError> {
-    patterns
-        .iter()
-        .map(|p| {
-            let body = p
-                .split('*')
-                .map(|part| {
-                    part.split('?')
-                        .map(regex::escape)
-                        .collect::<Vec<_>>()
-                        .join(".")
-                })
-                .collect::<Vec<_>>()
-                .join(".*");
-            regex::Regex::new(&format!("^{body}$"))
-                .map_err(|e| OpError::bad(format!("bad pattern '{p}': {e}")))
-        })
-        .collect()
+pub(crate) fn compile_include(patterns: &[String]) -> Result<Vec<Glob>, OpError> {
+    Ok(patterns.iter().map(|p| Glob::path_pattern(p)).collect())
 }
 
 /// List a repo's files at `revision` from upstream: (commit, [(path, size)]).
@@ -600,7 +585,7 @@ pub(crate) async fn fetch_files(
     fetched.into_inner().unwrap()
 }
 
-async fn run_prefetch(state: SharedState, job: Arc<Job>, patterns: Vec<regex::Regex>) {
+async fn run_prefetch(state: SharedState, job: Arc<Job>, patterns: Vec<Glob>) {
     let (commit, files) =
         match upstream_listing(&state, job.repo_type, &job.repo, &job.revision).await {
             Ok(listing) => listing,

@@ -30,8 +30,10 @@ hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "s
 libc = "0.2"
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "frame", "safe-decode", "checked-decode"] }
 percent-encoding = "2"
-regex = "1"
-reqwest = { version = "0.13", default-features = false, features = ["stream", "rustls", "json", "query"] }
+# TLS with the `ring` backend (installed in `AppState::new`): smaller and simpler to
+# cross-compile than the default aws-lc-rs.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+reqwest = { version = "0.13", default-features = false, features = ["stream", "rustls-no-provider", "json", "query"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"
@@ -40,7 +42,7 @@ tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "fs"
 tokio-util = { version = "0.7", features = ["io"] }
 toml = "0.9"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi", "std"] }
 
 [dev-dependencies]
 tempfile = "3"
@@ -50,3 +52,13 @@ axum = { version = "0.8", features = ["tokio", "http1"] }
 lto = true
 codegen-units = 1
 strip = true
+# Optimize for size, except the crates on the data path (hashing, chunk decompression).
+opt-level = "s"
+
+[profile.release.package]
+sha2 = { opt-level = 3 }
+sha1 = { opt-level = 3 }
+blake3 = { opt-level = 3 }
+lz4_flex = { opt-level = 3 }
+chacha20poly1305 = { opt-level = 3 }
+ring = { opt-level = 3 }
