@@ -31,6 +31,8 @@ flowchart LR
 | `src/server.rs` | HTTP handlers: resolve metadata, serve files, background downloads, `/api` proxy and cache, error format |
 | `src/store.rs` | On-disk layout, metadata and API cache, blob locking, checksum verification, readers that follow an in-progress download |
 | `src/access.rs` | Allow/deny rules on repo ids (case-insensitive globs, optional repo-type prefix) |
+| `src/glob.rs` | Anchored glob matching (`*`, and `?` for file paths) for access rules and include filters |
+| `src/hosts.rs` | `Host` header allowlist against DNS rebinding (`allowed_hosts`) |
 | `src/metrics.rs` | Prometheus counters for `/metrics` |
 | `src/admin.rs` | Admin operations: catalog, repo status, prefetch jobs, stats, search; `/_mirror/*` routes |
 | `src/mcp.rs` | MCP endpoint (`/mcp`) exposing the admin operations as tools |

@@ -1,7 +1,7 @@
 # All settings are optional; these are the defaults.
 # CLI flags / env vars (HF_MIRROR_LISTEN, HF_MIRROR_CACHE_DIR, HF_MIRROR_UPSTREAM,
-# HF_TOKEN, HF_MIRROR_OFFLINE, HF_MIRROR_ALLOWED_HOSTS, HF_MIRROR_XET,
-# HF_MIRROR_PUBLIC_URL) override this file.
+# HF_TOKEN, HF_MIRROR_OFFLINE, HF_MIRROR_MAX_CACHE_SIZE, HF_MIRROR_ADMIN_TOKEN,
+# HF_MIRROR_ALLOWED_HOSTS, HF_MIRROR_XET, HF_MIRROR_PUBLIC_URL) override this file.
 
 listen = "0.0.0.0:8080"
 cache_dir = "/var/lib/hf-mirror"
@@ -73,7 +73,7 @@ deny = []
 #
 # [[projects.repos]]
 # repo = "Qwen/Qwen3-32B"
-# include = ["*.safetensors", "*.json"]
+# include = ["*.safetensors", "*.json"]   # fnmatch: `*` (also across `/`) and `?`
 #
 # [[projects.repos]]
 # repo = "HuggingFaceFW/fineweb-edu"
