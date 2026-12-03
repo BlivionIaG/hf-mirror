@@ -358,6 +358,11 @@ async fn release(
     };
     let root = state.store.root().to_path_buf();
     let shared = root.join("blobs").join(name);
+    // The shared blob's lock serializes releases of one file across projects (and nodes):
+    // two stores releasing their copies at once could each see the other's and drop both.
+    let Some(_shared_lease) = state.store.try_lease(&sibling(&shared, ".lock")).await? else {
+        return Ok(false);
+    };
     let (n, p, own) = (name.to_string(), project.to_string(), path.to_path_buf());
     let elsewhere = tokio::task::spawn_blocking(move || {
         exists(&root.join("blobs").join(&n))

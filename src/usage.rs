@@ -60,6 +60,9 @@ struct Scan {
     blobs: HashMap<String, Blob>,
     /// Files in project stores (`stores/<project>/blobs/`), each counted once.
     stored: HashMap<String, Blob>,
+    /// Bytes each file really takes in the stores: one copy per store on separate datasets,
+    /// counted once when stores hard-link the same inode (`directories`).
+    stored_bytes: HashMap<String, u64>,
     partial_bytes: u64,
     /// "type:repo" (lowercase) -> usage
     repos: BTreeMap<String, RepoUsage>,
@@ -69,6 +72,18 @@ fn secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// (device, inode) of a file, to count hard links once.
+#[cfg(unix)]
+fn inode(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn inode(_path: &Path) -> Option<(u64, u64)> {
+    None
 }
 
 /// Complete blobs in `dir`, and the bytes of its `.part` files.
@@ -97,8 +112,13 @@ fn scan_blobs(dir: &Path) -> (HashMap<String, Blob>, u64) {
 fn scan(root: &Path) -> Scan {
     let (blobs, partial_bytes) = scan_blobs(&root.join("blobs"));
     let mut stored = HashMap::new();
+    let mut stored_bytes: HashMap<String, u64> = HashMap::new();
+    let mut inodes = HashSet::new();
     for (_, dir) in crate::stores::store_dirs(root) {
         for (name, b) in scan_blobs(&dir.join("blobs")).0 {
+            if inodes.insert(inode(&dir.join("blobs").join(&name))) {
+                *stored_bytes.entry(name.clone()).or_insert(0) += b.size;
+            }
             stored.entry(name).or_insert(b);
         }
     }
@@ -169,6 +189,7 @@ fn scan(root: &Path) -> Scan {
     Scan {
         blobs,
         stored,
+        stored_bytes,
         partial_bytes,
         repos,
     }
@@ -215,6 +236,7 @@ pub async fn disk_usage(state: &SharedState, limit: usize, repo: Option<&str>) -
         let (mut bytes, mut blobs, mut pinned_b, mut last_used) = (0u64, 0u64, 0u64, 0u64);
         let mut in_stores = 0u64;
         for etag in etags {
+            in_stores += scan.stored_bytes.get(etag).copied().unwrap_or(0);
             let (b, stored) = match (scan.blobs.get(etag), scan.stored.get(etag)) {
                 (Some(b), _) => (b, false),
                 (None, Some(b)) => (b, true),
@@ -223,9 +245,7 @@ pub async fn disk_usage(state: &SharedState, limit: usize, repo: Option<&str>) -
             bytes += b.size;
             blobs += 1;
             last_used = last_used.max(b.mtime);
-            if stored {
-                in_stores += b.size;
-            } else {
+            if !stored {
                 attributed.insert(etag.as_str());
             }
             if stored || pinned.contains_key(etag) {
@@ -305,7 +325,7 @@ pub async fn disk_usage(state: &SharedState, limit: usize, repo: Option<&str>) -
         "project_storage": state.config.project_storage.name(),
         "project_stores": {
             "files": scan.stored.len(),
-            "bytes": scan.stored.values().map(|b| b.size).sum::<u64>(),
+            "bytes": scan.stored_bytes.values().sum::<u64>(),
         },
         "projects": projects,
         "repos_total": repo_count,
