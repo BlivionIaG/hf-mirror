@@ -908,11 +908,15 @@ async fn api(state: SharedState, req: Request) -> Response {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+    let is_json = status.is_success() && ctype.contains("json");
+    // With XET off, every JSON answer goes through `strip_xet_hashes`, whatever its method or
+    // size: `paths-info` (a POST) and unsized listings advertise `xetHash` too.
+    let must_strip = is_json && state.xet.is_none();
     let small = resp
         .content_length()
         .is_some_and(|n| n as usize <= MAX_CACHED_API_BODY);
-    if cacheable && status.is_success() && ctype.contains("json") && small {
-        return match resp.bytes().await {
+    if must_strip || (cacheable && is_json && small) {
+        return match read_capped(resp, MAX_CACHED_API_BODY).await {
             Ok(body) => {
                 let body = match state.xet {
                     None => strip_xet_hashes(body),
@@ -922,10 +926,20 @@ async fn api(state: SharedState, req: Request) -> Response {
                 if let Some(h) = builder.headers_mut() {
                     h.remove(header::CONTENT_LENGTH);
                 }
-                state.store.write_api(&cache_key, &ctype, &body).await;
+                if cacheable {
+                    state.store.write_api(&cache_key, &ctype, &body).await;
+                }
                 builder.body(Body::from(body)).unwrap_or_else(internal)
             }
-            Err(e) => {
+            Err(Capped::TooLarge) => {
+                warn!("refusing {url}: JSON answer over {MAX_CACHED_API_BODY} bytes");
+                error(
+                    StatusCode::BAD_GATEWAY,
+                    "UpstreamTooLarge",
+                    "Upstream answer too large for this mirror",
+                )
+            }
+            Err(Capped::Body(e)) => {
                 state.metrics.body_error(&e);
                 error(StatusCode::BAD_GATEWAY, "UpstreamError", &e.to_string())
             }
@@ -940,6 +954,26 @@ async fn api(state: SharedState, req: Request) -> Response {
     builder
         .body(Body::from_stream(stream))
         .unwrap_or_else(internal)
+}
+
+enum Capped {
+    TooLarge,
+    Body(reqwest::Error),
+}
+
+/// The whole response body, or `TooLarge` as soon as it passes `max` bytes.
+async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<bytes::Bytes, Capped> {
+    if resp.content_length().is_some_and(|n| n as usize > max) {
+        return Err(Capped::TooLarge);
+    }
+    let mut body = bytes::BytesMut::new();
+    while let Some(chunk) = resp.chunk().await.map_err(Capped::Body)? {
+        if body.len() + chunk.len() > max {
+            return Err(Capped::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.freeze())
 }
 
 fn read_only() -> Response {

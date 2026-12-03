@@ -221,6 +221,24 @@ async fn hub_handler(State(hub): State<Arc<Hub>>, req: Request) -> Response {
             ))
             .unwrap();
     }
+    // File listings advertising XET hashes: one a POST, one streamed without a length.
+    if path == "/api/models/org/model/paths-info/main" {
+        return axum::Json(serde_json::json!([
+            { "type": "file", "path": "weights.bin", "xetHash": "ab".repeat(32) },
+        ]))
+        .into_response();
+    }
+    if path == "/api/models/org/model/tree/main" {
+        let body = serde_json::json!([
+            { "type": "file", "path": "weights.bin", "xetHash": "ab".repeat(32) },
+        ])
+        .to_string();
+        let stream = futures_util::stream::iter([Ok::<_, std::io::Error>(body)]);
+        return Response::builder()
+            .header("content-type", "application/json")
+            .body(Body::from_stream(stream))
+            .unwrap();
+    }
     if path == "/api/datasets" {
         // A search answer that breaks off mid-JSON.
         return Response::builder()
@@ -2049,4 +2067,42 @@ async fn dataset_stores_are_only_used_once_mounted() {
     let p = wait_project(&base, "llms").await;
     assert_eq!(p["storage"]["ready"], false, "{p}");
     assert!(!dir.path().join("stores/llms/blobs").exists());
+}
+
+#[tokio::test]
+async fn xet_hashes_are_stripped_from_every_listing_when_xet_is_off() {
+    let hub = fake_hub(1000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |c| c.xet = false).await;
+    let paths_info = client()
+        .post(format!("{base}/api/models/org/model/paths-info/main"))
+        .body("paths=weights.bin")
+        .send()
+        .await
+        .unwrap();
+    let streamed = client()
+        .get(format!("{base}/api/models/org/model/tree/main"))
+        .send()
+        .await
+        .unwrap();
+    for resp in [paths_info, streamed] {
+        assert_eq!(resp.status(), 200);
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("weights.bin"), "{body}");
+        assert!(!body.contains("xetHash"), "{body}");
+    }
+
+    // With XET on, listings keep their hashes (the mirror serves XET itself).
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |c| c.xet = true).await;
+    let body = client()
+        .post(format!("{base}/api/models/org/model/paths-info/main"))
+        .body("paths=weights.bin")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("xetHash"), "{body}");
 }
