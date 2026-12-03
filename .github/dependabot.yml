@@ -7,6 +7,9 @@ updates:
     schedule:
       interval: weekly
     groups:
+      # sha1 and sha2 share the `digest` trait, so they only build when bumped together.
+      rustcrypto:
+        patterns: ["sha1", "sha2", "digest"]
       cargo:
         patterns: ["*"]
         update-types: [minor, patch]
