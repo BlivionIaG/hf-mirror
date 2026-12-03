@@ -30,7 +30,8 @@ services:
       # - HF_MIRROR_CONFIG=/etc/hf-mirror/config.toml
       # - HF_TOKEN=hf_xxx   # for gated models (Llama, Gemma...)
       # - HF_MIRROR_ADMIN_TOKEN=change-me-to-a-long-random-string   # enables /_mirror and /mcp
-      # - HF_MIRROR_XET=true   # chunk-level XET cache for hf_xet clients
+      # - HF_MIRROR_XET=false   # disable chunk-level XET cache (serve whole files over HTTP)
+      # - HF_MIRROR_PUBLIC_URL=https://hf.example.com   # required for XET URLs behind a TLS proxy
       # Leave ~10% of the dataset quota free (eviction trims down to 90% of this):
       # - HF_MIRROR_MAX_CACHE_SIZE=1800GB
     # Hardening: the mirror writes only to its cache volume and needs no

@@ -279,7 +279,7 @@ fn client() -> reqwest::Client {
 async fn head_reports_hub_headers_without_xet() {
     let hub = fake_hub(300_000).await;
     let dir = tempfile::tempdir().unwrap();
-    let base = mirror(&hub, dir.path(), |_| {}).await;
+    let base = mirror(&hub, dir.path(), |c| c.xet = false).await;
 
     let resp = client()
         .head(format!("{base}/org/model/resolve/main/weights.bin"))

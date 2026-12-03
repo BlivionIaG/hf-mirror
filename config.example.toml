@@ -40,8 +40,8 @@ allowed_hosts = []
 # Chunk-level XET cache: hf_xet clients fetch deduplicated chunks from the
 # mirror (which acts as their XET storage server) instead of whole files.
 # Files sharing chunks (new revisions, fine-tunes) only download what changed.
-# Off: everything is served as whole files over plain HTTP.
-xet = false
+# Enabled by default; set to false (or HF_MIRROR_XET=false) to serve whole files over plain HTTP.
+xet = true
 
 # URL clients use to reach the mirror, used to build the XET URLs handed to
 # them. Default: http:// + the Host header of the request. Set it when a TLS
