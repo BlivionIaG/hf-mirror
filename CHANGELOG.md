@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+Upgrading needs no config change: `project_storage` defaults to `shared`, which keeps today's layout.
+
+### Added
+- `project_storage` (`HF_MIRROR_PROJECT_STORAGE`): keep each replication project's pinned files in `stores/<project>/`. `directories` works on any filesystem (local, NFS, iSCSI). `datasets` uses a ZFS dataset per project, so ZFS enforces the quota and each sync can be snapshotted. Files are still downloaded and verified in `blobs/`, then moved in at the end of each sync; files a project stops pinning go back to `blobs/`. Projects show their store in `storage`, and `GET /_mirror/usage` reports `project_store_bytes` per repo.
+- `hf-mirror zfs init` and `hf-mirror zfs sync`: a host-side command (and a systemd timer in `deploy/systemd/`) that creates the per-project datasets with `recordsize=1M`, `compression=off`, `atime=off` and the project quota as `refquota`, hands them to uid 10001, and snapshots after each finished sync. The container stays unprivileged: no root, no capabilities, no `/dev/zfs`. See [docs/zfs.md](docs/zfs.md#per-project-datasets).
+
 ## 0.3.0
 
 Upgrading from 0.2.0 needs no config change. The cache directory format is unchanged.

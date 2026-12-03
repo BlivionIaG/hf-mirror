@@ -60,6 +60,8 @@ cache_dir/
     ├── state.json          # last run, last scheduled window
     ├── pins.json           # blobs pinned by the last sync of each repo
     └── sync.lock           # held by the node running a sync (lease)
+└── stores/<name>/blobs/<etag>   # a project's pinned files, with project_storage = directories
+                                  # or datasets (then each stores/<name> is a ZFS dataset)
 └── xet/                   # only used with xet = true, see "XET chunk cache"
     ├── secret             # key sealing tokens and fetch URLs (shared by all nodes)
     ├── xorbs/ab/ab12…/0-250            # chunks [0, 250) of xorb ab12…, as served by the CAS
@@ -298,7 +300,8 @@ A sync, manual or scheduled:
 3. checks the quota on the listed sizes, in repo order: a repo that doesn't fit is marked `over_quota` and not downloaded (sizes are summed per repo, so a file shared by two repos counts twice: the check is conservative);
 4. downloads each remaining repo as a prefetch job tagged with the project (`GET /_mirror/jobs` shows them), through `ensure_cached`, with one shared `RateLimit` for the whole project and at most half of `max_concurrent_downloads` in parallel, shared by every project syncing on the node (so syncs need it to be at least 2: clients always keep half the slots). Past the window's end, files that haven't started are skipped (`stopped`); in-flight ones finish, and `.part` files resume next time;
 5. updates `pins.json`: a repo synced completely replaces its pinned file list (old revision released), an incomplete one only adds to it, unless old and new files together would exceed the quota, in which case only the old revision stays pinned. If the project is still over its quota (for example after the quota was lowered), repos that didn't complete this sync drop their old pins: what did complete fits, since its size was checked against the quota. If `pins.json` can't be written, the node lost the sync lease meanwhile (it stalled and another node took over), or the project's definition was changed during the run, the run is `failed` and the pins are left as they were;
-6. writes `state.json` (also at the start, so other nodes see `running`; if the lock is gone they report `interrupted`).
+6. with `project_storage` other than `shared`, settles the project's store (`src/stores.rs`): unpinned files go back to `blobs/`, pinned ones move in (hard link on the same filesystem, else copy + fsync + rename, then the shared copy is removed under its lock). With `datasets`, only if `stores/<name>` is a separate mount; the mirror never creates it. Readers look in `blobs/` first, then in the stores; downloads only ever go to `blobs/`. Every 5 minutes each node also settles projects not syncing anywhere and empties stores of deleted projects. The host-side `hf-mirror zfs sync` (`src/zfs.rs`) creates the datasets, keeps `refquota` in line with the quota and snapshots after each finished run (see [zfs.md](zfs.md#per-project-datasets));
+7. writes `state.json` (also at the start, so other nodes see `running`; if the lock is gone they report `interrupted`).
 
 The scheduler checks every 30 s on each node. When a project's window is open and `state.json` doesn't record this window yet, it takes the lock, re-checks, records the window and starts. A window therefore runs at most once, even with several nodes, and a node that was down when the window opened still starts it while it is open. Windows use the server's local time (`TZ`); a window like `22:00-04:00` crosses midnight.
 

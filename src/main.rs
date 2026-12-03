@@ -13,7 +13,7 @@ use tracing::{info, warn};
 #[command(version)]
 struct Cli {
     /// Optional TOML config file (see config.example.toml).
-    #[arg(long, short, env = "HF_MIRROR_CONFIG")]
+    #[arg(long, short, env = "HF_MIRROR_CONFIG", global = true)]
     config: Option<PathBuf>,
     #[arg(long, env = "HF_MIRROR_LISTEN")]
     listen: Option<SocketAddr>,
@@ -52,6 +52,18 @@ struct Cli {
     /// Serve only from cache, never contact upstream.
     #[arg(long, env = "HF_MIRROR_OFFLINE")]
     offline: bool,
+    /// Where replication projects keep their pinned files: shared, directories or datasets.
+    #[arg(long, env = "HF_MIRROR_PROJECT_STORAGE", value_enum)]
+    project_storage: Option<hf_mirror::config::ProjectStorage>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(clap::Subcommand)]
+enum Command {
+    /// Host-side ZFS helper (run on the machine that owns the pool, not in the container):
+    /// one dataset per replication project, with its quota, and snapshots after each sync.
+    Zfs(hf_mirror::zfs::ZfsArgs),
 }
 
 #[tokio::main]
@@ -76,6 +88,12 @@ async fn main() -> anyhow::Result<()> {
         Some(path) => Config::load(path)?,
         None => Config::default(),
     };
+    if let Some(Command::Zfs(args)) = cli.command {
+        return hf_mirror::zfs::run(&args, &config);
+    }
+    if let Some(v) = cli.project_storage {
+        config.project_storage = v;
+    }
     if let Some(v) = cli.listen {
         config.listen = v;
     }
@@ -142,6 +160,7 @@ async fn main() -> anyhow::Result<()> {
         ),
         None => info!("no cache size limit (set HF_MIRROR_MAX_CACHE_SIZE to enable eviction)"),
     }
+    info!("project storage: {}", config.project_storage.name());
     if config.access.allow.is_empty() && config.access.deny.is_empty() {
         info!("access control: all repos allowed (no allow/deny rules)");
     } else {

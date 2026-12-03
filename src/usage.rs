@@ -4,7 +4,9 @@
 //! a scan of `blobs/` for sizes and last-used times, and of `meta/files/` to know which
 //! repo each blob belongs to. A file shared by several repos (or revisions) is stored once
 //! and counted once per repo; `cache.blob_bytes` is the real total. The XET chunk cache
-//! (`cache.xet_bytes`) is shared by every repo, so it is not split per repo.
+//! (`cache.xet_bytes`) is shared by every repo, so it is not split per repo. Files moved into
+//! project stores (`stores.rs`) count for their repos but not in `cache`, which is what
+//! `max_cache_size` limits.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -54,7 +56,10 @@ struct RepoUsage {
 }
 
 struct Scan {
+    /// The shared cache (`blobs/`): what `max_cache_size` and eviction apply to.
     blobs: HashMap<String, Blob>,
+    /// Files in project stores (`stores/<project>/blobs/`), each counted once.
+    stored: HashMap<String, Blob>,
     partial_bytes: u64,
     /// "type:repo" (lowercase) -> usage
     repos: BTreeMap<String, RepoUsage>,
@@ -66,14 +71,11 @@ fn secs(t: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-fn scan(root: &Path) -> Scan {
+/// Complete blobs in `dir`, and the bytes of its `.part` files.
+fn scan_blobs(dir: &Path) -> (HashMap<String, Blob>, u64) {
     let mut blobs = HashMap::new();
     let mut partial_bytes = 0;
-    for e in std::fs::read_dir(root.join("blobs"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         let Ok(m) = e.metadata() else { continue };
         if name.ends_with(".part") {
@@ -87,6 +89,17 @@ fn scan(root: &Path) -> Scan {
                     mtime,
                 },
             );
+        }
+    }
+    (blobs, partial_bytes)
+}
+
+fn scan(root: &Path) -> Scan {
+    let (blobs, partial_bytes) = scan_blobs(&root.join("blobs"));
+    let mut stored = HashMap::new();
+    for (_, dir) in crate::stores::store_dirs(root) {
+        for (name, b) in scan_blobs(&dir.join("blobs")).0 {
+            stored.entry(name).or_insert(b);
         }
     }
 
@@ -131,7 +144,7 @@ fn scan(root: &Path) -> Scan {
                     continue;
                 };
                 if let Ok(meta) = serde_json::from_slice::<FileMeta>(&data) {
-                    if blobs.contains_key(&meta.etag) {
+                    if blobs.contains_key(&meta.etag) || stored.contains_key(&meta.etag) {
                         paths.insert((meta.commit.clone(), meta.file.clone()));
                     }
                     etags.insert(meta.etag);
@@ -155,6 +168,7 @@ fn scan(root: &Path) -> Scan {
     }
     Scan {
         blobs,
+        stored,
         partial_bytes,
         repos,
     }
@@ -199,15 +213,23 @@ pub async fn disk_usage(state: &SharedState, limit: usize, repo: Option<&str>) -
         let (t, name, etags, paths, revisions) =
             (&r.repo_type, &r.repo, &r.blobs, &r.paths, r.revisions);
         let (mut bytes, mut blobs, mut pinned_b, mut last_used) = (0u64, 0u64, 0u64, 0u64);
+        let mut in_stores = 0u64;
         for etag in etags {
-            if let Some(b) = scan.blobs.get(etag) {
-                bytes += b.size;
-                blobs += 1;
-                last_used = last_used.max(b.mtime);
+            let (b, stored) = match (scan.blobs.get(etag), scan.stored.get(etag)) {
+                (Some(b), _) => (b, false),
+                (None, Some(b)) => (b, true),
+                (None, None) => continue,
+            };
+            bytes += b.size;
+            blobs += 1;
+            last_used = last_used.max(b.mtime);
+            if stored {
+                in_stores += b.size;
+            } else {
                 attributed.insert(etag.as_str());
-                if pinned.contains_key(etag) {
-                    pinned_b += b.size;
-                }
+            }
+            if stored || pinned.contains_key(etag) {
+                pinned_b += b.size;
             }
         }
         if blobs == 0 {
@@ -227,6 +249,7 @@ pub async fn disk_usage(state: &SharedState, limit: usize, repo: Option<&str>) -
             "revisions": revisions,
             "pinned_bytes": pinned_b,
             "evictable_bytes": bytes - pinned_b,
+            "project_store_bytes": in_stores,
             "last_used": last_used,
         }));
     }
@@ -253,6 +276,7 @@ pub async fn disk_usage(state: &SharedState, limit: usize, repo: Option<&str>) -
                     "quota": quota,
                     "pinned_bytes": used,
                     "quota_remaining": quota.map(|q| q.saturating_sub(used)),
+                    "storage": p["storage"],
                 })
             })
             .collect(),
@@ -277,6 +301,11 @@ pub async fn disk_usage(state: &SharedState, limit: usize, repo: Option<&str>) -
             "xet_ranges": xet_ranges,
             "xet_bytes": xet_bytes,
             "unattributed_bytes": unattributed,
+        },
+        "project_storage": state.config.project_storage.name(),
+        "project_stores": {
+            "files": scan.stored.len(),
+            "bytes": scan.stored.values().map(|b| b.size).sum::<u64>(),
         },
         "projects": projects,
         "repos_total": repo_count,
