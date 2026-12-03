@@ -31,6 +31,8 @@ flowchart LR
 | `src/server.rs` | HTTP handlers: resolve metadata, serve files, background downloads, `/api` proxy and cache, error format |
 | `src/store.rs` | On-disk layout, metadata and API cache, blob locking, checksum verification, readers that follow an in-progress download |
 | `src/access.rs` | Allow/deny rules on repo ids (case-insensitive globs, optional repo-type prefix) |
+| `src/glob.rs` | Anchored glob matching (`*`, and `?` for file paths) for access rules and include filters |
+| `src/hosts.rs` | `Host` header allowlist against DNS rebinding (`allowed_hosts`) |
 | `src/metrics.rs` | Prometheus counters for `/metrics` |
 | `src/admin.rs` | Admin operations: catalog, repo status, prefetch jobs, stats, search; `/_mirror/*` routes |
 | `src/mcp.rs` | MCP endpoint (`/mcp`) exposing the admin operations as tools |
@@ -182,8 +184,8 @@ Most Hub repos now store large files in XET: files are cut into content-defined 
 
 The mirror never relays upstream's XET headers or tokens, from resolve or from `/api` (a token would be made from the mirror's `HF_TOKEN`, and the client would then bypass the mirror). What happens instead depends on `xet`:
 
-- **`xet = false` (default): whole files.** `huggingface_hub` treats the file as a normal HTTP download and GETs it from the mirror. `xetHash` is removed from API file listings too, because recent `huggingface_hub` versions use them to skip the HEAD. Upstream, the mirror downloads the file through the Hub's XET bridge (the resolve URL redirects there and serves the reassembled file over plain HTTP). The etag is still the file's sha256, so verification works as for LFS.
-- **`xet = true`: chunk-level XET cache.** The mirror plays the XET CAS server for `hf_xet` clients, below.
+- **`xet = true` (default): chunk-level XET cache.** The mirror plays the XET CAS server for `hf_xet` clients, below.
+- **`xet = false`: whole files.** `huggingface_hub` treats the file as a normal HTTP download and GETs it from the mirror. `xetHash` is removed from API file listings too, because recent `huggingface_hub` versions use them to skip the HEAD. Upstream, the mirror downloads the file through the Hub's XET bridge (the resolve URL redirects there and serves the reassembled file over plain HTTP). The etag is still the file's sha256, so verification works as for LFS.
 
 ## XET chunk cache
 

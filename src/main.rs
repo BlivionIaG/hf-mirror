@@ -33,9 +33,19 @@ struct Cli {
     /// Evict least recently used, unpinned files past this size (e.g. `2TB`).
     #[arg(long, env = "HF_MIRROR_MAX_CACHE_SIZE", value_parser = hf_mirror::projects::ByteSize::parse)]
     max_cache_size: Option<hf_mirror::projects::ByteSize>,
-    /// Serve XET files chunk by chunk to hf_xet clients, caching deduplicated chunks.
-    #[arg(long, env = "HF_MIRROR_XET")]
-    xet: bool,
+    /// Serve XET files chunk by chunk to hf_xet clients, caching deduplicated chunks
+    /// (enabled by default; pass `--xet=false`, `--no-xet`, or `HF_MIRROR_XET=false` to disable).
+    #[arg(
+        long,
+        env = "HF_MIRROR_XET",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        overrides_with = "no_xet"
+    )]
+    xet: Option<bool>,
+    /// Disable the chunk-level XET cache and serve all files whole over HTTP.
+    #[arg(long, overrides_with = "xet")]
+    no_xet: bool,
     /// URL clients use to reach the mirror (for XET URLs), e.g. https://hf.example.com.
     #[arg(long, env = "HF_MIRROR_PUBLIC_URL")]
     public_url: Option<String>,
@@ -82,7 +92,11 @@ async fn main() -> anyhow::Result<()> {
     if cli.max_cache_size.is_some() {
         config.max_cache_size = cli.max_cache_size;
     }
-    config.xet |= cli.xet;
+    if cli.no_xet {
+        config.xet = false;
+    } else if let Some(xet) = cli.xet {
+        config.xet = xet;
+    }
     if cli.public_url.is_some() {
         config.public_url = cli.public_url;
     }
@@ -217,4 +231,25 @@ async fn shutdown_signal() {
     }
     #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_xet_flags_override_default_and_can_disable() {
+        let cli = Cli::try_parse_from(["hf-mirror"]).unwrap();
+        assert_eq!(cli.xet, None);
+        assert!(!cli.no_xet);
+
+        let cli = Cli::try_parse_from(["hf-mirror", "--xet"]).unwrap();
+        assert_eq!(cli.xet, Some(true));
+
+        let cli = Cli::try_parse_from(["hf-mirror", "--xet=false"]).unwrap();
+        assert_eq!(cli.xet, Some(false));
+
+        let cli = Cli::try_parse_from(["hf-mirror", "--no-xet"]).unwrap();
+        assert!(cli.no_xet);
+    }
 }

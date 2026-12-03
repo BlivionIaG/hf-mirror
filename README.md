@@ -8,8 +8,7 @@ A small, single-binary cache for the Hugging Face Hub. Point every machine on yo
 </picture>
 
 - **Works with the official tools.** `huggingface_hub`, `hf download`, `transformers`, `diffusers`, vLLM, etc. You just set `HF_ENDPOINT`.
-- **XET-backed repos supported.** Most of the Hub is stored on XET now. By default the mirror fetches those files once and serves them over plain HTTP, and clients with `hf_xet` installed fall back to that path automatically, so nothing bypasses the mirror.
-- **Optional chunk-level XET cache.** With `xet = true` the mirror also acts as the XET storage server for `hf_xet` clients: they fetch deduplicated chunks from it, so a new revision or a fine-tune that shares most of its weights with something already cached only downloads the chunks that changed. Chunks are checked against the file's XET hash.
+- **XET-backed repos supported.** Most of the Hub is stored on XET now. The mirror acts as the XET storage server for `hf_xet` clients by default, caching deduplicated chunk ranges so a new revision or a fine-tune that shares most of its weights with something already cached only downloads the chunks that changed. Chunks are checked against the file's XET hash, and plain HTTP clients (or mirrors run with `xet = false` / `--no-xet` / `HF_MIRROR_XET=false`) still download whole verified files over HTTP so nothing bypasses the mirror.
 - **Integrity checked.** Each file is verified against the Hub's checksum before it's cached (sha256 for LFS/XET files, git sha1 for regular files). A corrupt download is thrown away and never served as complete.
 - **Streams while downloading.** The first client gets bytes as they arrive. Other clients asking for the same file at the same time join the same download, and range requests work too.
 - **Resumable.** Interrupted downloads continue from the partial file.
@@ -53,6 +52,8 @@ Everything works without a config file. Settings come from flags, environment va
 | `--max-cache-size` | `HF_MIRROR_MAX_CACHE_SIZE` | none | Size limit for cached files (`2TB`, `500GiB`); least recently used, unpinned files are evicted past it |
 | `--admin-token` | `HF_MIRROR_ADMIN_TOKEN` | none | Enables the admin API and MCP endpoint (16+ chars) |
 | `--allowed-hosts` | `HF_MIRROR_ALLOWED_HOSTS` | none | Extra host names clients use in `HF_ENDPOINT` (comma-separated, `*.example.com` ok) |
+| `--xet` | `HF_MIRROR_XET` | `true` | Chunk-level XET cache for `hf_xet` clients (`--no-xet` or `HF_MIRROR_XET=false` disables) |
+| `--public-url` | `HF_MIRROR_PUBLIC_URL` | none | URL clients reach the mirror at, for XET URLs behind a TLS reverse proxy |
 | `--config` | `HF_MIRROR_CONFIG` | none | TOML file: also `revision_ttl_secs`, `max_concurrent_downloads`, `[access]`, `[[projects]]` |
 
 ### Access control (allow/deny lists)
@@ -139,6 +140,7 @@ An evicted file is simply downloaded again the next time someone asks for it. If
 
 - [docs/architecture.md](docs/architecture.md): cache layout, request flow, XET handling, integrity checks, multi-node design.
 - [docs/deployment.md](docs/deployment.md): single ZFS host, client setup, offline use, HA with a VIP and shared storage, monitoring.
+- [docs/zfs.md](docs/zfs.md): ZFS dataset properties, a named Docker volume on a dataset, Kubernetes with OpenEBS ZFS LocalPV.
 
 ## How it works
 
@@ -161,7 +163,7 @@ cache_dir/
 
 1. `HEAD /{repo}/resolve/{rev}/{file}`: the mirror asks the Hub (or its cache, for pinned commits and when offline) for the commit, etag and size. It answers with the headers `huggingface_hub` expects and drops the XET ones.
 2. `GET` on the same URL: the file is served from `blobs/` if present. Otherwise one node takes the `.lock`, downloads into `.part`, verifies the checksum and atomically renames it into place. Meanwhile every requester, on any node, streams from the `.part` file. The final bytes are only released once verification has passed.
-3. `/api/*` is proxied. Successful JSON `GET`s are saved and reused when the Hub is down.
+3. `/api/*` is proxied. Successful JSON `GET`s are saved and reused when the Hub is down. That cache is bounded: entries older than 30 days, then the oldest past 1 GiB, are pruned.
 4. With `xet = true`, the HEAD also carries `X-Xet-Hash` and a token route on the mirror. `hf_xet` then asks the mirror for the file's reconstruction (its list of chunk ranges) and fetches each range from the mirror, which downloads it from the Hub once. See [XET chunk cache](docs/architecture.md#xet-chunk-cache).
 
 Branch names such as `main` are re-checked upstream at most every `revision_ttl_secs`. Pinned commit hashes never need upstream once cached.
@@ -185,10 +187,15 @@ Each node is stateless. Mount the same `cache_dir` on all of them (NFS, CephFS, 
 
 ## Development
 
+Needs Rust 1.88 or newer.
+
 ```bash
 cargo test     # unit + end-to-end tests against a fake Hub (no network needed)
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
+cargo audit    # RustSec advisories (CI runs it on pull requests, pushes to master and daily)
 ```
+
+Changes per release are in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

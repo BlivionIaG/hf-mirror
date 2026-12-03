@@ -1,0 +1,52 @@
+# hf-mirror with its cache on a ZFS dataset, as a named Docker volume.
+# See docs/zfs.md. One-time setup on the host:
+#
+#   zfs create -o recordsize=1M -o compression=lz4 -o atime=off -o xattr=sa tank/hf-mirror
+#   chown 10001:10001 /tank/hf-mirror && chmod 0750 /tank/hf-mirror
+#
+# Then:
+#
+#   HF_MIRROR_DATASET_PATH=/tank/hf-mirror docker compose -f docker/docker-compose.zfs.yml up -d
+#
+# The volume uses Docker's built-in `local` driver as a bind to the dataset's
+# mountpoint, so no third-party volume plugin is needed. `docker volume ls`
+# lists it as hf-mirror-cache, and removing the volume never deletes the
+# dataset or its data.
+services:
+  hf-mirror:
+    image: ghcr.io/blivioniag/hf-mirror:latest   # pin X.Y.Z or sha-<commit> in production
+    # Never root: the image already defaults to this, pinned here so an
+    # override or a future image can't change it.
+    user: "10001:10001"
+    ports:
+      - "8080:8080"
+    volumes:
+      - cache:/var/lib/hf-mirror
+      # Optional: allow/deny lists and other settings.
+      # - ../config.toml:/etc/hf-mirror/config.toml:ro
+    environment:
+      - RUST_LOG=hf_mirror=info
+      - TZ=${TZ:-UTC}   # local time for replication project schedules, e.g. Europe/Paris
+      # - HF_MIRROR_CONFIG=/etc/hf-mirror/config.toml
+      # - HF_TOKEN=hf_xxx   # for gated models (Llama, Gemma...)
+      # - HF_MIRROR_ADMIN_TOKEN=change-me-to-a-long-random-string   # enables /_mirror and /mcp
+      # - HF_MIRROR_XET=false   # disable chunk-level XET cache (serve whole files over HTTP)
+      # - HF_MIRROR_PUBLIC_URL=https://hf.example.com   # required for XET URLs behind a TLS proxy
+      # Leave ~10% of the dataset quota free (eviction trims down to 90% of this):
+      # - HF_MIRROR_MAX_CACHE_SIZE=1800GB
+    # Hardening: the mirror writes only to its cache volume and needs no
+    # capabilities (it listens on 8080, not a privileged port).
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+
+volumes:
+  cache:
+    name: hf-mirror-cache
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      # The dataset's mountpoint (`zfs get -H -o value mountpoint tank/hf-mirror`).
+      device: ${HF_MIRROR_DATASET_PATH:-/tank/hf-mirror}

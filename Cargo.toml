@@ -1,11 +1,11 @@
 [package]
 name = "hf-mirror"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "A single-binary, self-hosted cache/mirror for the Hugging Face Hub (XET-backed repos included)"
 license = "GPL-3.0-only"
 repository = "https://github.com/BlivionIaG/hf-mirror"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [lib]
 name = "hf_mirror"
@@ -28,7 +28,7 @@ getrandom = "0.4"
 hex = "0.4"
 hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "service", "tokio"] }
 libc = "0.2"
-lz4_flex = { version = "0.11", default-features = false, features = ["std", "frame", "safe-decode", "checked-decode"] }
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame", "safe-decode", "checked-decode"] }
 percent-encoding = "2"
 # TLS with the `ring` backend (installed in `AppState::new`): smaller and simpler to
 # cross-compile than the default aws-lc-rs.

@@ -31,8 +31,8 @@ pub struct Config {
     /// where a web page in a LAN browser talks to the mirror under the attacker's domain.
     pub allowed_hosts: Vec<String>,
     /// Serve XET-backed files chunk by chunk to `hf_xet` clients (the mirror acts as their XET
-    /// CAS and caches deduplicated xorb ranges). Off: every client downloads whole files over
-    /// plain HTTP.
+    /// CAS and caches deduplicated xorb ranges). Default: `true`; set to `false` so every client
+    /// downloads whole files over plain HTTP.
     pub xet: bool,
     /// URL clients use to reach the mirror, e.g. `https://hf.example.com` behind a TLS proxy.
     /// Only used to build the XET URLs handed to clients; default: `http://` + the `Host` header.
@@ -68,7 +68,7 @@ impl Default for Config {
             max_concurrent_downloads: 8,
             admin_token: None,
             allowed_hosts: Vec::new(),
-            xet: false,
+            xet: true,
             public_url: None,
             access: AccessConfig::default(),
             max_cache_size: None,
@@ -102,7 +102,14 @@ mod tests {
         assert_eq!(c.listen.to_string(), "0.0.0.0:8080");
         assert_eq!(c.upstream, "https://huggingface.co");
         assert!(!c.offline);
+        assert!(c.xet);
         assert!(c.access.allow.is_empty());
+    }
+
+    #[test]
+    fn can_disable_xet_in_toml() {
+        let c = Config::parse("xet = false\n").unwrap();
+        assert!(!c.xet);
     }
 
     #[test]
