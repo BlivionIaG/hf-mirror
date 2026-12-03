@@ -226,7 +226,7 @@ impl Xet {
         let plain = serde_json::to_vec(claims).expect("claims serialize");
         let sealed = self
             .cipher
-            .encrypt(XNonce::from_slice(&nonce), plain.as_slice())
+            .encrypt(&XNonce::from(nonce), plain.as_slice())
             .expect("encryption cannot fail");
         let mut out = nonce.to_vec();
         out.extend_from_slice(&sealed);
@@ -241,10 +241,8 @@ impl Xet {
             return None;
         }
         let (nonce, sealed) = raw.split_at(24);
-        let plain = self
-            .cipher
-            .decrypt(XNonce::from_slice(nonce), sealed)
-            .ok()?;
+        let nonce = XNonce::try_from(nonce).ok()?;
+        let plain = self.cipher.decrypt(&nonce, sealed).ok()?;
         serde_json::from_slice(&plain).ok()
     }
 
