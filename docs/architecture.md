@@ -249,7 +249,7 @@ How the nodes coordinate:
 
 - **Download ownership** is the `blobs/<etag>.lock` file, created with `O_EXCL`. The owner touches its mtime every 5 s.
 - A lock whose mtime is **older than 30 s is stale**: its owner crashed or was partitioned. The next requester deletes it, takes over, and resumes from the `.part`.
-- Readers on other nodes follow the owner's `.part` through the shared filesystem. If the owner's lease expires mid-stream, they return an error, and the client's retry picks up the new owner.
+- Readers on the owner's node are woken by the download itself (an in-process channel bumped on every 1 MiB flush and at the end). Readers on other nodes follow the owner's `.part` through the shared filesystem, polling every 50 ms. If the owner's lease expires mid-stream, they return an error, and the client's retry picks up the new owner.
 - Metadata and API cache files are written with temp files and `rename`, so concurrent writers just last-write-win with identical content.
 
 What the shared filesystem must provide: atomic `rename` within a directory, `O_EXCL` create, and mtime updates. NFSv3/v4, CephFS, and any local filesystem do. Object storage mounted through FUSE (s3fs) generally doesn't. Hard links are needed once, to create `xet/secret` so that nodes starting together agree on one key. Use NFS or JuiceFS in front of it.
@@ -310,6 +310,8 @@ With `max_cache_size` set, `src/evict.rs` runs a pass every minute on each node.
 
 1. scans `blobs/` and `xet/xorbs/<xx>/<xorb>/`: complete blobs, XET ranges and their `.part` files. Usage counts all of them; an XET range counts with its `.hashes` and `.verified` siblings, and is deleted with them as one unit. `xet/recon`, `xet/bind` and `xet/secret` are small metadata and never deleted;
 2. if usage is over the limit: deletes `.part` files with no live lock that nobody has written for 24 h, then sorts unpinned blobs and XET ranges together by mtime and deletes the oldest until usage is under 90% of the limit. Each one is deleted while holding its `.lock` lease (a live lock skips it; a stale one left by a crash is taken over), with its mtime checked again first, and blobs used in the last 10 minutes are kept (the check allows for the 5-minute touch interval).
+
+**Skipped scans.** Scanning stats every cached file, which is slow on NFS once there are many XET ranges. After a pass, a node estimates usage as "what the pass left + bytes this node has written into downloads since, finished or not" and skips the next passes while that stays under 90% of the limit, for at most 10 minutes (other nodes' downloads aren't in its estimate). `POST /_mirror/evict` always runs a full pass.
 
 **Last used = mtime.** `atime` is usually off (and is off in the recommended ZFS setup), so the mirror bumps a blob's (or XET range's) mtime itself when it serves it or a prefetch finds it cached, at most every 5 minutes per blob, and again every 5 minutes during a long transfer. When the mtime is old, the bump happens under the blob's `.lock` lease, the one eviction takes, so a node never starts reading (or pins) a blob another node is deleting at that moment. A freshly downloaded blob's mtime is its download time. Nothing else depends on blob mtimes (integrity is the content hash, and readers compare inode numbers).
 
