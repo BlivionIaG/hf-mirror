@@ -228,6 +228,12 @@ async fn hub_handler(State(hub): State<Arc<Hub>>, req: Request) -> Response {
         ]))
         .into_response();
     }
+    if path == "/api/models/org/model/tree/v1" {
+        return axum::Json(serde_json::json!([
+            { "type": "file", "path": "weights.bin", "xetHash": "ab".repeat(32) },
+        ]))
+        .into_response();
+    }
     if path == "/api/models/org/model/tree/main" {
         let body = serde_json::json!([
             { "type": "file", "path": "weights.bin", "xetHash": "ab".repeat(32) },
@@ -2157,4 +2163,32 @@ async fn xet_hashes_are_stripped_from_every_listing_when_xet_is_off() {
         .await
         .unwrap();
     assert!(body.contains("xetHash"), "{body}");
+}
+
+#[tokio::test]
+async fn stale_api_answers_cached_with_xet_on_lose_xet_hashes_when_it_is_off() {
+    let hub = fake_hub(1000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let url = "/api/models/org/model/tree/v1";
+    let on = mirror(&hub, dir.path(), |c| c.xet = true).await;
+    let body = client()
+        .get(format!("{on}{url}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("xetHash"), "{body}");
+
+    let off = mirror(&hub, dir.path(), |c| {
+        c.xet = false;
+        c.offline = true;
+    })
+    .await;
+    let resp = client().get(format!("{off}{url}")).send().await.unwrap();
+    assert_eq!(resp.headers()["x-mirror-cache"], "stale");
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("weights.bin"), "{body}");
+    assert!(!body.contains("xetHash"), "{body}");
 }
