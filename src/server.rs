@@ -91,10 +91,18 @@ pub fn apps(config: Config) -> anyhow::Result<Apps> {
     if !separate_metrics {
         main = main.route("/metrics", get(metrics));
     }
-    let main = main
+    // Every admin route (API, projects, MCP) behind one token check, so a new route can't
+    // forget it.
+    let admin = Router::new()
         .merge(crate::admin::routes())
         .merge(crate::projects::routes())
         .merge(crate::mcp::routes())
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::admin::require_token,
+        ));
+    let main = main
+        .merge(admin)
         .merge(crate::xet::routes())
         .fallback(dispatch)
         .layer(axum::middleware::from_fn_with_state(

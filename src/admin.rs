@@ -730,8 +730,21 @@ pub async fn search(state: &SharedState, query: &str, t: RepoType, limit: u64) -
 
 // ---- HTTP ---------------------------------------------------------------------------------
 
-/// `Some(())` if admin features are enabled and the request carries the admin token.
-pub fn authorize(state: &SharedState, headers: &HeaderMap) -> Result<(), Response> {
+/// Middleware for every admin route (`/_mirror/*`, `/mcp`): 404 when admin features are off,
+/// 401 without the admin token. Runs before the handler parses anything from the request.
+pub(crate) async fn require_token(
+    State(state): State<SharedState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match authorize(&state, req.headers()) {
+        Ok(()) => next.run(req).await,
+        Err(resp) => resp,
+    }
+}
+
+/// `Ok(())` if admin features are enabled and the request carries the admin token.
+fn authorize(state: &SharedState, headers: &HeaderMap) -> Result<(), Response> {
     let Some(expected) = state.config.admin_token.as_deref() else {
         return Err(error(
             StatusCode::NOT_FOUND,
@@ -815,101 +828,83 @@ pub fn split_patterns(s: Option<&str>) -> Vec<String> {
         .collect()
 }
 
+/// The admin API's routes. They carry no auth of their own: `server::apps` wraps them (with
+/// the project and MCP routes) in [`require_token`].
 pub fn routes() -> Router<SharedState> {
     Router::new()
         .route(
             "/_mirror/cached",
-            get(|State(s): State<SharedState>, h: HeaderMap| async move {
-                if let Err(r) = authorize(&s, &h) {
-                    return r;
-                }
-                respond(list_cached(&s).await)
-            }),
+            get(|State(s): State<SharedState>| async move { respond(list_cached(&s).await) }),
         )
         .route(
             "/_mirror/repo",
-            get(|State(s): State<SharedState>, h: HeaderMap, Query(q): Query<RepoQuery>| async move {
-                if let Err(r) = authorize(&s, &h) {
-                    return r;
-                }
-                let t = match parse_type(q.repo_type.as_deref()) {
-                    Ok(t) => t,
-                    Err(e) => return respond(Err(e)),
-                };
-                let include = split_patterns(q.include.as_deref());
-                respond(repo_status(&s, t, &q.repo, q.revision.as_deref().unwrap_or("main"), &include).await)
-            }),
+            get(
+                |State(s): State<SharedState>, Query(q): Query<RepoQuery>| async move {
+                    let t = match parse_type(q.repo_type.as_deref()) {
+                        Ok(t) => t,
+                        Err(e) => return respond(Err(e)),
+                    };
+                    let include = split_patterns(q.include.as_deref());
+                    let revision = q.revision.as_deref().unwrap_or("main");
+                    respond(repo_status(&s, t, &q.repo, revision, &include).await)
+                },
+            ),
         )
         .route(
             "/_mirror/prefetch",
-            post(|State(s): State<SharedState>, h: HeaderMap, Json(b): Json<PrefetchBody>| async move {
-                if let Err(r) = authorize(&s, &h) {
-                    return r;
-                }
-                let t = match parse_type(b.repo_type.as_deref()) {
-                    Ok(t) => t,
-                    Err(e) => return respond(Err(e)),
-                };
-                respond(prefetch(&s, t, &b.repo, b.revision.as_deref().unwrap_or("main"), b.include).await)
-            }),
+            post(
+                |State(s): State<SharedState>, Json(b): Json<PrefetchBody>| async move {
+                    let t = match parse_type(b.repo_type.as_deref()) {
+                        Ok(t) => t,
+                        Err(e) => return respond(Err(e)),
+                    };
+                    let revision = b.revision.as_deref().unwrap_or("main");
+                    respond(prefetch(&s, t, &b.repo, revision, b.include).await)
+                },
+            ),
         )
         .route(
             "/_mirror/jobs",
-            get(|State(s): State<SharedState>, h: HeaderMap| async move {
-                if let Err(r) = authorize(&s, &h) {
-                    return r;
-                }
-                respond(job_status(&s, None))
-            }),
+            get(|State(s): State<SharedState>| async move { respond(job_status(&s, None)) }),
         )
         .route(
             "/_mirror/jobs/{id}",
-            get(|State(s): State<SharedState>, h: HeaderMap, Path(id): Path<u64>| async move {
-                if let Err(r) = authorize(&s, &h) {
-                    return r;
-                }
-                respond(job_status(&s, Some(id)))
-            }),
+            get(
+                |State(s): State<SharedState>, Path(id): Path<u64>| async move {
+                    respond(job_status(&s, Some(id)))
+                },
+            ),
         )
         .route(
             "/_mirror/stats",
-            get(|State(s): State<SharedState>, h: HeaderMap| async move {
-                if let Err(r) = authorize(&s, &h) {
-                    return r;
-                }
-                respond(stats(&s).await)
-            }),
+            get(|State(s): State<SharedState>| async move { respond(stats(&s).await) }),
         )
         .route(
             "/_mirror/usage",
-            get(|State(s): State<SharedState>, h: HeaderMap, Query(q): Query<UsageQuery>| async move {
-                if let Err(r) = authorize(&s, &h) {
-                    return r;
-                }
-                respond(crate::usage::disk_usage(&s, q.limit.unwrap_or(50) as usize, q.repo.as_deref()).await)
-            }),
+            get(
+                |State(s): State<SharedState>, Query(q): Query<UsageQuery>| async move {
+                    let limit = q.limit.unwrap_or(50) as usize;
+                    respond(crate::usage::disk_usage(&s, limit, q.repo.as_deref()).await)
+                },
+            ),
         )
         .route(
             "/_mirror/evict",
-            post(|State(s): State<SharedState>, h: HeaderMap| async move {
-                if let Err(r) = authorize(&s, &h) {
-                    return r;
-                }
-                respond(crate::evict::run(&s).await)
-            }),
+            post(
+                |State(s): State<SharedState>| async move { respond(crate::evict::run(&s).await) },
+            ),
         )
         .route(
             "/_mirror/search",
-            get(|State(s): State<SharedState>, h: HeaderMap, Query(q): Query<SearchQuery>| async move {
-                if let Err(r) = authorize(&s, &h) {
-                    return r;
-                }
-                let t = match parse_type(q.repo_type.as_deref()) {
-                    Ok(t) => t,
-                    Err(e) => return respond(Err(e)),
-                };
-                respond(search(&s, &q.q, t, q.limit.unwrap_or(10)).await)
-            }),
+            get(
+                |State(s): State<SharedState>, Query(q): Query<SearchQuery>| async move {
+                    let t = match parse_type(q.repo_type.as_deref()) {
+                        Ok(t) => t,
+                        Err(e) => return respond(Err(e)),
+                    };
+                    respond(search(&s, &q.q, t, q.limit.unwrap_or(10)).await)
+                },
+            ),
         )
 }
 

@@ -14,6 +14,9 @@ Upgrading needs no config change: `project_storage` defaults to `shared`, which 
 ### Fixed
 - With `xet = false`, `xetHash` is now removed from every JSON answer, not only from cached `GET`s: `POST …/paths-info` and listings sent without a `Content-Length` used to pass it through, so XET-aware clients tried XET and failed. A JSON answer over 32 MiB is refused (502) in that mode rather than passed through unfiltered.
 
+### Changed
+- The admin token is checked by one middleware in front of every admin route (`/_mirror/*`, `/mcp`) instead of by each handler, so a new route can't miss it. Requests without the token now get 401 (or 404 with admin off) before their body is parsed: a malformed body no longer gets a 400/422 first.
+
 ## 0.3.0
 
 Upgrading from 0.2.0 needs no config change. The cache directory format is unchanged.
