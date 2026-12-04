@@ -843,6 +843,7 @@ async fn api(state: SharedState, req: Request) -> Response {
         .map(|p| p.as_str().to_string())
         .unwrap_or(path);
     let cacheable = req.method() == Method::GET;
+    let is_head = req.method() == Method::HEAD;
     // Cached API responses are partitioned by caller identity: auth-dependent answers
     // (whoami, private/gated repo info) must never be replayed to a different caller.
     let identity = state
@@ -864,7 +865,14 @@ async fn api(state: SharedState, req: Request) -> Response {
 
     let url = format!("{}{}", state.config.upstream, path_and_query);
     let (parts, body) = req.into_parts();
-    let mut upstream = state.api_client.request(parts.method.clone(), &url);
+    // With XET off, a `HEAD` is sent upstream as a `GET`: the body is needed to learn the
+    // length of the answer once `xetHash` is stripped from it.
+    let head_as_get = is_head && state.xet.is_none();
+    let method = match head_as_get {
+        true => Method::GET,
+        false => parts.method.clone(),
+    };
+    let mut upstream = state.api_client.request(method, &url);
     for (k, v) in &parts.headers {
         if is_forwarded_request_header(k) {
             upstream = upstream.header(k, v);
@@ -892,7 +900,7 @@ async fn api(state: SharedState, req: Request) -> Response {
     if cacheable && (status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS) {
         if let Some((ctype, body)) = state.store.read_api(&cache_key).await {
             Metrics::inc(&state.metrics.offline_fallbacks);
-            return cached_response(ctype, body);
+            return cached_response(&state, ctype, body);
         }
     }
 
@@ -908,29 +916,56 @@ async fn api(state: SharedState, req: Request) -> Response {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+    let is_json = status.is_success() && is_json_type(&ctype);
+    // With XET off, every JSON answer goes through `strip_xet_hashes`, whatever its method or
+    // size: `paths-info` (a POST) and unsized listings advertise `xetHash` too. A `HEAD`
+    // gets the length of the filtered `GET`, and no body.
+    let must_strip = is_json && state.xet.is_none();
     let small = resp
         .content_length()
         .is_some_and(|n| n as usize <= MAX_CACHED_API_BODY);
-    if cacheable && status.is_success() && ctype.contains("json") && small {
-        return match resp.bytes().await {
+    if must_strip || (cacheable && is_json && small) {
+        return match read_capped(resp, MAX_CACHED_API_BODY).await {
             Ok(body) => {
                 let body = match state.xet {
-                    None => strip_xet_hashes(body),
+                    None => match strip_xet_hashes(body) {
+                        Some(body) => body,
+                        None => return unfilterable(&url),
+                    },
                     Some(_) => body,
                 };
-                // The body may have changed size; let hyper set the length.
+                // The body may have changed size; let hyper set the length, except on a
+                // `HEAD`, where an empty body would read as a length of 0.
                 if let Some(h) = builder.headers_mut() {
                     h.remove(header::CONTENT_LENGTH);
+                    if is_head {
+                        h.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+                    }
                 }
-                state.store.write_api(&cache_key, &ctype, &body).await;
+                if is_head {
+                    return builder.body(Body::empty()).unwrap_or_else(internal);
+                }
+                if cacheable {
+                    state.store.write_api(&cache_key, &ctype, &body).await;
+                }
                 builder.body(Body::from(body)).unwrap_or_else(internal)
             }
-            Err(e) => {
+            Err(Capped::TooLarge) => {
+                warn!("refusing {url}: JSON answer over {MAX_CACHED_API_BODY} bytes");
+                error(
+                    StatusCode::BAD_GATEWAY,
+                    "UpstreamTooLarge",
+                    "Upstream answer too large for this mirror",
+                )
+            }
+            Err(Capped::Body(e)) => {
                 state.metrics.body_error(&e);
                 error(StatusCode::BAD_GATEWAY, "UpstreamError", &e.to_string())
             }
         };
     }
+    // A `HEAD` sent as a `GET` keeps the streaming body: hyper drops it unread, and leaves an
+    // unknown length unknown where an empty body would claim a length of 0.
     let metrics_state = state.clone();
     let stream = resp.bytes_stream().inspect(move |chunk| {
         if let Err(e) = chunk {
@@ -942,6 +977,26 @@ async fn api(state: SharedState, req: Request) -> Response {
         .unwrap_or_else(internal)
 }
 
+enum Capped {
+    TooLarge,
+    Body(reqwest::Error),
+}
+
+/// The whole response body, or `TooLarge` as soon as it passes `max` bytes.
+async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<bytes::Bytes, Capped> {
+    if resp.content_length().is_some_and(|n| n as usize > max) {
+        return Err(Capped::TooLarge);
+    }
+    let mut body = bytes::BytesMut::new();
+    while let Some(chunk) = resp.chunk().await.map_err(Capped::Body)? {
+        if body.len() + chunk.len() > max {
+            return Err(Capped::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.freeze())
+}
+
 fn read_only() -> Response {
     error(
         StatusCode::METHOD_NOT_ALLOWED,
@@ -951,8 +1006,9 @@ fn read_only() -> Response {
 }
 
 /// With XET off, file listings must not advertise XET hashes: `huggingface_hub` would skip the
-/// `HEAD` and go straight to XET. Removes every `xetHash` key.
-fn strip_xet_hashes(body: bytes::Bytes) -> bytes::Bytes {
+/// `HEAD` and go straight to XET. Removes every `xetHash` key. `None`: it may hold one but is
+/// not valid JSON.
+fn strip_xet_hashes(body: bytes::Bytes) -> Option<bytes::Bytes> {
     fn strip(v: &mut serde_json::Value) -> bool {
         match v {
             serde_json::Value::Object(map) => {
@@ -970,22 +1026,32 @@ fn strip_xet_hashes(body: bytes::Bytes) -> bytes::Bytes {
     // be spelled with `\u` escapes, so only skip bodies that have neither.)
     let has = |needle: &[u8]| body.windows(needle.len()).any(|w| w == needle);
     if !has(b"\"xetHash\"") && !has(b"\\u") {
-        return body;
+        return Some(body);
     }
-    let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&body) else {
-        return body;
-    };
+    // A body that may hold a hash but can't be parsed can't be cleaned: refuse it rather than
+    // pass (or cache) it unfiltered.
+    let mut v = serde_json::from_slice::<serde_json::Value>(&body).ok()?;
     if !strip(&mut v) {
-        return body;
+        return Some(body);
     }
-    serde_json::to_vec(&v).map(Into::into).unwrap_or(body)
+    serde_json::to_vec(&v).ok().map(Into::into)
+}
+
+/// 502 for a JSON answer that may advertise XET hashes but can't be parsed to remove them.
+fn unfilterable(what: &str) -> Response {
+    warn!("refusing {what}: JSON that may hold xetHash and cannot be parsed");
+    error(
+        StatusCode::BAD_GATEWAY,
+        "UpstreamError",
+        "Upstream answer could not be filtered",
+    )
 }
 
 async fn cached_api(state: &SharedState, key: &str) -> Response {
     match state.store.read_api(key).await {
         Some((ctype, body)) => {
             Metrics::inc(&state.metrics.offline_fallbacks);
-            cached_response(ctype, body)
+            cached_response(state, ctype, body)
         }
         None => error(
             StatusCode::GATEWAY_TIMEOUT,
@@ -995,7 +1061,21 @@ async fn cached_api(state: &SharedState, key: &str) -> Response {
     }
 }
 
-fn cached_response(ctype: String, body: bytes::Bytes) -> Response {
+/// A stale cached API answer. It may have been cached while XET was on: with it off now, strip
+/// `xetHash` like from a fresh answer.
+/// Media types are case-insensitive (RFC 9110), so `Application/JSON` counts.
+fn is_json_type(ctype: &str) -> bool {
+    ctype.to_ascii_lowercase().contains("json")
+}
+
+fn cached_response(state: &SharedState, ctype: String, body: bytes::Bytes) -> Response {
+    let body = match state.xet {
+        None if is_json_type(&ctype) => match strip_xet_hashes(body) {
+            Some(body) => body,
+            None => return unfilterable("a cached API answer"),
+        },
+        _ => body,
+    };
     let mut resp = Response::new(Body::from(body));
     resp.headers_mut().insert(header::CONTENT_TYPE, hv(&ctype));
     resp.headers_mut()
@@ -1077,7 +1157,8 @@ mod tests {
 
     #[test]
     fn xet_hashes_are_stripped_from_listings() {
-        let strip = |s: &str| String::from_utf8(strip_xet_hashes(s.to_string().into()).to_vec());
+        let strip =
+            |s: &str| String::from_utf8(strip_xet_hashes(s.to_string().into()).unwrap().to_vec());
         assert_eq!(
             strip(r#"[{"path":"a","xetHash":"x"}]"#).unwrap(),
             r#"[{"path":"a"}]"#
@@ -1091,6 +1172,9 @@ mod tests {
             strip(r#"[ {"path" : "a"} ]"#).unwrap(),
             r#"[ {"path" : "a"} ]"#
         );
+        // Broken JSON that may hold a hash is refused; without one it passes as is.
+        assert!(strip_xet_hashes(r#"[{"xetHash":"x""#.into()).is_none());
+        assert!(strip_xet_hashes(r#"[{"path":"a""#.into()).is_some());
     }
 
     #[test]

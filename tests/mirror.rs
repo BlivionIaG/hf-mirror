@@ -221,6 +221,47 @@ async fn hub_handler(State(hub): State<Arc<Hub>>, req: Request) -> Response {
             ))
             .unwrap();
     }
+    // File listings advertising XET hashes: one a POST, one streamed without a length.
+    // Media types are case-insensitive; this one is spelled oddly on purpose.
+    if path == "/api/models/org/model/paths-info/main" {
+        return Response::builder()
+            .header("content-type", "Application/JSON; charset=utf-8")
+            .body(Body::from(
+                serde_json::json!([
+                    { "type": "file", "path": "weights.bin", "xetHash": "ab".repeat(32) },
+                ])
+                .to_string(),
+            ))
+            .unwrap();
+    }
+    if path == "/api/models/org/model/tree/v1" {
+        return axum::Json(serde_json::json!([
+            { "type": "file", "path": "weights.bin", "xetHash": "ab".repeat(32) },
+        ]))
+        .into_response();
+    }
+    if path == "/api/models/org/model/tree/main" {
+        let body = serde_json::json!([
+            { "type": "file", "path": "weights.bin", "xetHash": "ab".repeat(32) },
+        ])
+        .to_string();
+        let stream = futures_util::stream::iter([Ok::<_, std::io::Error>(body)]);
+        return Response::builder()
+            .header("content-type", "application/json")
+            .body(Body::from_stream(stream))
+            .unwrap();
+    }
+    if path == "/api/models/org/model/tree/broken" {
+        // An error streamed without a length.
+        let stream = futures_util::stream::iter([Ok::<_, std::io::Error>(
+            r#"{"error":"broken"}"#.to_string(),
+        )]);
+        return Response::builder()
+            .status(500)
+            .header("content-type", "application/json")
+            .body(Body::from_stream(stream))
+            .unwrap();
+    }
     if path == "/api/datasets" {
         // A search answer that breaks off mid-JSON.
         return Response::builder()
@@ -2058,4 +2099,98 @@ async fn dataset_stores_are_only_used_once_mounted() {
     let p = wait_project(&base, "llms").await;
     assert_eq!(p["storage"]["ready"], false, "{p}");
     assert!(!dir.path().join("stores/llms/blobs").exists());
+}
+
+#[tokio::test]
+async fn xet_hashes_are_stripped_from_every_listing_when_xet_is_off() {
+    let hub = fake_hub(1000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |c| c.xet = false).await;
+    let paths_info = client()
+        .post(format!("{base}/api/models/org/model/paths-info/main"))
+        .body("paths=weights.bin")
+        .send()
+        .await
+        .unwrap();
+    let streamed = client()
+        .get(format!("{base}/api/models/org/model/tree/main"))
+        .send()
+        .await
+        .unwrap();
+    for resp in [paths_info, streamed] {
+        assert_eq!(resp.status(), 200);
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("weights.bin"), "{body}");
+        assert!(!body.contains("xetHash"), "{body}");
+    }
+
+    // HEAD reports the length of the GET: that of upstream, or that of the filtered
+    // listing when `xetHash` was stripped, never that of its own empty body.
+    for path in ["/api/models/org/model", "/api/models/org/model/tree/v1"] {
+        let get = client()
+            .get(format!("{base}{path}"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let head = client().head(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(head.status(), 200);
+        assert_eq!(
+            head.headers()["content-length"].to_str().unwrap(),
+            get.len().to_string(),
+            "{path}"
+        );
+    }
+    // An answer of unknown length keeps an unknown length, not a length of 0.
+    let head = client()
+        .head(format!("{base}/api/models/org/model/tree/broken"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), 500);
+    assert!(!head.headers().contains_key("content-length"));
+
+    // With XET on, listings keep their hashes (the mirror serves XET itself).
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |c| c.xet = true).await;
+    let body = client()
+        .post(format!("{base}/api/models/org/model/paths-info/main"))
+        .body("paths=weights.bin")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("xetHash"), "{body}");
+}
+
+#[tokio::test]
+async fn stale_api_answers_cached_with_xet_on_lose_xet_hashes_when_it_is_off() {
+    let hub = fake_hub(1000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let url = "/api/models/org/model/tree/v1";
+    let on = mirror(&hub, dir.path(), |c| c.xet = true).await;
+    let body = client()
+        .get(format!("{on}{url}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("xetHash"), "{body}");
+
+    let off = mirror(&hub, dir.path(), |c| {
+        c.xet = false;
+        c.offline = true;
+    })
+    .await;
+    let resp = client().get(format!("{off}{url}")).send().await.unwrap();
+    assert_eq!(resp.headers()["x-mirror-cache"], "stale");
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("weights.bin"), "{body}");
+    assert!(!body.contains("xetHash"), "{body}");
 }
