@@ -893,7 +893,7 @@ async fn api(state: SharedState, req: Request) -> Response {
     if cacheable && (status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS) {
         if let Some((ctype, body)) = state.store.read_api(&cache_key).await {
             Metrics::inc(&state.metrics.offline_fallbacks);
-            return cached_response(ctype, body);
+            return cached_response(&state, ctype, body);
         }
     }
 
@@ -1021,7 +1021,7 @@ async fn cached_api(state: &SharedState, key: &str) -> Response {
     match state.store.read_api(key).await {
         Some((ctype, body)) => {
             Metrics::inc(&state.metrics.offline_fallbacks);
-            cached_response(ctype, body)
+            cached_response(state, ctype, body)
         }
         None => error(
             StatusCode::GATEWAY_TIMEOUT,
@@ -1031,7 +1031,13 @@ async fn cached_api(state: &SharedState, key: &str) -> Response {
     }
 }
 
-fn cached_response(ctype: String, body: bytes::Bytes) -> Response {
+/// A stale cached API answer. It may have been cached while XET was on: with it off now, strip
+/// `xetHash` like from a fresh answer.
+fn cached_response(state: &SharedState, ctype: String, body: bytes::Bytes) -> Response {
+    let body = match state.xet {
+        None if ctype.contains("json") => strip_xet_hashes(body),
+        _ => body,
+    };
     let mut resp = Response::new(Body::from(body));
     resp.headers_mut().insert(header::CONTENT_TYPE, hv(&ctype));
     resp.headers_mut()
