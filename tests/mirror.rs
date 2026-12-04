@@ -251,6 +251,17 @@ async fn hub_handler(State(hub): State<Arc<Hub>>, req: Request) -> Response {
             .body(Body::from_stream(stream))
             .unwrap();
     }
+    if path == "/api/models/org/model/tree/broken" {
+        // An error streamed without a length.
+        let stream = futures_util::stream::iter([Ok::<_, std::io::Error>(
+            r#"{"error":"broken"}"#.to_string(),
+        )]);
+        return Response::builder()
+            .status(500)
+            .header("content-type", "application/json")
+            .body(Body::from_stream(stream))
+            .unwrap();
+    }
     if path == "/api/datasets" {
         // A search answer that breaks off mid-JSON.
         return Response::builder()
@@ -2155,6 +2166,14 @@ async fn xet_hashes_are_stripped_from_every_listing_when_xet_is_off() {
             "{path}"
         );
     }
+    // An answer of unknown length keeps an unknown length, not a length of 0.
+    let head = client()
+        .head(format!("{base}/api/models/org/model/tree/broken"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), 500);
+    assert!(!head.headers().contains_key("content-length"));
 
     // With XET on, listings keep their hashes (the mirror serves XET itself).
     let dir = tempfile::tempdir().unwrap();
