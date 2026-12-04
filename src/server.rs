@@ -972,9 +972,8 @@ async fn api(state: SharedState, req: Request) -> Response {
             }
         };
     }
-    if head_as_get {
-        return builder.body(Body::empty()).unwrap_or_else(internal);
-    }
+    // A `HEAD` sent as a `GET` keeps the streaming body: hyper drops it unread, and leaves an
+    // unknown length unknown where an empty body would claim a length of 0.
     let metrics_state = state.clone();
     let stream = resp.bytes_stream().inspect(move |chunk| {
         if let Err(e) = chunk {
