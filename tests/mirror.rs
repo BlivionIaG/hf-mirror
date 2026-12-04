@@ -846,6 +846,38 @@ async fn admin_and_mcp_disabled_without_token_and_protected_with_it() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
+
+    // Every admin route, whatever its method or body: 404 when off, 401 without the token
+    // (checked before the body is parsed, so a malformed one doesn't change the answer).
+    for (method, path) in [
+        (Method::GET, "/_mirror/cached"),
+        (Method::GET, "/_mirror/repo?repo=org/model"),
+        (Method::POST, "/_mirror/prefetch"),
+        (Method::GET, "/_mirror/jobs"),
+        (Method::GET, "/_mirror/jobs/1"),
+        (Method::GET, "/_mirror/stats"),
+        (Method::GET, "/_mirror/usage"),
+        (Method::POST, "/_mirror/evict"),
+        (Method::GET, "/_mirror/search?q=x"),
+        (Method::GET, "/_mirror/projects"),
+        (Method::GET, "/_mirror/projects/p"),
+        (Method::PUT, "/_mirror/projects/p"),
+        (Method::DELETE, "/_mirror/projects/p"),
+        (Method::POST, "/_mirror/projects/p/sync"),
+        (Method::GET, "/mcp"),
+        (Method::POST, "/mcp"),
+    ] {
+        for (base, expected) in [(&off, 404), (&on, 401)] {
+            let resp = client()
+                .request(method.clone(), format!("{base}{path}"))
+                .header("content-type", "application/json")
+                .body("not json")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected, "{method} {path}");
+        }
+    }
 }
 
 #[tokio::test]

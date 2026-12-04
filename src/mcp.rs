@@ -5,7 +5,7 @@
 //! `admin_token` as the admin API; disabled when that is unset.
 
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
@@ -19,24 +19,12 @@ const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 pub fn routes() -> Router<SharedState> {
     Router::new().route(
         "/mcp",
-        post(handle).get(|State(s): State<SharedState>, h: HeaderMap| async move {
-            // No server-initiated stream: GET is not supported (spec allows 405).
-            match admin::authorize(&s, &h) {
-                Err(r) => r,
-                Ok(()) => StatusCode::METHOD_NOT_ALLOWED.into_response(),
-            }
-        }),
+        // No server-initiated stream: GET is not supported (spec allows 405).
+        post(handle).get(|| async { StatusCode::METHOD_NOT_ALLOWED }),
     )
 }
 
-async fn handle(
-    State(state): State<SharedState>,
-    headers: HeaderMap,
-    Json(msg): Json<Value>,
-) -> Response {
-    if let Err(r) = admin::authorize(&state, &headers) {
-        return r;
-    }
+async fn handle(State(state): State<SharedState>, Json(msg): Json<Value>) -> Response {
     let id = msg.get("id").cloned();
     let method = msg["method"].as_str().unwrap_or_default();
     // Notifications (no id) get 202 and no body.

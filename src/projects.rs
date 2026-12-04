@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use crate::localtime::{Date, DateTime};
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -1210,57 +1210,43 @@ async fn tick(state: &SharedState, now: DateTime) {
 
 // ---- HTTP ---------------------------------------------------------------------------------
 
+/// Project routes; `server::apps` puts them behind [`admin::require_token`].
 pub fn routes() -> Router<SharedState> {
-    async fn guarded<F, Fut>(s: SharedState, h: HeaderMap, f: F) -> axum::response::Response
-    where
-        F: FnOnce(SharedState) -> Fut,
-        Fut: std::future::Future<Output = OpResult>,
-    {
-        if let Err(r) = admin::authorize(&s, &h) {
-            return r;
-        }
-        admin::respond(f(s).await)
-    }
+    use admin::respond;
     Router::new()
         .route(
             "/_mirror/projects",
-            get(|State(s): State<SharedState>, h: HeaderMap| async move {
-                guarded(s, h, |s| async move { list(&s).await }).await
-            }),
+            get(|State(s): State<SharedState>| async move { respond(list(&s).await) }),
         )
         .route(
             "/_mirror/projects/{name}",
             get(
-                |State(s): State<SharedState>, h: HeaderMap, Path(name): Path<String>| async move {
-                    guarded(s, h, |s| async move { get_project(&s, &name).await }).await
+                |State(s): State<SharedState>, Path(name): Path<String>| async move {
+                    respond(get_project(&s, &name).await)
                 },
             )
             .put(
                 |State(s): State<SharedState>,
-                 h: HeaderMap,
                  Path(name): Path<String>,
                  Json(mut spec): Json<ProjectSpec>| async move {
-                    guarded(s, h, |s| async move {
-                        if !spec.name.is_empty() && spec.name != name {
-                            return Err(bad("name in body differs from URL".into()));
-                        }
-                        spec.name = name;
-                        put(&s, spec).await
-                    })
-                    .await
+                    if !spec.name.is_empty() && spec.name != name {
+                        return respond(Err(bad("name in body differs from URL".into())));
+                    }
+                    spec.name = name;
+                    respond(put(&s, spec).await)
                 },
             )
             .delete(
-                |State(s): State<SharedState>, h: HeaderMap, Path(name): Path<String>| async move {
-                    guarded(s, h, |s| async move { delete(&s, &name).await }).await
+                |State(s): State<SharedState>, Path(name): Path<String>| async move {
+                    respond(delete(&s, &name).await)
                 },
             ),
         )
         .route(
             "/_mirror/projects/{name}/sync",
             post(
-                |State(s): State<SharedState>, h: HeaderMap, Path(name): Path<String>| async move {
-                    guarded(s, h, |s| async move { sync(&s, &name).await }).await
+                |State(s): State<SharedState>, Path(name): Path<String>| async move {
+                    respond(sync(&s, &name).await)
                 },
             ),
         )
