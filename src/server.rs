@@ -917,7 +917,7 @@ async fn api(state: SharedState, req: Request) -> Response {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let is_json = status.is_success() && ctype.contains("json");
+    let is_json = status.is_success() && is_json_type(&ctype);
     // With XET off, every JSON answer goes through `strip_xet_hashes`, whatever its method or
     // size: `paths-info` (a POST) and unsized listings advertise `xetHash` too. Not `HEAD`:
     // it has no body, and its `Content-Length` must stay the one of the matching `GET`.
@@ -1055,9 +1055,14 @@ async fn cached_api(state: &SharedState, key: &str) -> Response {
 
 /// A stale cached API answer. It may have been cached while XET was on: with it off now, strip
 /// `xetHash` like from a fresh answer.
+/// Media types are case-insensitive (RFC 9110), so `Application/JSON` counts.
+fn is_json_type(ctype: &str) -> bool {
+    ctype.to_ascii_lowercase().contains("json")
+}
+
 fn cached_response(state: &SharedState, ctype: String, body: bytes::Bytes) -> Response {
     let body = match state.xet {
-        None if ctype.contains("json") => match strip_xet_hashes(body) {
+        None if is_json_type(&ctype) => match strip_xet_hashes(body) {
             Some(body) => body,
             None => return unfilterable("a cached API answer"),
         },
