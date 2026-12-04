@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
-Upgrading needs no config change: `project_storage` defaults to `shared`, which keeps today's layout.
+0.3.0 was never tagged, so this is the first release since 0.2.0 and includes the 0.3.0 changes below. Upgrading from 0.2.0 needs no config change: `project_storage` defaults to `shared`, which keeps today's layout, and the cache directory format is unchanged.
 
 ### Added
 - `project_storage` (`HF_MIRROR_PROJECT_STORAGE`): keep each replication project's pinned files in `stores/<project>/`. `directories` works on any filesystem (local, NFS, iSCSI). `datasets` uses a ZFS dataset per project, so ZFS enforces the quota and each sync can be snapshotted. Files are still downloaded and verified in `blobs/`, then moved in at the end of each sync; files a project stops pinning go back to `blobs/`. Projects show their store in `storage`, and `GET /_mirror/usage` reports `project_store_bytes` per repo.
