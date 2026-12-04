@@ -204,9 +204,11 @@ pub async fn disk_usage(state: &SharedState, limit: usize, repo: Option<&str>) -
     let (scan, space) =
         tokio::task::spawn_blocking(move || (scan(&fs_root, mode), filesystem_space(&fs_root)))
             .await
-            .map_err(|e| crate::admin::OpError {
-                status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                message: e.to_string(),
+            .map_err(|e| {
+                crate::admin::OpError::new(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    e.to_string(),
+                )
             })?;
     let pinned = state.projects.pinned().await;
     let (xet_ranges, xet_bytes, xet_partial) = crate::xet::stats(&root).await;
