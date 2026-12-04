@@ -12,7 +12,7 @@ Upgrading needs no config change: `project_storage` defaults to `shared`, which 
 - `GET /_mirror/stats` counters include bytes served by source and in-flight downloads.
 
 ### Fixed
-- With `xet = false`, `xetHash` is now removed from every JSON answer, not only from cached `GET`s: `POST …/paths-info`, listings sent without a `Content-Length`, and stale cached answers served while upstream is down (cached when XET was on) used to pass it through, so XET-aware clients tried XET and failed. A JSON answer over 32 MiB is refused (502) in that mode rather than passed through unfiltered.
+- With `xet = false`, `xetHash` is now removed from every JSON answer, not only from cached `GET`s: `POST …/paths-info`, listings sent without a `Content-Length`, and stale cached answers served while upstream is down (cached when XET was on) used to pass it through, so XET-aware clients tried XET and failed. A JSON answer over 32 MiB, or one that may hold `xetHash` but is not valid JSON, is refused (502) in that mode rather than passed through or cached unfiltered.
 
 ## 0.3.0
 

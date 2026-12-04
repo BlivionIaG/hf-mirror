@@ -921,7 +921,10 @@ async fn api(state: SharedState, req: Request) -> Response {
         return match read_capped(resp, MAX_CACHED_API_BODY).await {
             Ok(body) => {
                 let body = match state.xet {
-                    None => strip_xet_hashes(body),
+                    None => match strip_xet_hashes(body) {
+                        Some(body) => body,
+                        None => return unfilterable(&url),
+                    },
                     Some(_) => body,
                 };
                 // The body may have changed size; let hyper set the length.
@@ -987,8 +990,9 @@ fn read_only() -> Response {
 }
 
 /// With XET off, file listings must not advertise XET hashes: `huggingface_hub` would skip the
-/// `HEAD` and go straight to XET. Removes every `xetHash` key.
-fn strip_xet_hashes(body: bytes::Bytes) -> bytes::Bytes {
+/// `HEAD` and go straight to XET. Removes every `xetHash` key. `None`: it may hold one but is
+/// not valid JSON.
+fn strip_xet_hashes(body: bytes::Bytes) -> Option<bytes::Bytes> {
     fn strip(v: &mut serde_json::Value) -> bool {
         match v {
             serde_json::Value::Object(map) => {
@@ -1006,15 +1010,25 @@ fn strip_xet_hashes(body: bytes::Bytes) -> bytes::Bytes {
     // be spelled with `\u` escapes, so only skip bodies that have neither.)
     let has = |needle: &[u8]| body.windows(needle.len()).any(|w| w == needle);
     if !has(b"\"xetHash\"") && !has(b"\\u") {
-        return body;
+        return Some(body);
     }
-    let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&body) else {
-        return body;
-    };
+    // A body that may hold a hash but can't be parsed can't be cleaned: refuse it rather than
+    // pass (or cache) it unfiltered.
+    let mut v = serde_json::from_slice::<serde_json::Value>(&body).ok()?;
     if !strip(&mut v) {
-        return body;
+        return Some(body);
     }
-    serde_json::to_vec(&v).map(Into::into).unwrap_or(body)
+    serde_json::to_vec(&v).ok().map(Into::into)
+}
+
+/// 502 for a JSON answer that may advertise XET hashes but can't be parsed to remove them.
+fn unfilterable(what: &str) -> Response {
+    warn!("refusing {what}: JSON that may hold xetHash and cannot be parsed");
+    error(
+        StatusCode::BAD_GATEWAY,
+        "UpstreamError",
+        "Upstream answer could not be filtered",
+    )
 }
 
 async fn cached_api(state: &SharedState, key: &str) -> Response {
@@ -1035,7 +1049,10 @@ async fn cached_api(state: &SharedState, key: &str) -> Response {
 /// `xetHash` like from a fresh answer.
 fn cached_response(state: &SharedState, ctype: String, body: bytes::Bytes) -> Response {
     let body = match state.xet {
-        None if ctype.contains("json") => strip_xet_hashes(body),
+        None if ctype.contains("json") => match strip_xet_hashes(body) {
+            Some(body) => body,
+            None => return unfilterable("a cached API answer"),
+        },
         _ => body,
     };
     let mut resp = Response::new(Body::from(body));
@@ -1119,7 +1136,8 @@ mod tests {
 
     #[test]
     fn xet_hashes_are_stripped_from_listings() {
-        let strip = |s: &str| String::from_utf8(strip_xet_hashes(s.to_string().into()).to_vec());
+        let strip =
+            |s: &str| String::from_utf8(strip_xet_hashes(s.to_string().into()).unwrap().to_vec());
         assert_eq!(
             strip(r#"[{"path":"a","xetHash":"x"}]"#).unwrap(),
             r#"[{"path":"a"}]"#
@@ -1133,6 +1151,9 @@ mod tests {
             strip(r#"[ {"path" : "a"} ]"#).unwrap(),
             r#"[ {"path" : "a"} ]"#
         );
+        // Broken JSON that may hold a hash is refused; without one it passes as is.
+        assert!(strip_xet_hashes(r#"[{"xetHash":"x""#.into()).is_none());
+        assert!(strip_xet_hashes(r#"[{"path":"a""#.into()).is_some());
     }
 
     #[test]
