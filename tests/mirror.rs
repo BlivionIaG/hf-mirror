@@ -222,11 +222,17 @@ async fn hub_handler(State(hub): State<Arc<Hub>>, req: Request) -> Response {
             .unwrap();
     }
     // File listings advertising XET hashes: one a POST, one streamed without a length.
+    // Media types are case-insensitive; this one is spelled oddly on purpose.
     if path == "/api/models/org/model/paths-info/main" {
-        return axum::Json(serde_json::json!([
-            { "type": "file", "path": "weights.bin", "xetHash": "ab".repeat(32) },
-        ]))
-        .into_response();
+        return Response::builder()
+            .header("content-type", "Application/JSON; charset=utf-8")
+            .body(Body::from(
+                serde_json::json!([
+                    { "type": "file", "path": "weights.bin", "xetHash": "ab".repeat(32) },
+                ])
+                .to_string(),
+            ))
+            .unwrap();
     }
     if path == "/api/models/org/model/tree/v1" {
         return axum::Json(serde_json::json!([
