@@ -145,6 +145,8 @@ sequenceDiagram
 
 Proxied to upstream, with the request body streamed and no redirect following. A successful JSON `GET` up to 32 MiB is saved to `meta/api/`. When upstream answers 5xx or 429, can't be reached, or `--offline` is set, the saved copy is served with `X-Mirror-Cache: stale`. This is what lets `snapshot_download` work offline: it calls `/api/models/{repo}/revision/{rev}` and `/tree/…` before downloading files.
 
+With `xet = false`, every successful JSON answer (including `paths-info` POSTs and listings sent without a length) is read in full so `xetHash` can be removed before it reaches the client. That buffering uses the same 32 MiB limit: a larger JSON answer gets a 502 instead of being relayed with hashes in it, and so does a JSON body that can't be parsed but might hold a hash. `HEAD` answers are passed through unchanged. With `xet = true`, JSON over 32 MiB streams through uncached.
+
 Every distinct URL (query string included) is its own entry, so `meta/api/` is bounded: entries older than 30 days, then the oldest entries past 1 GiB, are deleted. Each node prunes hourly and after writing 64 MiB of new entries.
 
 Other paths return 404. The mirror doesn't proxy the Hub website.
