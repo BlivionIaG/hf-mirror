@@ -66,6 +66,11 @@ use crate::store::{sibling, Check, Download, FileMeta};
 
 /// Unverified ranges are served to others for this long, then fetched again.
 const UNVERIFIED_TTL: Duration = Duration::from_secs(6 * 3600);
+/// A file found fully verified is not checked again for this long (unless one of its ranges is
+/// downloaded meanwhile). Eviction keeps ranges used within its grace period, which is longer.
+const RECHECK_VERIFIED: Duration = Duration::from_secs(5 * 60);
+const _: () = assert!(RECHECK_VERIFIED.as_secs() <= crate::evict::GRACE.as_secs());
+const MAX_VERIFIED_ENTRIES: usize = 10_000;
 /// Upstream fetch URLs are presigned; don't rely on one older than this.
 const UPSTREAM_URL_TTL: Duration = Duration::from_secs(30 * 60);
 /// How long an upstream reconstruction (with its URLs) is reused before asking again.
@@ -204,6 +209,10 @@ pub struct Xet {
     /// File -> index of the first term found missing last time: checked first, so the passes
     /// triggered while a file is still downloading stop after one lookup.
     first_missing: Mutex<HashMap<String, usize>>,
+    /// Files whose chunks were all found verified, and when. A reconstruction asked for again
+    /// within `RECHECK_VERIFIED` skips the verification pass, which reads every range's
+    /// `.hashes`. A range download for the file forgets it.
+    verified_at: Mutex<HashMap<String, Instant>>,
 }
 
 impl Xet {
@@ -217,6 +226,7 @@ impl Xet {
             recons: Mutex::new(HashMap::new()),
             verifying: Mutex::new(HashMap::new()),
             first_missing: Mutex::new(HashMap::new()),
+            verified_at: Mutex::new(HashMap::new()),
         })
     }
 
@@ -247,6 +257,24 @@ impl Xet {
     }
 
     // ---- paths ------------------------------------------------------------------------------
+
+    fn verified_recently(&self, file: &str) -> bool {
+        let verified = self.verified_at.lock().unwrap();
+        verified
+            .get(file)
+            .is_some_and(|at| at.elapsed() < RECHECK_VERIFIED)
+    }
+
+    fn mark_verified(&self, file: &str) {
+        let mut verified = self.verified_at.lock().unwrap();
+        if verified.len() >= MAX_VERIFIED_ENTRIES {
+            verified.retain(|_, at| at.elapsed() < RECHECK_VERIFIED);
+            if verified.len() >= MAX_VERIFIED_ENTRIES {
+                verified.clear();
+            }
+        }
+        verified.insert(file.to_string(), Instant::now());
+    }
 
     fn xorb_dir(&self, xorb: &str) -> PathBuf {
         self.root.join("xorbs").join(&xorb[..2]).join(xorb)
@@ -1046,8 +1074,10 @@ async fn reconstruction(
         }
     }
     // Maybe everything is already here (e.g. a file sharing all its chunks with others).
-    let (st, f) = (state.clone(), file.to_string());
-    tokio::spawn(async move { verify_file(&st, &f).await });
+    if !xet.verified_recently(file) {
+        let (st, f) = (state.clone(), file.to_string());
+        tokio::spawn(async move { verify_file(&st, &f).await });
+    }
     Ok(recon)
 }
 
@@ -1395,6 +1425,9 @@ async fn download_range(
     .await;
     if stored {
         drop(dl);
+        if let Some(xet) = &state.xet {
+            xet.verified_at.lock().unwrap().remove(&file);
+        }
         verify_file(&state, &file).await;
     } else {
         dl.abandon();
@@ -1479,6 +1512,7 @@ async fn verify_once(state: &SharedState, xet: &Xet, file: &str) {
     }
     xet.first_missing.lock().unwrap().remove(file);
     if used.iter().all(|(_, v)| *v) {
+        xet.mark_verified(file);
         return;
     }
     let expected = hash_from_hex(file).unwrap_or_default();
@@ -1492,6 +1526,7 @@ async fn verify_once(state: &SharedState, xet: &Xet, file: &str) {
                 warn!("cannot mark {} verified: {e}", path.display());
             }
         }
+        xet.mark_verified(file);
         Metrics::inc(&state.metrics.xet_files_verified);
         info!("xet file {file} verified ({chunks} chunks)");
     } else {

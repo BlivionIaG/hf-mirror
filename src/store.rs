@@ -390,43 +390,31 @@ impl Store {
         F: FnOnce(Download) -> Fut,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
-        if let Some(parent) = blob.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(BlobError::Io)?;
-        }
         let part = sibling(&blob, ".part");
         let lock = sibling(&blob, ".lock");
         let mut fetch = Some(fetch);
+        // Only needed to download (lock and part files live next to the object).
+        let mut dir_ready = false;
 
         for _ in 0..20 {
-            // A blob not used for a while may be about to be evicted (possibly by another node,
-            // which on NFS would leave us reading a stale handle): record the hit under the
-            // blob's lock, which eviction takes before deleting. A fresh mtime already keeps
-            // eviction away.
-            let needs_touch = tokio::fs::metadata(&blob)
-                .await
-                .and_then(|m| m.modified())
-                .is_ok_and(|t| {
-                    SystemTime::now().duration_since(t).unwrap_or_default() > TOUCH_INTERVAL
-                });
-            // If evicted meanwhile, the open below fails and we download it again. If the lock
-            // stayed busy (eviction on a slow filesystem), don't open a blob that may be
-            // deleted under us: try again.
-            if needs_touch
-                && !self.hold_path(&blob).await
-                && tokio::fs::try_exists(&blob).await.unwrap_or(false)
-            {
-                continue;
-            }
+            // Cache hit: open first, then look at the open file (one lookup by path, not two).
             if let Ok(file) = tokio::fs::File::open(&blob).await {
                 let m = file.metadata().await.map_err(BlobError::Io)?;
-                let len = m.len();
+                // A blob not used for a while may be about to be evicted (possibly by another
+                // node, which on NFS would leave us reading a stale handle): record the hit
+                // under the blob's lock, which eviction takes before deleting, and check it is
+                // still there. A fresh mtime already keeps eviction away.
+                if is_older_than_touch_interval(&m) && !self.hold_path(&blob).await {
+                    // Evicted meanwhile (then download it again), or the lock stayed busy
+                    // (eviction on a slow filesystem): don't read a file that may be deleted
+                    // under us. Try again.
+                    continue;
+                }
                 return Ok(BlobReader {
                     file,
                     blob,
                     lock,
-                    size: Some(len),
+                    size: Some(m.len()),
                     complete: true,
                     touched: None,
                     progress: None,
@@ -441,6 +429,14 @@ impl Store {
                 }
             };
 
+            if !dir_ready {
+                if let Some(parent) = blob.parent() {
+                    tokio::fs::create_dir_all(parent)
+                        .await
+                        .map_err(BlobError::Io)?;
+                }
+                dir_ready = true;
+            }
             let token = lock_token();
             match try_create_lock(&lock, &token).await {
                 Ok(true) => {
@@ -676,22 +672,16 @@ impl Store {
     /// first, so eviction neither deletes it under the reader nor forgets it was used; `None`
     /// too if that lock stays busy.
     pub async fn open_complete(&self, path: &Path) -> Option<BlobReader> {
-        let old = tokio::fs::metadata(path)
-            .await
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| {
-                SystemTime::now().duration_since(t).unwrap_or_default() > TOUCH_INTERVAL
-            });
-        if old && !self.hold_path(path).await {
+        let file = tokio::fs::File::open(path).await.ok()?;
+        let m = file.metadata().await.ok()?;
+        if is_older_than_touch_interval(&m) && !self.hold_path(path).await {
             return None;
         }
-        let file = tokio::fs::File::open(path).await.ok()?;
-        let len = file.metadata().await.ok()?.len();
         Some(BlobReader {
             file,
             blob: path.to_path_buf(),
             lock: sibling(path, ".lock"),
-            size: Some(len),
+            size: Some(m.len()),
             complete: true,
             touched: None,
             progress: None,
@@ -983,6 +973,12 @@ async fn flush(file: &mut tokio::fs::File, buf: &mut Vec<u8>) -> std::io::Result
     let n = buf.len() as u64;
     buf.clear();
     Ok(n)
+}
+
+/// Whether a cached object was last marked used more than `TOUCH_INTERVAL` ago.
+fn is_older_than_touch_interval(m: &std::fs::Metadata) -> bool {
+    m.modified()
+        .is_ok_and(|t| SystemTime::now().duration_since(t).unwrap_or_default() > TOUCH_INTERVAL)
 }
 
 /// A blob's mtime is its "last used" time for LRU eviction (atime is often disabled, e.g. on

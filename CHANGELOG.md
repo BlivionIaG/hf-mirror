@@ -17,6 +17,10 @@ Upgrading needs no config change: `project_storage` defaults to `shared`, which 
 ### Changed
 - The admin token is checked by one middleware in front of every admin route (`/_mirror/*`, `/mcp`) instead of by each handler, so a new route can't miss it. Requests without the token now get 401 (or 404 with admin off) before their body is parsed: a malformed body no longer gets a 400/422 first.
 
+### Performance
+- A reconstruction request for an XET file found fully verified in the last 5 minutes no longer re-reads every range's `.hashes` to verify it again. Downloading one of its ranges resets that.
+- Cache hits open the blob first and read its size and age from the open file, and only create directories when a download starts: fewer filesystem calls per hit.
+
 ## 0.3.0
 
 Upgrading from 0.2.0 needs no config change. The cache directory format is unchanged.
