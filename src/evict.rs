@@ -139,14 +139,13 @@ pub async fn run(state: &SharedState) -> OpResult {
         .store
         .try_lease(&lock)
         .await
-        .map_err(|e| OpError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: format!("cannot lock eviction: {e}"),
+        .map_err(|e| {
+            OpError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("cannot lock eviction: {e}"),
+            )
         })?
-        .ok_or_else(|| OpError {
-            status: StatusCode::CONFLICT,
-            message: "eviction is running on another node".into(),
-        })?;
+        .ok_or_else(|| OpError::new(StatusCode::CONFLICT, "eviction is running on another node"))?;
 
     let root = state.store.root().to_path_buf();
     let (mut blobs, parts) = tokio::task::spawn_blocking(move || scan(&root))

@@ -256,8 +256,5 @@ async fn run_tool(state: &SharedState, name: &str, args: &Value) -> admin::OpRes
 }
 
 fn bad_request(msg: &str) -> OpError {
-    OpError {
-        status: StatusCode::BAD_REQUEST,
-        message: msg.to_string(),
-    }
+    OpError::new(StatusCode::BAD_REQUEST, msg.to_string())
 }

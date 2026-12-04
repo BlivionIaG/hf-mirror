@@ -19,7 +19,6 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -49,13 +48,13 @@ pub struct OpError {
 }
 
 impl OpError {
-    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: StatusCode, message: impl Into<String>) -> Self {
         Self {
             status,
             message: message.into(),
         }
     }
-    fn bad(message: impl Into<String>) -> Self {
+    pub(crate) fn bad(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, message)
     }
 }
@@ -92,9 +91,54 @@ pub struct Job {
     state: Mutex<JobState>,
 }
 
+/// Status of a prefetch job, of one repo in a project sync, or of a whole sync run. Serialized
+/// in snake_case, which is also what a project's `state.json` stores.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Status {
+    #[default]
+    Pending,
+    Listing,
+    Downloading,
+    /// A sync run in progress.
+    Running,
+    Done,
+    /// Some repos of a sync run are incomplete.
+    Partial,
+    /// The sync window closed before every file was started.
+    Stopped,
+    OverQuota,
+    Failed,
+    /// A sync run whose node went away.
+    Interrupted,
+}
+
+impl Status {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Status::Pending => "pending",
+            Status::Listing => "listing",
+            Status::Downloading => "downloading",
+            Status::Running => "running",
+            Status::Done => "done",
+            Status::Partial => "partial",
+            Status::Stopped => "stopped",
+            Status::OverQuota => "over_quota",
+            Status::Failed => "failed",
+            Status::Interrupted => "interrupted",
+        }
+    }
+}
+
+impl std::fmt::Display for Status {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Clone, Default, Serialize)]
 struct JobState {
-    status: &'static str,
+    status: Status,
     commit: Option<String>,
     files_total: u64,
     bytes_total: u64,
@@ -129,7 +173,10 @@ impl Job {
     }
 
     pub(crate) fn is_running(&self) -> bool {
-        matches!(self.state.lock().unwrap().status, "listing" | "downloading")
+        matches!(
+            self.state.lock().unwrap().status,
+            Status::Listing | Status::Downloading
+        )
     }
 
     fn set(&self, f: impl FnOnce(&mut JobState)) {
@@ -137,12 +184,7 @@ impl Job {
     }
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
+use crate::localtime::unix_now as now;
 
 // ---- operations ---------------------------------------------------------------------------
 
@@ -175,6 +217,11 @@ pub(crate) fn check_repo(state: &SharedState, t: RepoType, repo: &str) -> Result
             format!("{repo} is denied by the mirror's access rules"),
         )
     })
+}
+
+/// Whether `path` passes a job's `include` patterns (none: every file does).
+pub(crate) fn included(patterns: &[Glob], path: &str) -> bool {
+    patterns.is_empty() || patterns.iter().any(|re| re.is_match(path))
 }
 
 /// fnmatch-style patterns, like `allow_patterns` in huggingface_hub (`*` also matches `/`).
@@ -320,7 +367,7 @@ pub async fn repo_status(
 ) -> OpResult {
     check_repo(state, t, repo)?;
     let patterns = compile_include(include)?;
-    let wanted = |p: &str| patterns.is_empty() || patterns.iter().any(|re| re.is_match(p));
+    let wanted = |p: &str| included(&patterns, p);
 
     match upstream_listing(state, t, repo, revision).await {
         Ok((commit, files)) => {
@@ -441,7 +488,7 @@ pub(crate) fn new_job(
         files_already_cached: AtomicU64::new(0),
         bytes_done: AtomicU64::new(0),
         state: Mutex::new(JobState {
-            status: "listing",
+            status: Status::Listing,
             ..Default::default()
         }),
     });
@@ -465,7 +512,7 @@ impl Job {
         self.id
     }
 
-    pub(crate) fn status(&self) -> &'static str {
+    pub(crate) fn status(&self) -> Status {
         self.state.lock().unwrap().status
     }
 
@@ -475,7 +522,7 @@ impl Job {
 
     pub(crate) fn fail(&self, error: String) {
         self.set(|s| {
-            s.status = "failed";
+            s.status = Status::Failed;
             s.error = Some(error);
             s.finished_at = Some(now());
         });
@@ -513,7 +560,7 @@ pub(crate) async fn fetch_files(
     opts: FetchOptions,
 ) -> Vec<FetchedFile> {
     job.set(|s| {
-        s.status = "downloading";
+        s.status = Status::Downloading;
         s.commit = Some(commit.to_string());
         s.files_total = files.len() as u64;
         s.bytes_total = files.iter().map(|(_, size)| size).sum();
@@ -579,12 +626,12 @@ pub(crate) async fn fetch_files(
     job.set(|s| {
         s.status = if failed > 0 {
             s.error = Some(format!("{failed} file(s) failed"));
-            "failed"
+            Status::Failed
         } else if skipped > 0 {
             s.error = Some(format!("{skipped} file(s) not started: sync window closed"));
-            "stopped"
+            Status::Stopped
         } else {
-            "done"
+            Status::Done
         };
         s.finished_at = Some(now());
     });
@@ -603,7 +650,7 @@ async fn run_prefetch(state: SharedState, job: Arc<Job>, patterns: Vec<Glob>) {
         };
     let files: Vec<_> = files
         .into_iter()
-        .filter(|(p, _)| patterns.is_empty() || patterns.iter().any(|re| re.is_match(p)))
+        .filter(|(p, _)| included(&patterns, p))
         .collect();
     let opts = FetchOptions {
         concurrency: state.config.max_concurrent_downloads,
@@ -911,6 +958,28 @@ pub fn routes() -> Router<SharedState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn statuses_keep_their_names() {
+        // Projects' `state.json` (also read by `hf-mirror zfs sync`) stores these names.
+        for st in [
+            Status::Pending,
+            Status::Listing,
+            Status::Downloading,
+            Status::Running,
+            Status::Done,
+            Status::Partial,
+            Status::Stopped,
+            Status::OverQuota,
+            Status::Failed,
+            Status::Interrupted,
+        ] {
+            let json = serde_json::to_value(st).unwrap();
+            assert_eq!(json, st.as_str());
+            assert_eq!(serde_json::from_value::<Status>(json).unwrap(), st);
+        }
+        assert_eq!(Status::OverQuota.as_str(), "over_quota");
+    }
 
     #[test]
     fn pagination_stays_on_upstream() {

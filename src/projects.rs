@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
-use crate::admin::{self, FetchOptions, FetchedFile, OpError, OpResult};
+use crate::admin::{self, FetchOptions, FetchedFile, OpError, OpResult, Status};
 use crate::config::Config;
 use crate::server::SharedState;
 
@@ -300,8 +300,8 @@ struct RunRecord {
     node: String,
     started_at: u64,
     finished_at: Option<u64>,
-    /// running, done, partial (some repos incomplete), failed.
-    status: String,
+    /// Running, Done, Partial (some repos incomplete), Failed (Interrupted when shown).
+    status: Status,
     /// Local time after which no new file is started.
     deadline: Option<String>,
     /// Bytes selected by repos that fit in the quota.
@@ -320,8 +320,8 @@ struct RepoRecord {
     repo_type: String,
     repo: String,
     revision: String,
-    /// pending, listing, downloading, done, failed, stopped (window closed), over_quota.
-    status: String,
+    /// Pending, Listing, Downloading, Done, Failed, Stopped (window closed), OverQuota.
+    status: Status,
     commit: Option<String>,
     files_total: u64,
     bytes_total: u64,
@@ -504,24 +504,15 @@ impl Projects {
 // ---- operations ---------------------------------------------------------------------------
 
 fn not_found(name: &str) -> OpError {
-    OpError {
-        status: StatusCode::NOT_FOUND,
-        message: format!("no project '{name}'"),
-    }
+    OpError::new(StatusCode::NOT_FOUND, format!("no project '{name}'"))
 }
 
 fn conflict(message: String) -> OpError {
-    OpError {
-        status: StatusCode::CONFLICT,
-        message,
-    }
+    OpError::new(StatusCode::CONFLICT, message)
 }
 
 fn bad(message: String) -> OpError {
-    OpError {
-        status: StatusCode::BAD_REQUEST,
-        message,
-    }
+    OpError::bad(message)
 }
 
 async fn view(state: &SharedState, spec: &ProjectSpec, from_config: bool) -> Value {
@@ -532,13 +523,13 @@ async fn view(state: &SharedState, spec: &ProjectSpec, from_config: bool) -> Val
         Some(run) => Some(run.view()),
         None => match sync_state.last_run {
             Some(mut r) => {
-                if r.status == "running"
+                if r.status == Status::Running
                     && !state
                         .store
                         .lease_alive(&p.dir(&spec.name).join("sync.lock"))
                         .await
                 {
-                    r.status = "interrupted".into();
+                    r.status = Status::Interrupted;
                 }
                 serde_json::to_value(r).ok()
             }
@@ -605,10 +596,10 @@ pub async fn put(state: &SharedState, mut spec: ProjectSpec) -> OpResult {
     let json = serde_json::to_vec_pretty(&spec).map_err(|e| bad(e.to_string()))?;
     let path = p.dir(&spec.name).join("project.json");
     if !state.store.write_atomic(&path, &json).await {
-        return Err(OpError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: format!("cannot write {}", path.display()),
-        });
+        return Err(OpError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("cannot write {}", path.display()),
+        ));
     }
     info!("project '{}' saved ({} repos)", spec.name, spec.repos.len());
     Ok(view(state, &spec, false).await)
@@ -644,9 +635,11 @@ pub async fn delete(state: &SharedState, name: &str) -> OpResult {
         Err(e) => Err(e),
     };
     drop(lease);
-    removed.map_err(|e| OpError {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: format!("cannot delete project: {e}"),
+    removed.map_err(|e| {
+        OpError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("cannot delete project: {e}"),
+        )
     })?;
     info!("project '{name}' deleted");
     // Its store's files go back to the shared cache now (unpinned, so evictable).
@@ -683,31 +676,32 @@ async fn start(
     window: Option<(Date, Option<DateTime>)>,
 ) -> OpResult {
     if state.config.offline {
-        return Err(OpError {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            message: "mirror is offline".into(),
-        });
+        return Err(OpError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "mirror is offline",
+        ));
     }
     let p = &state.projects;
     if let Some(run) = p.running.lock().unwrap().get(&spec.name) {
         return Ok(run.view());
     }
     if state.config.max_concurrent_downloads < 2 {
-        return Err(OpError {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            message: "project syncs need max_concurrent_downloads >= 2: they use at most half \
-                      of the download slots, so clients always keep one"
-                .into(),
-        });
+        return Err(OpError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "project syncs need max_concurrent_downloads >= 2: they use at most half \
+                      of the download slots, so clients always keep one",
+        ));
     }
     let dir = p.dir(&spec.name);
     let lease = state
         .store
         .try_lease(&dir.join("sync.lock"))
         .await
-        .map_err(|e| OpError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: format!("cannot lock project: {e}"),
+        .map_err(|e| {
+            OpError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("cannot lock project: {e}"),
+            )
         })?
         .ok_or_else(|| {
             conflict(format!(
@@ -744,7 +738,7 @@ async fn start(
         trigger: trigger.to_string(),
         node: std::env::var("HOSTNAME").unwrap_or_default(),
         started_at: now(),
-        status: "running".into(),
+        status: Status::Running,
         deadline: deadline.map(|d| d.to_string()),
         repos: spec
             .repos
@@ -753,7 +747,7 @@ async fn start(
                 repo_type: r.repo_type.clone(),
                 repo: r.repo.clone(),
                 revision: r.revision.clone(),
-                status: "pending".into(),
+                status: Status::Pending,
                 ..Default::default()
             })
             .collect(),
@@ -796,12 +790,7 @@ async fn write_json<T: Serialize>(state: &SharedState, name: &str, file: &str, v
     state.store.write_atomic(&path, &data).await
 }
 
-fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
+use crate::localtime::unix_now as now;
 
 async fn run_sync(
     state: &SharedState,
@@ -810,12 +799,76 @@ async fn run_sync(
     deadline: Option<DateTime>,
     lease: &crate::store::Lease,
 ) {
-    let set = |i: usize, f: &dyn Fn(&mut RepoRecord)| f(&mut run.record.lock().unwrap().repos[i]);
+    let mut listings = list_repos(state, spec, run).await;
+    apply_quota(spec, run, &mut listings);
+    let results = download_repos(state, spec, run, listings, deadline, lease).await;
+    let pins = new_pins(state, spec, run, results).await;
 
-    // 1. Resolve and list every repo, so the quota is checked before anything is downloaded.
+    // Step 5, commit. Only the node holding the sync lease may change the pins (it could have been lost if
+    // this node stalled and another took over).
+    // The definition may have been replaced (or the project deleted) while this ran: pins
+    // computed from the old repos, include patterns or quota must not be committed then.
+    let current = state.projects.get(&spec.name).await.map(|(s, _)| s);
+    let failure = if !lease.held().await {
+        Some("lost the project's sync lock to another node: pins left unchanged")
+    } else if current.as_ref() != Some(spec) {
+        Some("the project was changed during the sync: pins left unchanged, sync it again")
+    } else if !write_json(state, &spec.name, "pins.json", &pins).await {
+        Some("could not save pins.json: this sync's files are not pinned")
+    } else {
+        None
+    };
+
+    // Step 6: move the pinned files into the project's own store, if it has one.
+    let storage = if failure.is_none() {
+        settle_store(state, spec, &lease.watch()).await
+    } else {
+        None
+    };
+
+    let mut record = run.record.lock().unwrap();
+    record.storage = storage;
+    if let Some(msg) = failure {
+        warn!("project '{}': {msg}", spec.name);
+        record.status = Status::Failed;
+        record.error = Some(msg.into());
+        record.finished_at = Some(now());
+        return;
+    }
+    let all_done = record.repos.iter().all(|r| r.status == Status::Done);
+    let any_done = record.repos.iter().any(|r| r.status == Status::Done);
+    record.status = match (all_done, any_done) {
+        (true, _) => Status::Done,
+        (false, true) => Status::Partial,
+        _ if record.repos.iter().any(|r| r.files_done > 0) => Status::Partial,
+        _ => Status::Failed,
+    };
+    record.finished_at = Some(now());
+    info!("project '{}': sync {}", spec.name, record.status);
+}
+
+/// A repo of a sync that listed fine: what to fetch.
+struct Listing {
+    t: crate::hub::RepoType,
+    commit: String,
+    files: Vec<(String, u64)>,
+    bytes: u64,
+}
+
+/// What syncing a repo fetched: its commit, the files now in the store, and whether that is
+/// every file it lists.
+type Fetched = (String, Vec<FetchedFile>, bool);
+
+fn set_repo(run: &Run, i: usize, f: impl FnOnce(&mut RepoRecord)) {
+    f(&mut run.record.lock().unwrap().repos[i]);
+}
+
+/// Step 1: resolve and list every repo, so the quota is checked before anything is downloaded.
+/// `None` for a repo that failed.
+async fn list_repos(state: &SharedState, spec: &ProjectSpec, run: &Run) -> Vec<Option<Listing>> {
     let mut listings = Vec::new();
     for (i, r) in spec.repos.iter().enumerate() {
-        set(i, &|rec| rec.status = "listing".into());
+        set_repo(run, i, |rec| rec.status = Status::Listing);
         let listing = async {
             let t = admin::parse_type(Some(&r.repo_type))?;
             admin::check_repo(state, t, &r.repo)?;
@@ -823,7 +876,7 @@ async fn run_sync(
             let (commit, files) = admin::upstream_listing(state, t, &r.repo, &r.revision).await?;
             let files: Vec<_> = files
                 .into_iter()
-                .filter(|(p, _)| patterns.is_empty() || patterns.iter().any(|re| re.is_match(p)))
+                .filter(|(p, _)| admin::included(&patterns, p))
                 .collect();
             Ok::<_, OpError>((t, commit, files))
         }
@@ -831,29 +884,39 @@ async fn run_sync(
         match listing {
             Ok((t, commit, files)) => {
                 let bytes = files.iter().map(|(_, s)| s).sum();
-                set(i, &|rec| {
+                set_repo(run, i, |rec| {
                     rec.commit = Some(commit.clone());
                     rec.files_total = files.len() as u64;
                     rec.bytes_total = bytes;
-                    rec.status = "pending".into();
+                    rec.status = Status::Pending;
                 });
-                listings.push(Some((t, commit, files, bytes)));
+                listings.push(Some(Listing {
+                    t,
+                    commit,
+                    files,
+                    bytes,
+                }));
             }
             Err(e) => {
                 warn!("project '{}': {}: {e}", spec.name, r.repo);
-                set(i, &|rec| {
-                    rec.status = "failed".into();
+                set_repo(run, i, |rec| {
+                    rec.status = Status::Failed;
                     rec.error = Some(e.message.clone());
                 });
                 listings.push(None);
             }
         }
     }
+    listings
+}
 
-    // 2. Quota: repos are taken in order while they fit.
+/// Step 2, quota: repos are taken in order while they fit; the others are dropped.
+fn apply_quota(spec: &ProjectSpec, run: &Run, listings: &mut [Option<Listing>]) {
     let mut planned = 0u64;
     for (i, l) in listings.iter_mut().enumerate() {
-        let Some((_, _, _, bytes)) = l else { continue };
+        let Some(Listing { bytes, .. }) = l else {
+            continue;
+        };
         if let Some(quota) = spec.quota {
             if planned + *bytes > quota.0 {
                 let msg = format!(
@@ -865,8 +928,8 @@ async fn run_sync(
                     "project '{}': {} over quota: {msg}",
                     spec.name, spec.repos[i].repo
                 );
-                set(i, &|rec| {
-                    rec.status = "over_quota".into();
+                set_repo(run, i, |rec| {
+                    rec.status = Status::OverQuota;
                     rec.error = Some(msg.clone());
                 });
                 *l = None;
@@ -876,9 +939,19 @@ async fn run_sync(
         planned += *bytes;
     }
     run.record.lock().unwrap().bytes_planned = planned;
+}
 
-    // 3. Download. One limiter for the whole project; all syncs share half the download
-    // slots (`download_slots`), so a throttled sync never starves clients.
+/// Step 3, download. One limiter for the whole project; all syncs share half the download
+/// slots (`download_slots`), so a throttled sync never starves clients. Files fetched so far
+/// are pinned as pending every `PENDING_PIN_FLUSH`, so eviction keeps them meanwhile.
+async fn download_repos(
+    state: &SharedState,
+    spec: &ProjectSpec,
+    run: &Run,
+    listings: Vec<Option<Listing>>,
+    deadline: Option<DateTime>,
+    lease: &crate::store::Lease,
+) -> Vec<Option<Fetched>> {
     let limit = spec.bandwidth_limit.map(|b| Arc::new(RateLimit::new(b.0)));
     let concurrency = (state.config.max_concurrent_downloads / 2).max(1);
     let sink: Arc<Mutex<Vec<FetchedFile>>> = Default::default();
@@ -897,9 +970,12 @@ async fn run_sync(
             }
         })
     };
-    let mut results: Vec<Option<(String, Vec<FetchedFile>, bool)>> = Vec::new();
+    let mut results: Vec<Option<Fetched>> = Vec::new();
     for (i, l) in listings.into_iter().enumerate() {
-        let Some((t, commit, files, _)) = l else {
+        let Some(Listing {
+            t, commit, files, ..
+        }) = l
+        else {
             results.push(None);
             continue;
         };
@@ -916,8 +992,8 @@ async fn run_sync(
             Some(spec.name.clone()),
         );
         run.jobs.lock().unwrap().insert(i, job.clone());
-        set(i, &|rec| {
-            rec.status = "downloading".into();
+        set_repo(run, i, |rec| {
+            rec.status = Status::Downloading;
             rec.job_id = Some(job.id());
         });
         let opts = FetchOptions {
@@ -930,19 +1006,27 @@ async fn run_sync(
         let fetched = admin::fetch_files(state, &job, &commit, files, opts).await;
         let status = job.status();
         let error = job.error();
-        let complete = status == "done";
-        set(i, &|rec| {
-            rec.status = status.to_string();
+        let complete = status == Status::Done;
+        set_repo(run, i, |rec| {
+            rec.status = status;
             rec.files_done = fetched.len() as u64;
             rec.error = error.clone();
         });
         results.push(Some((commit, fetched, complete)));
     }
-
-    // 4. Pins: a complete sync replaces the repo's pins; an incomplete one adds to them, so
-    // nothing pinned before is released until a newer revision is fully in.
     let _ = stop_flusher.send(());
     let _ = flusher.await;
+    results
+}
+
+/// Step 4, the new pins: a complete sync replaces the repo's pins; an incomplete one adds to
+/// them, so nothing pinned before is released until a newer revision is fully in.
+async fn new_pins(
+    state: &SharedState,
+    spec: &ProjectSpec,
+    run: &Run,
+    results: Vec<Option<Fetched>>,
+) -> Pins {
     let mut pins: Pins = state.projects.read_json(&spec.name, "pins.json").await;
     pins.pending.clear();
     let keys: HashSet<String> = spec.repos.iter().map(RepoSpec::key).collect();
@@ -999,7 +1083,7 @@ async fn run_sync(
                 .repos
                 .iter()
                 .zip(&spec.repos)
-                .filter(|(rec, _)| rec.status != "done")
+                .filter(|(rec, _)| rec.status != Status::Done)
                 .map(|(_, r)| r.key())
                 .collect();
             for key in over {
@@ -1009,48 +1093,7 @@ async fn run_sync(
             }
         }
     }
-    // Only the node holding the sync lease may change the pins (it could have been lost if
-    // this node stalled and another took over).
-    // The definition may have been replaced (or the project deleted) while this ran: pins
-    // computed from the old repos, include patterns or quota must not be committed then.
-    let current = state.projects.get(&spec.name).await.map(|(s, _)| s);
-    let failure = if !lease.held().await {
-        Some("lost the project's sync lock to another node: pins left unchanged")
-    } else if current.as_ref() != Some(spec) {
-        Some("the project was changed during the sync: pins left unchanged, sync it again")
-    } else if !write_json(state, &spec.name, "pins.json", &pins).await {
-        Some("could not save pins.json: this sync's files are not pinned")
-    } else {
-        None
-    };
-
-    // 5. Move the pinned files into the project's own store, if it has one.
-    let storage = if failure.is_none() {
-        settle_store(state, spec, &lease.watch()).await
-    } else {
-        None
-    };
-
-    let mut record = run.record.lock().unwrap();
-    record.storage = storage;
-    if let Some(msg) = failure {
-        warn!("project '{}': {msg}", spec.name);
-        record.status = "failed".into();
-        record.error = Some(msg.into());
-        record.finished_at = Some(now());
-        return;
-    }
-    let all_done = record.repos.iter().all(|r| r.status == "done");
-    let any_done = record.repos.iter().any(|r| r.status == "done");
-    record.status = match (all_done, any_done) {
-        (true, _) => "done",
-        (false, true) => "partial",
-        _ if record.repos.iter().any(|r| r.files_done > 0) => "partial",
-        _ => "failed",
-    }
-    .into();
-    record.finished_at = Some(now());
-    info!("project '{}': sync {}", spec.name, record.status);
+    pins
 }
 
 /// Add the files fetched since the last flush to `pins.json`'s pending list. Only while this
