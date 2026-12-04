@@ -2092,6 +2092,26 @@ async fn xet_hashes_are_stripped_from_every_listing_when_xet_is_off() {
         assert!(!body.contains("xetHash"), "{body}");
     }
 
+    // HEAD keeps upstream's length (that of the GET), not that of its empty body.
+    let get = client()
+        .get(format!("{base}/api/models/org/model"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let head = client()
+        .head(format!("{base}/api/models/org/model"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), 200);
+    assert_eq!(
+        head.headers()["content-length"].to_str().unwrap(),
+        get.len().to_string()
+    );
+
     // With XET on, listings keep their hashes (the mirror serves XET itself).
     let dir = tempfile::tempdir().unwrap();
     let base = mirror(&hub, dir.path(), |c| c.xet = true).await;

@@ -843,6 +843,7 @@ async fn api(state: SharedState, req: Request) -> Response {
         .map(|p| p.as_str().to_string())
         .unwrap_or(path);
     let cacheable = req.method() == Method::GET;
+    let is_head = req.method() == Method::HEAD;
     // Cached API responses are partitioned by caller identity: auth-dependent answers
     // (whoami, private/gated repo info) must never be replayed to a different caller.
     let identity = state
@@ -910,8 +911,9 @@ async fn api(state: SharedState, req: Request) -> Response {
         .to_string();
     let is_json = status.is_success() && ctype.contains("json");
     // With XET off, every JSON answer goes through `strip_xet_hashes`, whatever its method or
-    // size: `paths-info` (a POST) and unsized listings advertise `xetHash` too.
-    let must_strip = is_json && state.xet.is_none();
+    // size: `paths-info` (a POST) and unsized listings advertise `xetHash` too. Not `HEAD`:
+    // it has no body, and its `Content-Length` must stay the one of the matching `GET`.
+    let must_strip = is_json && state.xet.is_none() && !is_head;
     let small = resp
         .content_length()
         .is_some_and(|n| n as usize <= MAX_CACHED_API_BODY);
