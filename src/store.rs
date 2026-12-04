@@ -578,27 +578,33 @@ impl Store {
     /// (number of complete blobs, their total size, downloads in progress), project stores
     /// included (a blob copied into two stores counts twice: it takes the space twice).
     pub async fn blob_stats(&self) -> (u64, u64, u64) {
+        let s = self.blob_stats_split().await;
+        (s.shared.0 + s.stores.0, s.shared.1 + s.stores.1, s.partial)
+    }
+
+    /// Like `blob_stats`, with the shared `blobs/` (what eviction and `max_cache_size` cover)
+    /// apart from project stores.
+    pub async fn blob_stats_split(&self) -> BlobStats {
         let root = self.root.clone();
         let mode = self.project_storage;
         tokio::task::spawn_blocking(move || {
-            let (mut count, mut bytes, mut partial) = (0, 0, 0);
-            let dirs = std::iter::once(root.join("blobs")).chain(
-                crate::stores::readable_store_dirs(&root, mode)
-                    .into_iter()
-                    .map(|(_, d)| d.join("blobs")),
-            );
-            for dir in dirs {
-                for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let mut stats = BlobStats::default();
+            let count = |dir: &Path, into: &mut (u64, u64), partial: &mut u64| {
+                for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                     let name = entry.file_name().to_string_lossy().to_string();
                     if name.ends_with(".part") {
-                        partial += 1;
+                        *partial += 1;
                     } else if !name.contains('.') {
-                        count += 1;
-                        bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                        into.0 += 1;
+                        into.1 += entry.metadata().map(|m| m.len()).unwrap_or(0);
                     }
                 }
+            };
+            count(&root.join("blobs"), &mut stats.shared, &mut stats.partial);
+            for (_, d) in crate::stores::readable_store_dirs(&root, mode) {
+                count(&d.join("blobs"), &mut stats.stores, &mut stats.partial);
             }
-            (count, bytes, partial)
+            stats
         })
         .await
         .unwrap_or_default()
@@ -1604,6 +1610,14 @@ async fn hash_file(path: &Path, etag: &str, size: Option<u64>) -> std::io::Resul
     };
     h.update_from_file(path, len).await?;
     Ok(Some(h.finish()))
+}
+
+/// Complete blobs as (count, bytes), and downloads in progress; see `Store::blob_stats_split`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BlobStats {
+    pub shared: (u64, u64),
+    pub stores: (u64, u64),
+    pub partial: u64,
 }
 
 #[cfg(test)]

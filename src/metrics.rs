@@ -177,6 +177,10 @@ pub struct Metrics {
     cache_blob_bytes: AtomicU64,
     cache_xet_ranges: AtomicU64,
     cache_xet_bytes: AtomicU64,
+    cache_store_blobs: AtomicU64,
+    cache_store_bytes: AtomicU64,
+    /// Bumped by `invalidate_cache_size`: a scan only publishes if it didn't change meanwhile.
+    cache_size_gen: std::sync::Mutex<u64>,
     /// Milliseconds after `started` of the last cache-size update, plus one (0: never).
     cache_size_at: AtomicU64,
     cache_size_refreshing: AtomicBool,
@@ -212,6 +216,9 @@ impl Default for Metrics {
             cache_blob_bytes: z(),
             cache_xet_ranges: z(),
             cache_xet_bytes: z(),
+            cache_store_blobs: z(),
+            cache_store_bytes: z(),
+            cache_size_gen: std::sync::Mutex::new(0),
             cache_size_at: z(),
             cache_size_refreshing: AtomicBool::new(false),
             started: Instant::now(),
@@ -289,8 +296,18 @@ impl Metrics {
         self.served_counter(source).load(Ordering::Relaxed)
     }
 
-    /// Record cache sizes (from a refresh scan).
+    /// Record cache sizes (from a refresh scan). `blobs`/`blob_bytes` are the shared cache only.
     pub fn set_cache_size(&self, blobs: u64, blob_bytes: u64, xet_ranges: u64, xet_bytes: u64) {
+        self.set_store_size(0, 0);
+        self.publish_cache_size(blobs, blob_bytes, xet_ranges, xet_bytes);
+    }
+
+    fn set_store_size(&self, blobs: u64, bytes: u64) {
+        self.cache_store_blobs.store(blobs, Ordering::Relaxed);
+        self.cache_store_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    fn publish_cache_size(&self, blobs: u64, blob_bytes: u64, xet_ranges: u64, xet_bytes: u64) {
         self.cache_blobs.store(blobs, Ordering::Relaxed);
         self.cache_blob_bytes.store(blob_bytes, Ordering::Relaxed);
         self.cache_xet_ranges.store(xet_ranges, Ordering::Relaxed);
@@ -301,7 +318,14 @@ impl Metrics {
 
     /// Make the next scrape recompute the cache-size gauges (e.g. after an eviction pass).
     pub fn invalidate_cache_size(&self) {
-        self.cache_size_at.store(0, Ordering::Relaxed);
+        // Under the lock, so a scan that already passed its generation check can't publish
+        // a fresh timestamp after this (see `refresh_cache_size`).
+        let mut gen = self
+            .cache_size_gen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *gen += 1;
+        self.cache_size_at.store(0, Ordering::Release);
     }
 
     fn cache_size_is_stale(&self) -> bool {
@@ -444,12 +468,12 @@ impl Metrics {
             ),
             (
                 "hfmirror_cache_blobs",
-                "Complete files in the blob cache (refreshed at most every minute)",
+                "Complete files in the shared blob cache, the part max_cache_size covers (refreshed at most every minute)",
                 load(&self.cache_blobs),
             ),
             (
                 "hfmirror_cache_blob_bytes",
-                "Bytes of complete files in the blob cache (refreshed at most every minute)",
+                "Bytes of complete files in the shared blob cache, the part max_cache_size covers (refreshed at most every minute)",
                 load(&self.cache_blob_bytes),
             ),
             (
@@ -461,6 +485,16 @@ impl Metrics {
                 "hfmirror_cache_xet_bytes",
                 "Bytes of cached XET xorb ranges and their indexes (refreshed at most every minute)",
                 load(&self.cache_xet_bytes),
+            ),
+            (
+                "hfmirror_project_store_blobs",
+                "Files in replication project stores, outside eviction (refreshed at most every minute)",
+                load(&self.cache_store_blobs),
+            ),
+            (
+                "hfmirror_project_store_bytes",
+                "Bytes of files in replication project stores, outside eviction (refreshed at most every minute)",
+                load(&self.cache_store_bytes),
             ),
         ];
         if let Some(max) = max_cache_size {
@@ -505,11 +539,20 @@ pub async fn refresh_cache_size(state: &SharedState) {
     }
     let state = state.clone();
     let task = tokio::spawn(async move {
-        let (blobs, blob_bytes, _) = state.store.blob_stats().await;
+        let m = &state.metrics;
+        let gen = *m.cache_size_gen.lock().unwrap_or_else(|e| e.into_inner());
+        let b = state.store.blob_stats_split().await;
         let (ranges, xet_bytes, _) = crate::xet::stats(state.store.root()).await;
-        state
-            .metrics
-            .set_cache_size(blobs, blob_bytes, ranges, xet_bytes);
+        // An eviction pass during the scan made it out of date: stay stale, rescan next time.
+        // Check and publish under the lock invalidation takes. Only scrapes and eviction
+        // passes take it, never requests.
+        {
+            let current = m.cache_size_gen.lock().unwrap_or_else(|e| e.into_inner());
+            if *current == gen {
+                m.set_store_size(b.stores.0, b.stores.1);
+                m.publish_cache_size(b.shared.0, b.shared.1, ranges, xet_bytes);
+            }
+        }
         state
             .metrics
             .cache_size_refreshing
@@ -627,5 +670,6 @@ mod tests {
         assert!(!m.cache_size_is_stale());
         m.invalidate_cache_size();
         assert!(m.cache_size_is_stale());
+        assert_eq!(*m.cache_size_gen.lock().unwrap(), 1);
     }
 }
