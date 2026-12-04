@@ -865,7 +865,14 @@ async fn api(state: SharedState, req: Request) -> Response {
 
     let url = format!("{}{}", state.config.upstream, path_and_query);
     let (parts, body) = req.into_parts();
-    let mut upstream = state.api_client.request(parts.method.clone(), &url);
+    // With XET off, a `HEAD` is sent upstream as a `GET`: the body is needed to learn the
+    // length of the answer once `xetHash` is stripped from it.
+    let head_as_get = is_head && state.xet.is_none();
+    let method = match head_as_get {
+        true => Method::GET,
+        false => parts.method.clone(),
+    };
+    let mut upstream = state.api_client.request(method, &url);
     for (k, v) in &parts.headers {
         if is_forwarded_request_header(k) {
             upstream = upstream.header(k, v);
@@ -911,9 +918,9 @@ async fn api(state: SharedState, req: Request) -> Response {
         .to_string();
     let is_json = status.is_success() && is_json_type(&ctype);
     // With XET off, every JSON answer goes through `strip_xet_hashes`, whatever its method or
-    // size: `paths-info` (a POST) and unsized listings advertise `xetHash` too. Not `HEAD`:
-    // it has no body, and its `Content-Length` must stay the one of the matching `GET`.
-    let must_strip = is_json && state.xet.is_none() && !is_head;
+    // size: `paths-info` (a POST) and unsized listings advertise `xetHash` too. A `HEAD`
+    // gets the length of the filtered `GET`, and no body.
+    let must_strip = is_json && state.xet.is_none();
     let small = resp
         .content_length()
         .is_some_and(|n| n as usize <= MAX_CACHED_API_BODY);
@@ -927,9 +934,16 @@ async fn api(state: SharedState, req: Request) -> Response {
                     },
                     Some(_) => body,
                 };
-                // The body may have changed size; let hyper set the length.
+                // The body may have changed size; let hyper set the length, except on a
+                // `HEAD`, where an empty body would read as a length of 0.
                 if let Some(h) = builder.headers_mut() {
                     h.remove(header::CONTENT_LENGTH);
+                    if is_head {
+                        h.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+                    }
+                }
+                if is_head {
+                    return builder.body(Body::empty()).unwrap_or_else(internal);
                 }
                 if cacheable {
                     state.store.write_api(&cache_key, &ctype, &body).await;
@@ -949,6 +963,9 @@ async fn api(state: SharedState, req: Request) -> Response {
                 error(StatusCode::BAD_GATEWAY, "UpstreamError", &e.to_string())
             }
         };
+    }
+    if head_as_get {
+        return builder.body(Body::empty()).unwrap_or_else(internal);
     }
     let metrics_state = state.clone();
     let stream = resp.bytes_stream().inspect(move |chunk| {
