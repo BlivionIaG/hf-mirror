@@ -7,6 +7,8 @@ pub enum RepoType {
     Model,
     Dataset,
     Space,
+    /// Compiled kernels for the `kernels` library (`get_kernel("org/name")`).
+    Kernel,
 }
 
 impl RepoType {
@@ -16,15 +18,17 @@ impl RepoType {
             RepoType::Model => "",
             RepoType::Dataset => "datasets/",
             RepoType::Space => "spaces/",
+            RepoType::Kernel => "kernels/",
         }
     }
 
-    /// Plural name, used in `/api/{models,datasets,spaces}/` and on-disk layout.
+    /// Plural name, used in `/api/{models,datasets,spaces,kernels}/` and on-disk layout.
     pub fn plural(self) -> &'static str {
         match self {
             RepoType::Model => "models",
             RepoType::Dataset => "datasets",
             RepoType::Space => "spaces",
+            RepoType::Kernel => "kernels",
         }
     }
 }
@@ -75,7 +79,7 @@ pub fn parse_resolve(path: &str) -> Option<ResolvePath> {
     let path = path.trim_start_matches('/');
     // `Datasets/x/resolve/...` would be a model repo here but might be a dataset upstream.
     let first = path.split('/').next().unwrap_or_default();
-    if is_type_prefix(first) && first != "datasets" && first != "spaces" {
+    if is_type_prefix(first) && !["datasets", "spaces", "kernels"].contains(&first) {
         return None;
     }
     let (repo_type, rest) = split_repo_type(path);
@@ -127,7 +131,7 @@ pub fn parse_resolve(path: &str) -> Option<ResolvePath> {
 pub enum ApiTarget {
     /// Not tied to one repo (`/api/models?search=`, `/api/whoami-v2`, ...).
     Global,
-    /// `/api/{models,datasets,spaces}/{org}/{name}[/...]`. Usually one repo id; two when the
+    /// `/api/{models,datasets,spaces,kernels}/{org}/{name}[/...]`. Usually one repo id; two when the
     /// path can be read both ways (`gpt2/tree/main`: legacy `gpt2`, or `gpt2/tree`).
     Repo(RepoType, Vec<String>),
     /// Looks repo-scoped but the repo id is malformed (encoded slashes, `..`, ...). Rejected,
@@ -189,6 +193,7 @@ pub fn api_target(path: &str) -> ApiTarget {
         "models" => RepoType::Model,
         "datasets" => RepoType::Dataset,
         "spaces" => RepoType::Space,
+        "kernels" => RepoType::Kernel,
         other => {
             let decoded = decode(other).unwrap_or_default();
             if is_type_prefix(&decoded) || decoded.contains('/') {
@@ -201,7 +206,12 @@ pub fn api_target(path: &str) -> ApiTarget {
     let valid = |ids: &[&str]| ids.iter().all(|s| is_valid_repo_segment(s));
     let repos = match segs.as_slice() {
         [] | [""] => return ApiTarget::Global,
-        [one] | [one, ""] => vec![one.to_string()],
+        [one] | [one, ""] => {
+            if !valid(&[one]) {
+                return ApiTarget::Invalid;
+            }
+            vec![one.to_string()]
+        }
         // A legacy single-name repo followed by an action looks like `gpt2/revision/main`,
         // but `org/tree` is also a valid repo name: check both readings.
         [a, action, ..] if REPO_ACTIONS.iter().any(|x| x.eq_ignore_ascii_case(action)) => {
@@ -257,7 +267,7 @@ pub fn parse_xet_token_path(path: &str) -> Option<(RepoType, String, String, boo
 }
 
 fn is_type_prefix(s: &str) -> bool {
-    ["models", "datasets", "spaces"]
+    ["models", "datasets", "spaces", "kernels"]
         .iter()
         .any(|t| t.eq_ignore_ascii_case(s))
 }
@@ -278,6 +288,8 @@ fn split_repo_type(path: &str) -> (RepoType, &str) {
         (RepoType::Dataset, rest)
     } else if let Some(rest) = path.strip_prefix("spaces/") {
         (RepoType::Space, rest)
+    } else if let Some(rest) = path.strip_prefix("kernels/") {
+        (RepoType::Kernel, rest)
     } else {
         (RepoType::Model, path)
     }
@@ -361,6 +373,16 @@ mod tests {
         assert_eq!(p.repo_type, RepoType::Space);
         let p = parse_resolve("/gpt2/resolve/main/config.json").unwrap();
         assert_eq!(p.repo, "gpt2");
+        let p = parse_resolve("/kernels/org/name/resolve/v1/build/torch-cpu/_ops.so").unwrap();
+        assert_eq!(p.repo_type, RepoType::Kernel);
+        assert_eq!(
+            (p.repo.as_str(), p.file.as_str()),
+            ("org/name", "build/torch-cpu/_ops.so")
+        );
+        assert_eq!(
+            p.upstream_url("https://hf.co", "v1"),
+            "https://hf.co/kernels/org/name/resolve/v1/build/torch-cpu/_ops.so"
+        );
     }
 
     #[test]
@@ -410,6 +432,11 @@ mod tests {
             api_target("/api/models/gpt2"),
             Repo(RepoType::Model, vec!["gpt2".into()])
         );
+        assert_eq!(
+            api_target("/api/kernels/org/name/tree/main/build"),
+            Repo(RepoType::Kernel, vec!["org/name".into()])
+        );
+        assert_eq!(api_target("/api/kernels"), Global);
         assert_eq!(api_target("/api/models"), Global);
         assert_eq!(api_target("/api/models/"), Global);
         assert_eq!(api_target("/api/whoami-v2"), Global);
@@ -430,6 +457,14 @@ mod tests {
         );
         assert_eq!(api_target("/api/whoami-v2/../models/evil/model"), Invalid);
         assert_eq!(api_target("/api/models/ok/repo/a%5Cb"), Invalid);
+        // A lone repo id is validated too: upstream may decode `%65vil` or `org%2Fname`.
+        for bad in [
+            "/api/models/%65vil",
+            "/api/kernels/org%2Fname",
+            "/api/datasets/org%2Fname/",
+        ] {
+            assert_eq!(api_target(bad), Invalid, "{bad}");
+        }
     }
 
     #[test]
@@ -440,6 +475,7 @@ mod tests {
             "/api//models/evil/model",
             "/api/MODELS/evil/model",
             "/api/Datasets/evil/data",
+            "/api/Kernels/evil/kern",
             "/api/models%2Fevil%2Fmodel",
             "/api/%6Dodels/evil/model",
             "/api/models/evil//model",
@@ -468,6 +504,7 @@ mod tests {
         assert!(parse_resolve("/evil/resolve/resolve/main/f").is_none());
         assert!(parse_resolve("/Datasets/name/resolve/main/f").is_none());
         assert!(parse_resolve("/SPACES/name/resolve/main/f").is_none());
+        assert!(parse_resolve("/Kernels/name/resolve/main/f").is_none());
         assert!(parse_resolve("/org/resolve-x/resolve/main/f").is_some());
     }
 

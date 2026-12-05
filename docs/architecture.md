@@ -169,9 +169,9 @@ flowchart LR
     W -- no --> OK["metadata / cache / upstream"]
 ```
 
-- **Inputs:** the repo type plus `org/name`, from `parse_resolve` (file routes) or `api_target` (`/api/{models,datasets,spaces}/{org}/{name}/…`). Both validate every segment against the Hub's repo-id rules before any decision, so `%2F`, `..`, `--` and empty segments are rejected instead of being interpreted. The type segment must be spelled exactly (`/api/MODELS/…`, `/api//models/…`, `/api/models%2F…` are refused), since a server or proxy upstream could normalize them back to a repo path.
+- **Inputs:** the repo type plus `org/name`, from `parse_resolve` (file routes) or `api_target` (`/api/{models,datasets,spaces,kernels}/{org}/{name}/…`). Both validate every segment against the Hub's repo-id rules before any decision, so `%2F`, `..`, `--` and empty segments are rejected instead of being interpreted. The type segment must be spelled exactly (`/api/MODELS/…`, `/api//models/…`, `/api/models%2F…` are refused), since a server or proxy upstream could normalize them back to a repo path.
 - **Ambiguous paths:** `/api/models/x/tree/main` is either the legacy repo `x` or the repo `x/tree`; both readings must pass. `/x/resolve/resolve/…` is refused outright.
-- **Matching:** anchored, case-insensitive globs, with an optional `models/`, `datasets/` or `spaces/` prefix. Deny rules first, then allow rules.
+- **Matching:** anchored, case-insensitive globs, with an optional `models/`, `datasets/`, `spaces/` or `kernels/` prefix. Deny rules first, then allow rules.
 - **Fail-closed routing:** only `resolve` and `/api/*` are proxied. Website paths (`/org/name`, `/blob/`, `/tree/`, `/raw/`) aren't, so there's no unchecked route to a repo.
 - **Before the cache:** the check runs before any lookup in memory or on disk, so changing the rules takes effect immediately for already-cached repos (after a restart, since config is read at startup).
 - **Read-only:** `/api` only accepts `GET`/`HEAD`, plus `POST …/paths-info/…`, which is a read. A home client can never use the mirror (and its token) to push, delete or create repos.
