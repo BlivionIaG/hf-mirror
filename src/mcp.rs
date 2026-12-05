@@ -69,7 +69,7 @@ fn initialize(params: &Value) -> Value {
 fn repo_props() -> Value {
     json!({
         "repo": { "type": "string", "description": "Repo id, e.g. Qwen/Qwen3-0.6B" },
-        "repo_type": { "type": "string", "enum": ["model", "dataset", "space"], "default": "model" },
+        "repo_type": { "type": "string", "enum": ["model", "dataset", "space", "kernel"], "default": "model" },
         "revision": { "type": "string", "default": "main", "description": "Branch, tag or commit" },
         "include": {
             "type": "array", "items": { "type": "string" },
@@ -161,7 +161,7 @@ fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
-                    "repo_type": { "type": "string", "enum": ["model", "dataset", "space"], "default": "model" },
+                    "repo_type": { "type": "string", "enum": ["model", "dataset", "space", "kernel"], "default": "model" },
                     "limit": { "type": "integer", "default": 10, "maximum": 50 }
                 },
                 "required": ["query"]

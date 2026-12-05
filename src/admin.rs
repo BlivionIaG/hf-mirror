@@ -193,8 +193,9 @@ pub fn parse_type(t: Option<&str>) -> Result<RepoType, OpError> {
         "model" | "models" => Ok(RepoType::Model),
         "dataset" | "datasets" => Ok(RepoType::Dataset),
         "space" | "spaces" => Ok(RepoType::Space),
+        "kernel" | "kernels" => Ok(RepoType::Kernel),
         other => Err(OpError::bad(format!(
-            "unknown repo type '{other}' (model, dataset, space)"
+            "unknown repo type '{other}' (model, dataset, space, kernel)"
         ))),
     }
 }
@@ -204,6 +205,7 @@ pub(crate) fn type_name(t: RepoType) -> &'static str {
         RepoType::Model => "model",
         RepoType::Dataset => "dataset",
         RepoType::Space => "space",
+        RepoType::Kernel => "kernel",
     }
 }
 

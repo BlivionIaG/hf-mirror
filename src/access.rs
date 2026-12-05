@@ -3,8 +3,8 @@
 //! Patterns are globs (`*` = any characters, everything else literal), anchored, and
 //! case-insensitive (the Hub treats `Meta-Llama/x` and `meta-llama/x` as the same repo, so a
 //! case-sensitive deny rule would be trivially bypassed). A pattern can optionally be prefixed
-//! with a repo type: `models/`, `datasets/` or `spaces/`. Without a prefix it applies to all
-//! three types.
+//! with a repo type: `models/`, `datasets/`, `spaces/` or `kernels/`. Without a prefix it
+//! applies to all types.
 //!
 //! ```toml
 //! [access]
@@ -86,6 +86,7 @@ fn compile(patterns: &[String]) -> anyhow::Result<Vec<Rule>> {
                 Some(("models", rest)) => (Some(RepoType::Model), rest),
                 Some(("datasets", rest)) => (Some(RepoType::Dataset), rest),
                 Some(("spaces", rest)) => (Some(RepoType::Space), rest),
+                Some(("kernels", rest)) => (Some(RepoType::Kernel), rest),
                 _ => (None, trimmed),
             };
             Ok(Rule {
@@ -153,6 +154,11 @@ mod tests {
         assert!(a.is_allowed(Dataset, "HuggingFaceFW/fineweb"));
         assert!(!a.is_allowed(Model, "HuggingFaceFW/fineweb"));
         assert!(!a.is_allowed(Space, "Qwen/demo"));
+
+        let a = acl(&["kernels/kernels-community/*"], &[]);
+        assert!(a.is_allowed(Kernel, "kernels-community/activation"));
+        assert!(!a.is_allowed(Model, "kernels-community/activation"));
+        assert!(!a.is_allowed(Kernel, "evil/activation"));
     }
 
     #[test]

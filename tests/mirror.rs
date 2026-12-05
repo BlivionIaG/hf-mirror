@@ -18,6 +18,9 @@ const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const CONFIG_JSON: &[u8] = b"{\"model_type\": \"test\"}\n";
 const COMMIT2: &str = "1123456789abcdef0123456789abcdef01234567";
 const SECRET: &[u8] = b"alice's private weights";
+/// A file of the kernel repo `kernels/org/kern` (build variant directory, like the Hub's).
+const KERNEL_FILE: &str = "build/torch29-cxx11-cu128-x86_64-linux/_ops.so";
+const KERNEL_SO: &[u8] = b"\x7fELF fake compiled kernel";
 
 #[derive(Default)]
 struct Hub {
@@ -193,6 +196,44 @@ async fn hub_handler(State(hub): State<Arc<Hub>>, req: Request) -> Response {
             .header("content-type", "application/json")
             .body(Body::from(format!("{{\"auth\":\"{auth}\"}}")))
             .unwrap();
+    }
+    // A kernel repo (`repo_type="kernel"`): `/kernels/` file routes, `/api/kernels/` API.
+    if path == format!("/kernels/org/kern/resolve/v1/{KERNEL_FILE}")
+        || path == format!("/kernels/org/kern/resolve/{COMMIT}/{KERNEL_FILE}")
+    {
+        let body = if req.method() == Method::HEAD {
+            Body::empty()
+        } else {
+            Body::from(KERNEL_SO)
+        };
+        return Response::builder()
+            .header("x-repo-commit", COMMIT)
+            .header("etag", format!("\"{}\"", git_sha1(KERNEL_SO)))
+            .header("content-length", KERNEL_SO.len())
+            .body(body)
+            .unwrap();
+    }
+    if path == "/api/kernels/org/kern/refs" {
+        return axum::Json(serde_json::json!({
+            "branches": [{ "name": "v1", "ref": "refs/heads/v1", "targetCommit": COMMIT }],
+            "tags": [], "converts": [],
+        }))
+        .into_response();
+    }
+    if path == "/api/kernels/org/kern/revision/v1" {
+        return axum::Json(serde_json::json!({ "id": "org/kern", "sha": COMMIT })).into_response();
+    }
+    if path == format!("/api/kernels/org/kern/tree/{COMMIT}") {
+        return axum::Json(serde_json::json!([
+            { "type": "directory", "path": "build" },
+            { "type": "file", "path": KERNEL_FILE, "size": KERNEL_SO.len() },
+            { "type": "file", "path": "build/torch29-metal-aarch64-darwin/_ops.so", "size": 5 },
+        ]))
+        .into_response();
+    }
+    if path == "/api/organizations/org/overview" {
+        return axum::Json(serde_json::json!({ "name": "org", "trustedKernelPublisher": true }))
+            .into_response();
     }
     if path == "/api/models/org/model/revision/main" {
         return axum::Json(serde_json::json!({ "id": "org/model", "sha": COMMIT })).into_response();
@@ -726,6 +767,98 @@ async fn access_rules_cannot_be_bypassed() {
     // Website / unknown paths are never proxied.
     assert_eq!(status("/org/secret-model/blob/main/x").await, 404);
     assert_eq!(status("/org/secret-model").await, 404);
+}
+
+#[tokio::test]
+async fn kernel_repos_are_mirrored_and_access_checked() {
+    let hub = fake_hub(1000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |c| {
+        c.admin_token = Some(ADMIN.into());
+        c.access.deny = vec!["kernels/evil/*".into(), "kernels/org/secret*".into()];
+    })
+    .await;
+    let get = |path: String| {
+        let url = format!("{base}{path}");
+        async move { client().get(url).send().await.unwrap() }
+    };
+
+    // What `kernels` does for `get_kernel("org/kern", version=1)`: list the version
+    // branches, look the commit up, list the build variants, then fetch one variant's files.
+    let refs: serde_json::Value = get("/api/kernels/org/kern/refs".into())
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(refs["branches"][0]["name"], "v1");
+    let info = get("/api/kernels/org/kern/revision/v1".into()).await;
+    assert_eq!(info.status(), 200);
+    let tree = get(format!("/api/kernels/org/kern/tree/{COMMIT}")).await;
+    assert_eq!(tree.status(), 200);
+    let overview = get("/api/organizations/org/overview".into()).await;
+    assert_eq!(overview.status(), 200);
+
+    let resp = client()
+        .head(format!("{base}/kernels/org/kern/resolve/v1/{KERNEL_FILE}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-repo-commit"], COMMIT);
+    let resp = get(format!("/kernels/org/kern/resolve/{COMMIT}/{KERNEL_FILE}")).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), KERNEL_SO);
+    let sha = git_sha1(KERNEL_SO);
+    assert!(dir.path().join("blobs").join(&sha).is_file());
+
+    // Typed rules apply to kernels, on file routes and the API alike; a `kernels/` rule does
+    // not touch a model repo with the same name.
+    for p in [
+        "/kernels/evil/kern/resolve/v1/build/x/_ops.so",
+        "/api/kernels/evil/kern/refs",
+        "/api/kernels/evil/kern/tree/main/build",
+        "/api/kernels/org/secret-kern/revision/v1",
+    ] {
+        assert_eq!(get(p.into()).await.status(), 403, "{p}");
+    }
+    assert_ne!(
+        get("/api/models/evil/kern".into()).await.status(),
+        403,
+        "a kernels/ rule only applies to kernel repos"
+    );
+    for p in ["/api/KERNELS/evil/kern", "/Kernels/evil/kern/resolve/v1/x"] {
+        assert!(
+            matches!(get(p.into()).await.status().as_u16(), 400 | 404),
+            "{p}"
+        );
+    }
+
+    // A project can pin one build variant of a kernel.
+    let (status, p) = admin_json(
+        reqwest::Method::PUT,
+        format!("{base}/_mirror/projects/kernels"),
+        Some(serde_json::json!({
+            "repos": [{
+                "repo": "org/kern", "type": "kernel", "revision": "v1",
+                "include": ["build/torch29-cxx11-cu128-x86_64-linux/*"],
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{p}");
+    let (status, run) = admin_json(
+        reqwest::Method::POST,
+        format!("{base}/_mirror/projects/kernels/sync"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{run}");
+    let p = wait_project(&base, "kernels").await;
+    assert_eq!(p["last_run"]["status"], "done", "{p}");
+    assert_eq!(p["last_run"]["repos"][0]["commit"], COMMIT);
+    assert_eq!(p["pinned_files"], 1, "{p}");
+    let pins = std::fs::read_to_string(dir.path().join("projects/kernels/pins.json")).unwrap();
+    assert!(pins.contains(&sha), "{pins}");
 }
 
 #[tokio::test]

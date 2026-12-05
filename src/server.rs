@@ -1,7 +1,7 @@
 //! HTTP front: speaks the subset of the Hub protocol that `huggingface_hub` and friends use
 //! when pointed at the mirror with `HF_ENDPOINT`.
 //!
-//! * `HEAD|GET /{repo}/resolve/{rev}/{file}` (also `/datasets/...`, `/spaces/...`): resolved to a
+//! * `HEAD|GET /{repo}/resolve/{rev}/{file}` (also `/datasets/...`, `/spaces/...`, `/kernels/...`): resolved to a
 //!   commit + etag via upstream (or the local cache when offline), served from the blob store,
 //!   downloading and verifying it on first use. XET headers are dropped so XET-aware clients
 //!   download through the mirror instead of going straight to the XET CAS.

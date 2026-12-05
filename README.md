@@ -70,7 +70,7 @@ deny  = ["*/private-*", "spaces/*"]
 
 - Patterns are globs on `org/name` (`*` matches anything) and are anchored: `microsoft/*` doesn't match `not-microsoft/x`.
 - Matching is **case-insensitive**, like the Hub, so `Meta-Llama/…` can't slip past a `meta-llama/*` rule.
-- Optional `models/`, `datasets/` or `spaces/` prefixes limit a rule to one repo type. A rule without a prefix applies to all types.
+- Optional `models/`, `datasets/`, `spaces/` or `kernels/` prefixes limit a rule to one repo type. A rule without a prefix applies to all types.
 - **Deny wins.** An empty allow list means "everything not denied".
 - Rules apply to file downloads (`resolve`) **and** every repo-scoped `/api` call, before any cache lookup, so a denied repo isn't served even if it's already cached. Malformed repo ids (encoded slashes, `..`, `--`) are rejected outright, and any URL shape the mirror doesn't know returns 404.
 - Denials return `403` with `X-Error-Code: RepoNotAllowed`, are logged with the rule that matched, and are counted in `hfmirror_access_denied_total`.
@@ -80,6 +80,19 @@ The mirror is also **read-only**: uploads, commits, repo creation and settings c
 > **Host names:** to stop web pages from reaching the mirror through DNS rebinding, it only answers requests addressed to an IP address, `localhost`, a single-label name (`http://mirror:8080`) or a private-use domain (`.lan`, `.local`, `.home`, `.internal`, `.home.arpa`, `.localdomain`). If your clients use a real DNS name (`hf.example.com`, a Tailscale `*.ts.net` name…), add it with `HF_MIRROR_ALLOWED_HOSTS` (which, like other env vars, replaces `allowed_hosts` from the config file); other names get `421 HostNotAllowed`.
 
 > **Note:** the mirror is meant for a trusted home or lab network. Anything it has cached, including gated models fetched with your `HF_TOKEN`, is served to anyone who can reach it. Don't expose it to the internet.
+
+### Hugging Face kernels
+
+Kernel repos (the [`kernels`](https://github.com/huggingface/kernels) library, `get_kernel("kernels-community/activation", version=1)`) work through the mirror like models: point the machine at it with `HF_ENDPOINT` and the version branches, build variant listings and files all come from the mirror, cached once for every machine. Use the `kernels/` prefix in access rules and `type = "kernel"` in projects and prefetch.
+
+Kernels are **compiled native code** (`.so` files) that run inside your Python process, so treat them like executables. By default, `kernels` only loads repos whose publisher the Hub marks as trusted (`trustedKernelPublisher`, checked through the mirror), unless the caller passes `trust_remote_code`. The mirror adds no check of its own on top. To limit kernels on the mirror too, deny the publishers you don't want (`deny = ["kernels/*"]` blocks all of them), or use an allow list that names the kernel publishers you trust:
+
+```toml
+[access]
+allow = ["Qwen/*", "kernels/kernels-community/*"]
+```
+
+To keep one build variant ready offline, pin it in a project, for example `{ repo = "kernels-community/activation", type = "kernel", revision = "v1", include = ["build/torch29-cxx11-cu128-x86_64-linux/*"] }`.
 
 ## Prefetch, admin API and MCP
 
@@ -180,7 +193,7 @@ Each node is stateless. Mount the same `cache_dir` on all of them (NFS, CephFS, 
 
 | Path | |
 |---|---|
-| `HEAD/GET /{org}/{repo}/resolve/{rev}/{path}` | Files (also `/datasets/…`, `/spaces/…`), with `Range` support |
+| `HEAD/GET /{org}/{repo}/resolve/{rev}/{path}` | Files (also `/datasets/…`, `/spaces/…`, `/kernels/…`), with `Range` support |
 | `/api/*` | Hub API passthrough with JSON response cache |
 | `GET /api/{type}s/{repo}/xet-read-token/{rev}` | XET token for `hf_xet`, pointing it at the mirror (with `xet = true`) |
 | `GET /_xet/v{1,2}/reconstructions/{hash}`, `GET /_xet/fetch/…` | The mirror's XET CAS endpoints (with `xet = true`) |

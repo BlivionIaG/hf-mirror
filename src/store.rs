@@ -1410,6 +1410,7 @@ pub fn parse_repo_dir(name: &str) -> Option<(RepoType, String)> {
         "models" => RepoType::Model,
         "datasets" => RepoType::Dataset,
         "spaces" => RepoType::Space,
+        "kernels" => RepoType::Kernel,
         _ => return None,
     };
     Some((repo_type, rest.replace("--", "/")))
