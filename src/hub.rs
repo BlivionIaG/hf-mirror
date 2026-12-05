@@ -206,7 +206,12 @@ pub fn api_target(path: &str) -> ApiTarget {
     let valid = |ids: &[&str]| ids.iter().all(|s| is_valid_repo_segment(s));
     let repos = match segs.as_slice() {
         [] | [""] => return ApiTarget::Global,
-        [one] | [one, ""] => vec![one.to_string()],
+        [one] | [one, ""] => {
+            if !valid(&[one]) {
+                return ApiTarget::Invalid;
+            }
+            vec![one.to_string()]
+        }
         // A legacy single-name repo followed by an action looks like `gpt2/revision/main`,
         // but `org/tree` is also a valid repo name: check both readings.
         [a, action, ..] if REPO_ACTIONS.iter().any(|x| x.eq_ignore_ascii_case(action)) => {
@@ -452,6 +457,14 @@ mod tests {
         );
         assert_eq!(api_target("/api/whoami-v2/../models/evil/model"), Invalid);
         assert_eq!(api_target("/api/models/ok/repo/a%5Cb"), Invalid);
+        // A lone repo id is validated too: upstream may decode `%65vil` or `org%2Fname`.
+        for bad in [
+            "/api/models/%65vil",
+            "/api/kernels/org%2Fname",
+            "/api/datasets/org%2Fname/",
+        ] {
+            assert_eq!(api_target(bad), Invalid, "{bad}");
+        }
     }
 
     #[test]

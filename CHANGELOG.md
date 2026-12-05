@@ -7,6 +7,10 @@
 
 ### Fixed
 - `/api/kernels/…` calls used to be treated as global API paths, so they were proxied without the allow/deny check. They are now checked against the rules like every other repo-scoped call.
+- `/api/{type}/{name}` with a single, percent-encoded repo segment (`/api/models/org%2Fname`) is refused (400) instead of being checked as the literal name `org%2Fname`, which a deny rule on `org/*` would not match.
+
+### Changed
+- `kernels/` at the start of an access rule now means "kernel repos". Before, `kernels/*` matched repos of every type owned by a user or org called `kernels`. If you relied on that, write it as `models/kernels/*` (and the same for `datasets/`, `spaces/`).
 
 ## 0.4.0
 
