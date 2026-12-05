@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Hugging Face kernel repos (`repo_type="kernel"`, used by the `kernels` library's `get_kernel`): files under `/kernels/{repo}/resolve/…` and API calls under `/api/kernels/{repo}/…` are mirrored and cached like models. Access rules take a `kernels/` prefix, and projects, prefetch and MCP accept `type = "kernel"`.
+
+### Fixed
+- `/api/kernels/…` calls used to be treated as global API paths, so they were proxied without the allow/deny check. They are now checked against the rules like every other repo-scoped call.
+
 ## 0.4.0
 
 0.3.0 was never tagged, so this is the first release since 0.2.0 and includes the 0.3.0 changes below. Upgrading from 0.2.0 needs no config change: `project_storage` defaults to `shared`, which keeps today's layout, and the cache directory format is unchanged.
