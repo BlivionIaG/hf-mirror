@@ -577,6 +577,53 @@ async fn plain_http_from_chunks_never_completes_a_corrupt_file() {
 }
 
 #[tokio::test]
+async fn plain_http_from_chunks_checks_the_bytes_it_sends_not_range_markers() {
+    let up = upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&up, dir.path(), |c| c.xet_http_from_chunks = true).await;
+    assert_eq!(
+        plain_get(&base, None).await.bytes().await.unwrap(),
+        up.content
+    );
+    let segment = segment_path(dir.path());
+    wait_for(&segment.with_extension("verified"), true).await;
+
+    // The cached range goes bad on disk after it was verified (its `.hashes` and `.verified`
+    // still vouch for it). Chunk 0 is stored uncompressed, so it still parses.
+    let mut bytes = std::fs::read(&segment).unwrap();
+    bytes[20] ^= 0xff;
+    std::fs::write(&segment, bytes).unwrap();
+    let body = plain_get(&base, None).await.bytes().await;
+    let complete = matches!(&body, Ok(b) if b.len() == up.content.len());
+    assert!(!complete, "a corrupt file was sent in full");
+    // A range that doesn't reach the end of the file isn't held back (as on the blob path).
+    let resp = plain_get(&base, Some("bytes=2000-2999")).await;
+    assert_eq!(resp.status(), 206);
+    assert_eq!(resp.bytes().await.unwrap(), up.content[2000..3000]);
+}
+
+#[tokio::test]
+async fn plain_http_from_chunks_falls_back_when_missing_chunks_cannot_be_fetched() {
+    let up = upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&up, dir.path(), |c| c.xet_http_from_chunks = true).await;
+    // The layout is cached and the repo bound to the file, but no chunk was fetched.
+    let _ = xet_start(&base).await;
+    assert!(!segment_path(dir.path()).exists());
+
+    // Offline, that layout has no fetch URLs: the whole-file path answers (504) instead of a
+    // 200 cut short.
+    let offline = mirror(&up, dir.path(), |c| {
+        c.xet_http_from_chunks = true;
+        c.offline = true;
+    })
+    .await;
+    assert_eq!(plain_get(&offline, None).await.status(), 504);
+    assert_eq!(plain_get(&offline, Some("bytes=0-99")).await.status(), 504);
+    assert_eq!(up.xorb_fetches.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn without_xet_http_from_chunks_plain_downloads_use_blobs() {
     let up = upstream().await;
     let dir = tempfile::tempdir().unwrap();

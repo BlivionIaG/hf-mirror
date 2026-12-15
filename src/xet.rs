@@ -676,21 +676,30 @@ fn read_chunk(
     Ok((data, clen, ulen))
 }
 
-/// The data of serialized chunks whose sizes (from their `.hashes`) are `sizes`, concatenated.
-fn decode_chunks(mut serialized: &[u8], sizes: &[u32]) -> Result<bytes::Bytes, String> {
+/// The data of serialized chunks whose sizes (from their `.hashes`) are `sizes`, concatenated,
+/// and with `hash`, the hash of each chunk computed from that data.
+fn decode_chunks(
+    mut serialized: &[u8],
+    sizes: &[u32],
+    hash: bool,
+) -> Result<(bytes::Bytes, Vec<[u8; 32]>), String> {
     let mut out = Vec::with_capacity(sizes.iter().map(|&s| s as usize).sum());
+    let mut hashes = Vec::new();
     let mut compressed = Vec::new();
     for (i, &size) in sizes.iter().enumerate() {
         let (data, _, ulen) = read_chunk(&mut serialized, &mut compressed, i as u32)?;
         if ulen != size {
             return Err(format!("chunk {i}: {ulen} bytes, its index says {size}"));
         }
+        if hash {
+            hashes.push(chunk_hash(&data));
+        }
         out.extend_from_slice(&data);
     }
     if !serialized.is_empty() {
         return Err(format!("{} trailing bytes after chunks", serialized.len()));
     }
-    Ok(out.into())
+    Ok((out.into(), hashes))
 }
 
 fn decompress(scheme: u8, data: &[u8], ulen: u32) -> Result<Vec<u8>, String> {
@@ -1574,14 +1583,15 @@ impl FileSource {
         Ok(())
     }
 
-    /// The file's reconstruction: from upstream when it can be reached, else (offline, or
-    /// upstream down) the cached layout, if this repo is known to hold the file. `None` if
-    /// there is none to be had.
-    async fn initial_recon(&self) -> Option<Recon> {
+    /// The file's reconstruction, and whether it came from upstream (with fetch URLs, so
+    /// missing ranges can be downloaded): from upstream when it can be reached, else (offline,
+    /// or upstream down) the cached layout, which has no URLs, if this repo is known to hold
+    /// the file. `None` if there is none to be had.
+    async fn initial_recon(&self) -> Option<(Recon, bool)> {
         if !self.state.config.offline {
             let mut held = self.recon.lock().await;
             match self.refresh(&mut held).await {
-                Ok(()) => return held.as_ref().map(|(r, _)| r.clone()),
+                Ok(()) => return held.as_ref().map(|(r, _)| (r.clone(), true)),
                 Err(SourceErr::Refused) => return None,
                 Err(SourceErr::Unreachable) => {}
             }
@@ -1593,8 +1603,7 @@ impl FileSource {
         {
             return None;
         }
-        Metrics::inc(&self.state.metrics.offline_fallbacks);
-        xet.read_recon(&self.file).await
+        xet.read_recon(&self.file).await.map(|r| (r, false))
     }
 
     /// Upstream's fetch entry (with a fresh URL) for the range of `xorb` holding chunks `range`.
@@ -1665,35 +1674,29 @@ impl FileSource {
             .ok_or_else(|| format!("{} is gone right after its download", meta.file))
     }
 
-    /// Make sure every chunk of the file is cached and that together they hash to the file's
-    /// XET hash, the condition for releasing the last bytes of the file to a client.
-    async fn complete_and_verify(&self, recon: &Recon) -> Result<(), String> {
-        let xet = self.xet();
-        if xet.verified_recently(&self.file) {
-            return Ok(());
-        }
-        // Every term, not only the ones the response needs: the hash covers the whole file.
+    /// The stored `(chunk hash, size)` of every chunk of `terms`, in order: the part of the
+    /// file a range response didn't send, needed to check its hash. Fetches missing ranges, but
+    /// starts no new fetch once the client is gone (`tx` closed).
+    async fn stored_leaves(
+        &self,
+        terms: &[Term],
+        tx: &FileTx,
+    ) -> Result<Vec<([u8; 32], u64)>, String> {
         // Owned terms: a future borrowing the stream's item isn't `Send` in a spawned task.
-        let mut terms = futures_util::stream::iter(recon.terms.iter().cloned())
+        let mut pieces = futures_util::stream::iter(terms.iter().cloned())
+            .take_while(|_| std::future::ready(!tx.is_closed()))
             .map(|term| async move { self.ensure_term(&term).await })
             .buffered(FILE_LOOKAHEAD);
-        while let Some(done) = terms.next().await {
-            done?;
-        }
-        loop {
-            verify_file(&self.state, &self.file).await;
-            if xet.verified_recently(&self.file) {
-                return Ok(());
+        let mut leaves = Vec::new();
+        while let Some(term_pieces) = pieces.next().await {
+            for p in term_pieces? {
+                leaves.extend(p.entries().map(|e| (e.hash, e.size as u64)));
             }
-            // A pass run by another request may still be going: wait for its outcome.
-            if !xet.verifying.lock().unwrap().contains_key(&self.file) {
-                return Err(format!(
-                    "xet file {}: its chunks do not hash to it",
-                    self.file
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        if tx.is_closed() {
+            return Err(CLIENT_GONE.into());
+        }
+        Ok(leaves)
     }
 }
 
@@ -1704,8 +1707,11 @@ impl FileSource {
 /// source is `Cache` when every chunk of the file was already here.
 ///
 /// Integrity is the blob path's: every chunk decompresses to its indexed size, and a response
-/// reaching the end of the file gets its last bytes only once all of the file's chunks are
-/// in and match its XET hash. An interrupted response leaves the ranges it fetched cached.
+/// reaching the end of the file gets its last bytes only once the file's XET hash matches the
+/// chunks this response actually sent (hashed as they are decoded), completed by the stored
+/// hashes of those it didn't send. So neither range markers, nor a range replaced in the
+/// cache mid-response, nor a wrong layout can complete a corrupt file. An interrupted response
+/// starts no new range fetch and leaves the ranges it fetched cached.
 pub async fn file_stream(
     state: &SharedState,
     headers: &HeaderMap,
@@ -1733,7 +1739,7 @@ pub async fn file_stream(
         token: Default::default(),
         recon: Default::default(),
     });
-    let recon = src.initial_recon().await?;
+    let (recon, has_urls) = src.initial_recon().await?;
     let total: u64 = recon.terms.iter().map(|t| t.unpacked_length as u64).sum();
     if recon.offset_into_first_range != 0 || total != size {
         warn!("xet file {file}: its reconstruction does not describe a {size}-byte file");
@@ -1750,13 +1756,28 @@ pub async fn file_stream(
         }
         pos += len;
     }
+    // A response reaching the end of the file needs every term (to check the file's hash).
+    let eof = end == size;
+    let needed: Vec<usize> = if eof {
+        (0..recon.terms.len()).collect()
+    } else {
+        wanted.iter().map(|&(i, _)| i).collect()
+    };
     let mut cached = true;
-    for &(i, _) in &wanted {
+    for i in needed {
         let term = &recon.terms[i];
         if xet.cover(&term.hash, term.range).await.is_none() {
             cached = false;
             break;
         }
+    }
+    if !has_urls {
+        // A cached layout (offline, upstream down) can't fetch what's missing: rather than a
+        // response cut short, let the whole-file path answer (504 offline, or its download).
+        if !cached {
+            return None;
+        }
+        Metrics::inc(&state.metrics.offline_fallbacks);
     }
     let source = if cached {
         Source::Cache
@@ -1768,20 +1789,53 @@ pub async fn file_stream(
     let state = state.clone();
     tokio::spawn(async move {
         let recon = std::sync::Arc::new(recon);
+        let first = wanted.first().map(|&(i, _)| i).unwrap_or(0);
         let last = wanted.last().map(|&(i, _)| i);
         let mut terms = futures_util::stream::iter(wanted)
+            .take_while(|_| std::future::ready(!tx.is_closed()))
             .map(|(i, at)| {
                 let (src, recon) = (src.clone(), recon.clone());
                 async move { (i, at, src.ensure_term(&recon.terms[i]).await) }
             })
             .buffered(FILE_LOOKAHEAD);
+        // With `eof`: (hash, size) of every chunk from the first one sent on, in order.
+        let mut leaves = Vec::new();
         while let Some((i, at, pieces)) = terms.next().await {
+            let hold = eof && Some(i) == last;
             let sent: Result<(), String> = async {
                 let pieces = pieces?;
-                if end == size && Some(i) == last {
-                    src.complete_and_verify(&recon).await?;
+                let held = send_term(
+                    &state,
+                    &pieces,
+                    at,
+                    (start, end),
+                    &tx,
+                    eof.then_some(&mut leaves),
+                    hold,
+                )
+                .await?;
+                if !hold {
+                    return Ok(());
                 }
-                send_term(&state, &pieces, at, (start, end), &tx).await
+                // The last bytes of the file: only if what was sent is the file.
+                let mut all = src.stored_leaves(&recon.terms[..first], &tx).await?;
+                all.append(&mut leaves);
+                let expected = hash_from_hex(&src.file).unwrap_or_default();
+                let matched = tokio::task::spawn_blocking(move || file_hash(&all) == expected)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !matched {
+                    Metrics::inc(&state.metrics.xet_verify_failures);
+                    // Drop the unverified ranges involved, so the next request refetches them.
+                    verify_file(&state, &src.file).await;
+                    return Err("the chunks sent do not hash to the file".into());
+                }
+                if let Some(b) = held {
+                    if tx.send(Ok(b)).await.is_err() {
+                        return Err(CLIENT_GONE.into());
+                    }
+                }
+                Ok(())
             }
             .await;
             if let Err(e) = sent {
@@ -1800,19 +1854,28 @@ pub async fn file_stream(
 }
 
 /// Decompress `pieces`, the chunks of one term starting at byte `at` of the file, and send
-/// the part of them inside `[start, end)`. Chunks outside it are neither read nor decoded.
+/// the part of them inside `[start, end)`. Chunks after it are neither read nor decoded, nor
+/// those before it, except that with `leaves`, the `(hash, size)` of every chunk of the term
+/// up to `end` is appended there: computed from the data for chunks sent, from the index for
+/// chunks before `start`. With `hold`, the last batch is returned instead of sent.
 async fn send_term(
     state: &SharedState,
     pieces: &[Piece],
     mut pos: u64,
     (start, end): (u64, u64),
     tx: &FileTx,
-) -> Result<(), String> {
+    mut leaves: Option<&mut Vec<([u8; 32], u64)>>,
+    hold: bool,
+) -> Result<Option<bytes::Bytes>, String> {
+    let mut held = None;
     for p in pieces {
         let entries: Vec<IndexEntry> = p.entries().collect();
         let (mut skip, _) = p.bytes();
         let mut first = 0;
         while first < entries.len() && pos + entries[first].size as u64 <= start {
+            if let Some(leaves) = leaves.as_deref_mut() {
+                leaves.push((entries[first].hash, entries[first].size as u64));
+            }
             pos += entries[first].size as u64;
             skip += entries[first].serialized as u64;
             first += 1;
@@ -1821,7 +1884,7 @@ async fn send_term(
             continue;
         }
         if pos >= end {
-            return Ok(());
+            break;
         }
         let mut last = first;
         let mut reach = pos;
@@ -1863,24 +1926,41 @@ async fn send_term(
             }
             let batch = buf.split_to(need as usize).freeze();
             let sizes: Vec<u32> = entries[i..j].iter().map(|e| e.size).collect();
-            let data = tokio::task::spawn_blocking(move || decode_chunks(&batch, &sizes))
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| format!("{}: {e}", p.path.display()))?;
+            let hash = leaves.is_some();
+            let (data, hashes) =
+                tokio::task::spawn_blocking(move || decode_chunks(&batch, &sizes, hash))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| format!("{}: {e}", p.path.display()))?;
+            if let Some(leaves) = leaves.as_deref_mut() {
+                let sizes = entries[i..j].iter().map(|e| e.size as u64);
+                leaves.extend(hashes.into_iter().zip(sizes));
+            }
             let len = data.len() as u64;
             let a = start.saturating_sub(pos).min(len) as usize;
             let b = end.saturating_sub(pos).min(len) as usize;
             pos += len;
-            if a < b && tx.send(Ok(data.slice(a..b))).await.is_err() {
-                return Err(CLIENT_GONE.into());
+            if a < b {
+                // Whatever came before is sent now that there is more.
+                if let Some(prev) = held.take() {
+                    if tx.send(Ok(prev)).await.is_err() {
+                        return Err(CLIENT_GONE.into());
+                    }
+                }
+                let part = data.slice(a..b);
+                if hold {
+                    held = Some(part);
+                } else if tx.send(Ok(part)).await.is_err() {
+                    return Err(CLIENT_GONE.into());
+                }
             }
             i = j;
         }
         if last < entries.len() {
-            return Ok(()); // reached `end` inside this piece
+            break; // reached `end` inside this piece
         }
     }
-    Ok(())
+    Ok(held)
 }
 
 // ---- verification ----------------------------------------------------------------------------
