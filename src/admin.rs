@@ -11,7 +11,7 @@
 //! | `GET  /_mirror/jobs`, `GET /_mirror/jobs/{id}` | prefetch progress |
 //! | `GET  /_mirror/stats` | disk usage + counters |
 //! | `GET  /_mirror/usage?limit=&repo=` | free space, cache vs limit, size per repo and project |
-//! | `POST /_mirror/evict` | run an eviction pass now (needs `max_cache_size`) |
+//! | `POST /_mirror/evict` | run an eviction pass now (needs `max_cache_size` or `max_idle`) |
 //! | `GET  /_mirror/search?q=&type=&limit=` | Hub search, filtered by access rules |
 
 #![allow(clippy::result_large_err)] // Err(Response) is the natural shape for handlers

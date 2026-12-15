@@ -36,6 +36,9 @@ struct Cli {
     /// Evict least recently used, unpinned files past this size (e.g. `2TB`).
     #[arg(long, env = "HF_MIRROR_MAX_CACHE_SIZE", value_parser = hf_mirror::projects::ByteSize::parse)]
     max_cache_size: Option<hf_mirror::projects::ByteSize>,
+    /// Delete unpinned cached files not used for this long (e.g. `30d`), whatever the size.
+    #[arg(long, env = "HF_MIRROR_MAX_IDLE", value_parser = hf_mirror::config::Age::parse)]
+    max_idle: Option<hf_mirror::config::Age>,
     /// Serve XET files chunk by chunk to hf_xet clients, caching deduplicated chunks
     /// (enabled by default; pass `--xet=false`, `--no-xet`, or `HF_MIRROR_XET=false` to disable).
     #[arg(
@@ -125,6 +128,17 @@ async fn main() -> anyhow::Result<()> {
     if cli.max_cache_size.is_some() {
         config.max_cache_size = cli.max_cache_size;
     }
+    if cli.max_idle.is_some() {
+        config.max_idle = cli.max_idle;
+    }
+    if let Some(idle) = config.max_idle {
+        if idle.0 < hf_mirror::evict::MIN_IDLE {
+            anyhow::bail!(
+                "max_idle must be at least {} minutes",
+                hf_mirror::evict::MIN_IDLE.as_secs() / 60
+            );
+        }
+    }
     if cli.no_xet {
         config.xet = false;
     } else if let Some(xet) = cli.xet {
@@ -180,6 +194,12 @@ async fn main() -> anyhow::Result<()> {
             max.0
         ),
         None => info!("no cache size limit (set HF_MIRROR_MAX_CACHE_SIZE to enable eviction)"),
+    }
+    if let Some(idle) = config.max_idle {
+        info!(
+            "idle expiry: unpinned files not used for {} are deleted",
+            fmt_age(idle.0)
+        );
     }
     info!("project storage: {}", config.project_storage.name());
     if config.access.allow.is_empty() && config.access.deny.is_empty() {
@@ -279,6 +299,17 @@ async fn serve(
     }
 }
 
+/// `30d`, `12h`, `90m` or `45s`: the largest unit that divides the duration exactly.
+fn fmt_age(d: Duration) -> String {
+    let s = d.as_secs();
+    for (unit, n) in [("d", 86400), ("h", 3600), ("m", 60)] {
+        if s.is_multiple_of(n) {
+            return format!("{}{unit}", s / n);
+        }
+    }
+    format!("{s}s")
+}
+
 /// Ctrl-C, or SIGTERM (what `docker stop` and systemd send; as PID 1 in a container the
 /// process would otherwise ignore it and be killed 10 s later).
 async fn shutdown_signal() {
@@ -330,6 +361,18 @@ mod tests {
         assert_eq!(cli.xet_http_from_chunks, Some(true));
         let cli = Cli::try_parse_from(["hf-mirror", "--xet-http-from-chunks=false"]).unwrap();
         assert_eq!(cli.xet_http_from_chunks, Some(false));
+    }
+
+    #[test]
+    fn cli_max_idle() {
+        let cli = Cli::try_parse_from(["hf-mirror"]).unwrap();
+        assert_eq!(cli.max_idle, None);
+        let cli = Cli::try_parse_from(["hf-mirror", "--max-idle", "30d"]).unwrap();
+        assert_eq!(cli.max_idle.map(|a| a.0.as_secs()), Some(30 * 86400));
+        assert!(Cli::try_parse_from(["hf-mirror", "--max-idle", "30"]).is_err());
+        assert_eq!(fmt_age(Duration::from_secs(30 * 86400)), "30d");
+        assert_eq!(fmt_age(Duration::from_secs(36 * 3600)), "36h");
+        assert_eq!(fmt_age(Duration::from_secs(90)), "90s");
     }
 
     #[test]

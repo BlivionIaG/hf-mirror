@@ -144,7 +144,7 @@ openssl rand -hex 24      # put it in HF_MIRROR_ADMIN_TOKEN
 | `hfmirror_max_cache_size_bytes` | gauge | `max_cache_size`, only when set |
 | `hfmirror_offline_fallbacks_total` | counter | Answers served from cache because upstream was down |
 | `hfmirror_access_denied_total` | counter | Requests blocked by allow/deny lists |
-| `hfmirror_evicted_blobs_total` / `_bytes_total` | counter | Files and XET chunk ranges, and bytes, removed to stay under `max_cache_size` |
+| `hfmirror_evicted_blobs_total` / `_bytes_total` | counter | Files and XET chunk ranges, and bytes, removed by eviction (to stay under `max_cache_size`, or idle past `max_idle`) |
 | `hfmirror_xet_reconstructions_total` | counter | XET file reconstructions served to `hf_xet` clients |
 | `hfmirror_xet_range_hits_total` / `_misses_total` | counter | XET chunk ranges served from cache / fetched upstream |
 | `hfmirror_xet_files_verified_total` / `hfmirror_xet_verify_failures_total` | counter | Whole files checked against their XET hash / that failed (should stay 0) |

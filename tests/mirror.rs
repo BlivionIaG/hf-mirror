@@ -1603,6 +1603,142 @@ async fn eviction_covers_xet_ranges_with_their_siblings() {
 }
 
 #[tokio::test]
+async fn max_idle_expires_unused_files_without_a_size_limit() {
+    let hub = fake_hub(1000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let day = 86400;
+    let base = mirror(&hub, dir.path(), |c| {
+        c.admin_token = Some(ADMIN.into());
+        c.max_idle = Some(hf_mirror::config::Age(Duration::from_secs(30 * day)));
+    })
+    .await;
+    let blobs = dir.path().join("blobs");
+    let name = |c: char| c.to_string().repeat(64);
+    // a: unused for 40 days, b: 10 days, p: 40 days but pinned, l: 40 days with a live lock.
+    for (c, age) in [
+        ('a', 40 * day),
+        ('b', 10 * day),
+        ('p', 40 * day),
+        ('l', 40 * day),
+    ] {
+        let p = blobs.join(name(c));
+        std::fs::write(&p, vec![0u8; 100]).unwrap();
+        age_file(&p, age);
+    }
+    // A live lock (fresh mtime): a download that just published, or a reader recording a hit.
+    std::fs::write(blobs.join(format!("{}.lock", name('l'))), "other-node\n").unwrap();
+    // An abandoned partial download, and one in progress.
+    std::fs::write(blobs.join(format!("{}.part", name('e'))), vec![0u8; 10]).unwrap();
+    age_file(&blobs.join(format!("{}.part", name('e'))), 3 * day);
+    std::fs::write(blobs.join(format!("{}.part", name('f'))), vec![0u8; 10]).unwrap();
+    // XET ranges: one idle for 31 days (with its siblings), one used today.
+    let xorb = "cd".repeat(32);
+    let xdir = dir.path().join("xet/xorbs/cd").join(&xorb);
+    std::fs::create_dir_all(&xdir).unwrap();
+    for (r, age) in [("0-10", 31 * day), ("10-20", 3600)] {
+        let p = xdir.join(r);
+        std::fs::write(&p, vec![0u8; 40]).unwrap();
+        std::fs::write(xdir.join(format!("{r}.hashes")), vec![0u8; 10]).unwrap();
+        std::fs::write(xdir.join(format!("{r}.verified")), b"").unwrap();
+        age_file(&p, age);
+    }
+    let recon = dir.path().join("xet/recon/cd/x.json");
+    std::fs::create_dir_all(recon.parent().unwrap()).unwrap();
+    std::fs::write(&recon, b"{}").unwrap();
+    age_file(&recon, 90 * day);
+
+    let (status, _) = admin_json(
+        reqwest::Method::PUT,
+        format!("{base}/_mirror/projects/keep"),
+        Some(serde_json::json!({ "repos": [{ "repo": "org/model" }] })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    std::fs::write(
+        dir.path().join("projects/keep/pins.json"),
+        serde_json::json!({ "repos": { "model:org/model@main": {
+            "commit": COMMIT, "synced_at": 0,
+            "files": [{ "path": "x", "etag": name('p'), "size": 100 }]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+
+    let (status, report) =
+        admin_json(reqwest::Method::POST, format!("{base}/_mirror/evict"), None).await;
+    assert_eq!(status, 200, "{report}");
+    // 4 blobs (400) + 2 parts (20) + 2 ranges (100) = 520. Gone: the stale part (10),
+    // `a` (100) and the idle range (50): 360 left, although there is no size limit.
+    assert_eq!(
+        report["max_cache_size"],
+        serde_json::Value::Null,
+        "{report}"
+    );
+    assert_eq!(report["max_idle_secs"], 30 * day, "{report}");
+    assert_eq!(report["bytes_before"], 520, "{report}");
+    assert_eq!(report["expired_idle_blobs"], 2, "{report}");
+    assert_eq!(report["expired_idle_bytes"], 150, "{report}");
+    assert_eq!(report["evicted_blobs"], 2, "{report}");
+    assert_eq!(report["bytes_after"], 360, "{report}");
+    assert_eq!(report["over_limit"], false, "{report}");
+    assert!(!blobs.join(name('a')).exists(), "idle past max_idle");
+    assert!(blobs.join(name('b')).exists(), "used within max_idle");
+    assert!(blobs.join(name('p')).exists(), "pinned");
+    assert!(blobs.join(name('l')).exists(), "live lock");
+    assert!(!blobs.join(format!("{}.part", name('e'))).exists());
+    assert!(blobs.join(format!("{}.part", name('f'))).exists());
+    for f in ["0-10", "0-10.hashes", "0-10.verified"] {
+        assert!(!xdir.join(f).exists(), "{f} expired");
+    }
+    assert!(xdir.join("10-20").exists() && xdir.join("10-20.hashes").exists());
+    assert!(recon.exists(), "xet/recon is never touched");
+
+    let (_, stats) = admin_json(reqwest::Method::GET, format!("{base}/_mirror/stats"), None).await;
+    assert_eq!(stats["eviction"]["enabled"], true, "{stats}");
+    assert_eq!(stats["eviction"]["max_idle_secs"], 30 * day, "{stats}");
+
+    // Nothing left to expire: a second pass is a no-op.
+    let (_, report) =
+        admin_json(reqwest::Method::POST, format!("{base}/_mirror/evict"), None).await;
+    assert_eq!(report["expired_idle_blobs"], 0, "{report}");
+}
+
+#[tokio::test]
+async fn max_idle_and_size_limit_combine() {
+    let hub = fake_hub(1000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&hub, dir.path(), |c| {
+        c.admin_token = Some(ADMIN.into());
+        c.max_cache_size = Some(hf_mirror::projects::ByteSize(1000));
+        c.max_idle = Some(hf_mirror::config::Age(Duration::from_secs(7 * 86400)));
+    })
+    .await;
+    let blobs = dir.path().join("blobs");
+    let name = |c: char| c.to_string().repeat(64);
+    // a: idle 10 days (expires), b: 3 hours, c: 2 hours, d: just used. 1600 bytes.
+    for (c, age) in [
+        ('a', 10 * 86400),
+        ('b', 3 * 3600),
+        ('c', 2 * 3600),
+        ('d', 0),
+    ] {
+        let p = blobs.join(name(c));
+        std::fs::write(&p, vec![0u8; 400]).unwrap();
+        age_file(&p, age);
+    }
+    let (status, report) =
+        admin_json(reqwest::Method::POST, format!("{base}/_mirror/evict"), None).await;
+    assert_eq!(status, 200, "{report}");
+    // `a` expires (1200 left, still over 1000), then LRU takes `b` (800 <= 900).
+    assert_eq!(report["expired_idle_blobs"], 1, "{report}");
+    assert_eq!(report["evicted_blobs"], 2, "{report}");
+    assert_eq!(report["bytes_after"], 800, "{report}");
+    assert!(!blobs.join(name('a')).exists());
+    assert!(!blobs.join(name('b')).exists());
+    assert!(blobs.join(name('c')).exists() && blobs.join(name('d')).exists());
+}
+
+#[tokio::test]
 async fn serving_a_blob_marks_it_recently_used_and_evicted_files_come_back() {
     let hub = fake_hub(300_000).await;
     let dir = tempfile::tempdir().unwrap();

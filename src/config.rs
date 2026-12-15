@@ -49,6 +49,10 @@ pub struct Config {
     /// Upper bound on the size of `blobs/`. Least recently used blobs that no replication
     /// project pins are evicted past it (see `evict.rs`). Unset: no limit.
     pub max_cache_size: Option<crate::projects::ByteSize>,
+    /// Delete cached files (blobs and XET ranges) not used for this long, whatever the cache
+    /// size (see `evict.rs`). Files pinned by a replication project are kept. Unset: files only
+    /// go when `max_cache_size` needs the space.
+    pub max_idle: Option<Age>,
     /// Replication projects: repo sets kept in sync and pinned (see `projects.rs`).
     pub projects: Vec<crate::projects::ProjectSpec>,
     /// Where a replication project's pinned files live (see `stores.rs`).
@@ -92,6 +96,42 @@ pub struct AccessConfig {
     pub deny: Vec<String>,
 }
 
+/// A duration written with a unit: `90s`, `30m`, `12h`, `30d`, `2w` (also `1.5d`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Age(pub std::time::Duration);
+
+impl Age {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let t = s.trim();
+        let split = t
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(t.len());
+        let (num, unit) = (t[..split].trim(), t[split..].trim());
+        let n: f64 = num.parse().map_err(|_| format!("invalid duration '{s}'"))?;
+        let secs: f64 = match unit.to_ascii_lowercase().as_str() {
+            "s" | "sec" | "secs" => 1.0,
+            "m" | "min" | "mins" => 60.0,
+            "h" | "hour" | "hours" => 3600.0,
+            "d" | "day" | "days" => 86400.0,
+            "w" | "week" | "weeks" => 7.0 * 86400.0,
+            "" => return Err(format!("duration '{s}' needs a unit (s, m, h, d or w)")),
+            _ => return Err(format!("invalid duration unit in '{s}'")),
+        };
+        let v = n * secs;
+        if !v.is_finite() || v <= 0.0 || v > u32::MAX as f64 * 86400.0 {
+            return Err(format!("invalid duration '{s}'"));
+        }
+        Ok(Self(std::time::Duration::from_secs_f64(v)))
+    }
+}
+
+impl<'de> Deserialize<'de> for Age {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Self::parse(&s).map_err(serde::de::Error::custom)
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -110,6 +150,7 @@ impl Default for Config {
             public_url: None,
             access: AccessConfig::default(),
             max_cache_size: None,
+            max_idle: None,
             projects: Vec::new(),
             project_storage: ProjectStorage::Shared,
         }
@@ -144,6 +185,22 @@ mod tests {
         assert!(!c.offline);
         assert!(c.xet);
         assert!(c.access.allow.is_empty());
+    }
+
+    #[test]
+    fn max_idle_parses_durations_with_units() {
+        let day = std::time::Duration::from_secs(86400);
+        assert_eq!(Config::parse("").unwrap().max_idle, None);
+        let c = Config::parse("max_idle = \"30d\"\n").unwrap();
+        assert_eq!(c.max_idle, Some(Age(30 * day)));
+        assert_eq!(Age::parse("2w").unwrap().0, 14 * day);
+        assert_eq!(Age::parse(" 12h ").unwrap().0.as_secs(), 12 * 3600);
+        assert_eq!(Age::parse("1.5d").unwrap().0.as_secs(), 129_600);
+        assert_eq!(Age::parse("90s").unwrap().0.as_secs(), 90);
+        for bad in ["30", "", "d", "0d", "-1d", "5y", "abc"] {
+            assert!(Age::parse(bad).is_err(), "{bad}");
+        }
+        assert!(Config::parse("max_idle = \"soon\"\n").is_err());
     }
 
     #[test]

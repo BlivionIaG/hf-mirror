@@ -30,6 +30,12 @@ revision_ttl_secs = 60
 # Unset = no limit. Env: HF_MIRROR_MAX_CACHE_SIZE.
 # max_cache_size = "2TB"
 
+# Delete cached files (full files and XET chunk ranges) nobody has used for
+# this long, even under max_cache_size: "30d", "12h", "2w" (at least "1h").
+# Files pinned by a replication project are kept. Unset = files only go when
+# max_cache_size needs the space. Env: HF_MIRROR_MAX_IDLE.
+# max_idle = "30d"
+
 # Parallel upstream downloads on this node.
 max_concurrent_downloads = 8
 

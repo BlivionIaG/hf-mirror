@@ -51,6 +51,7 @@ Everything works without a config file. Settings come from flags, environment va
 | `--hf-token` | `HF_TOKEN` | none | Used for gated/private repos when the client sends no token |
 | `--offline` | `HF_MIRROR_OFFLINE` | `false` | Serve from cache only |
 | `--max-cache-size` | `HF_MIRROR_MAX_CACHE_SIZE` | none | Size limit for cached files (`2TB`, `500GiB`); least recently used, unpinned files are evicted past it |
+| `--max-idle` | `HF_MIRROR_MAX_IDLE` | none | Delete cached files not used for this long (`30d`, `12h`, `2w`; at least `1h`), whatever the cache size; pinned files are kept |
 | `--admin-token` | `HF_MIRROR_ADMIN_TOKEN` | none | Enables the admin API and MCP endpoint (16+ chars) |
 | `--allowed-hosts` | `HF_MIRROR_ALLOWED_HOSTS` | none | Extra host names clients use in `HF_ENDPOINT` (comma-separated, `*.example.com` ok) |
 | `--xet` | `HF_MIRROR_XET` | `true` | Chunk-level XET cache for `hf_xet` clients (`--no-xet` or `HF_MIRROR_XET=false` disables) |
@@ -138,6 +139,8 @@ Set `HF_MIRROR_MAX_CACHE_SIZE=2TB` (or `max_cache_size` in the config file) and 
 
 - files pinned by a replication project (including what a running sync just fetched);
 - files used in the last 10 minutes, downloads in progress, and their partial files.
+
+To also drop files nobody uses any more, set `HF_MIRROR_MAX_IDLE=30d` (or `max_idle` in the config file). At least once an hour the mirror then deletes cached files (full files and XET chunk ranges) not used for that long, whether or not the cache is over its size limit, and abandoned partial downloads; it works with or without `max_cache_size`, under the same rules as above (pinned, in-use and locked files stay). "Used" means served, prefetched or synced: the mirror records it in the file's modification time, so it works with `atime=off`.
 
 An evicted file is simply downloaded again the next time someone asks for it. If pinned files alone exceed the limit, the mirror logs a warning and `GET /_mirror/stats` shows it; `POST /_mirror/evict` runs a pass immediately and reports what it freed.
 

@@ -375,7 +375,7 @@ impl Metrics {
             ),
             (
                 "hfmirror_evicted_blobs_total",
-                "Cached files deleted to stay under max_cache_size",
+                "Cached files deleted by eviction (max_cache_size or max_idle)",
                 &self.evicted_blobs,
             ),
             (
