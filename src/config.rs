@@ -37,6 +37,11 @@ pub struct Config {
     /// CAS and caches deduplicated xorb ranges). Default: `true`; set to `false` so every client
     /// downloads whole files over plain HTTP.
     pub xet: bool,
+    /// With `xet`, also answer plain HTTP downloads of XET-backed files (clients without
+    /// `hf_xet`: llama.cpp, curl, `hf_transfer`...) from the chunk cache, rebuilding the file
+    /// from its xorb ranges, instead of downloading a second, whole copy into `blobs/`.
+    /// Default: `false`.
+    pub xet_http_from_chunks: bool,
     /// URL clients use to reach the mirror, e.g. `https://hf.example.com` behind a TLS proxy.
     /// Only used to build the XET URLs handed to clients; default: `http://` + the `Host` header.
     pub public_url: Option<String>,
@@ -101,6 +106,7 @@ impl Default for Config {
             admin_token: None,
             allowed_hosts: Vec::new(),
             xet: true,
+            xet_http_from_chunks: false,
             public_url: None,
             access: AccessConfig::default(),
             max_cache_size: None,
@@ -144,6 +150,13 @@ mod tests {
     fn can_disable_xet_in_toml() {
         let c = Config::parse("xet = false\n").unwrap();
         assert!(!c.xet);
+    }
+
+    #[test]
+    fn xet_http_from_chunks_is_opt_in() {
+        assert!(!Config::parse("").unwrap().xet_http_from_chunks);
+        let c = Config::parse("xet_http_from_chunks = true\n").unwrap();
+        assert!(c.xet_http_from_chunks);
     }
 
     #[test]

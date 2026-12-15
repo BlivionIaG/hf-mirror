@@ -49,6 +49,15 @@ struct Cli {
     /// Disable the chunk-level XET cache and serve all files whole over HTTP.
     #[arg(long, overrides_with = "xet")]
     no_xet: bool,
+    /// With XET on, serve plain HTTP downloads of XET files from the chunk cache instead of
+    /// keeping a second, whole copy in blobs/.
+    #[arg(
+        long,
+        env = "HF_MIRROR_XET_HTTP_FROM_CHUNKS",
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    xet_http_from_chunks: Option<bool>,
     /// URL clients use to reach the mirror (for XET URLs), e.g. https://hf.example.com.
     #[arg(long, env = "HF_MIRROR_PUBLIC_URL")]
     public_url: Option<String>,
@@ -121,17 +130,23 @@ async fn main() -> anyhow::Result<()> {
     } else if let Some(xet) = cli.xet {
         config.xet = xet;
     }
+    if let Some(v) = cli.xet_http_from_chunks {
+        config.xet_http_from_chunks = v;
+    }
     if cli.public_url.is_some() {
         config.public_url = cli.public_url;
     }
     info!(
         "xet chunk cache: {}",
-        if config.xet {
-            "enabled"
-        } else {
-            "disabled (whole files over HTTP)"
+        match (config.xet, config.xet_http_from_chunks) {
+            (true, true) => "enabled, also for plain HTTP downloads",
+            (true, false) => "enabled",
+            (false, _) => "disabled (whole files over HTTP)",
         }
     );
+    if config.xet_http_from_chunks && !config.xet {
+        tracing::warn!("xet_http_from_chunks has no effect with xet disabled");
+    }
     if cli.admin_token.is_some() {
         config.admin_token = cli.admin_token;
     }
@@ -305,6 +320,16 @@ mod tests {
 
         let cli = Cli::try_parse_from(["hf-mirror", "--no-xet"]).unwrap();
         assert!(cli.no_xet);
+    }
+
+    #[test]
+    fn cli_xet_http_from_chunks() {
+        let cli = Cli::try_parse_from(["hf-mirror"]).unwrap();
+        assert_eq!(cli.xet_http_from_chunks, None);
+        let cli = Cli::try_parse_from(["hf-mirror", "--xet-http-from-chunks"]).unwrap();
+        assert_eq!(cli.xet_http_from_chunks, Some(true));
+        let cli = Cli::try_parse_from(["hf-mirror", "--xet-http-from-chunks=false"]).unwrap();
+        assert_eq!(cli.xet_http_from_chunks, Some(false));
     }
 
     #[test]

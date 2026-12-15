@@ -1194,6 +1194,15 @@ impl BlobReader {
         self.complete
     }
 
+    /// Wait, without reading it, until the object being followed is verified and published
+    /// (woken by the download itself when it runs on this node). Errors if it never is.
+    pub async fn wait_complete(mut self) -> std::io::Result<()> {
+        if self.complete {
+            return Ok(());
+        }
+        self.wait_published().await
+    }
+
     /// Ok(true) once the blob is published *from the file we are reading*. If a different file
     /// was published (our data failed verification and the download restarted), that's an error:
     /// what we already streamed came from the rejected copy.

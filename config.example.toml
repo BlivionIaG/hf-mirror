@@ -50,6 +50,12 @@ allowed_hosts = []
 # Enabled by default; set to false (or HF_MIRROR_XET=false) to serve whole files over plain HTTP.
 xet = true
 
+# With xet = true, also serve plain HTTP downloads of XET files (llama.cpp,
+# curl, huggingface_hub without hf_xet...) from the chunk cache, rebuilding the
+# file from its xorb ranges, instead of keeping a second, whole copy in blobs/.
+# Default: false (or HF_MIRROR_XET_HTTP_FROM_CHUNKS=true).
+# xet_http_from_chunks = true
+
 # URL clients use to reach the mirror, used to build the XET URLs handed to
 # them. Default: http:// + the Host header of the request. Set it when a TLS
 # reverse proxy sits in front of the mirror.

@@ -348,6 +348,51 @@ async fn resolve(
             .unwrap_or_else(internal);
     }
 
+    let (start, end) = range.unwrap_or((0, meta.size.unwrap_or(u64::MAX)));
+    let end = (end != u64::MAX).then_some(end);
+    if let Some(end) = end {
+        builder = builder.header(header::CONTENT_LENGTH, end - start);
+    }
+    if let (Some((s, e)), Some(size)) = (range, meta.size) {
+        builder = builder
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_RANGE, format!("bytes {s}-{}/{size}", e - 1));
+    } else {
+        builder = builder.status(StatusCode::OK);
+    }
+
+    // An XET file for a plain HTTP client: rebuilt from the chunk cache rather than kept a
+    // second time, whole, in `blobs/` (a copy already there is still used).
+    if let (true, Some(_), Some(_), Some(end)) = (
+        state.config.xet_http_from_chunks,
+        &state.xet,
+        &meta.xet_hash,
+        end,
+    ) {
+        if !state.store.has_blob(&meta.etag).await {
+            if let Some((source, stream)) = crate::xet::file_stream(
+                &state,
+                &headers,
+                rp.repo_type,
+                &rp.repo,
+                &meta,
+                (start, end),
+            )
+            .await
+            {
+                Metrics::inc(match source {
+                    Source::Cache => &state.metrics.cache_hits,
+                    Source::Upstream => &state.metrics.cache_misses,
+                });
+                return builder
+                    .body(Body::from_stream(crate::metrics::count_served(
+                        &state, source, stream,
+                    )))
+                    .unwrap_or_else(internal);
+            }
+        }
+    }
+
     let auth = state.upstream_auth(&headers, true);
     if state.config.offline && !state.store.has_blob(&meta.etag).await {
         return error(
@@ -376,19 +421,6 @@ async fn resolve(
         Metrics::inc(&state.metrics.cache_misses);
         Source::Upstream
     };
-
-    let (start, end) = range.unwrap_or((0, meta.size.unwrap_or(u64::MAX)));
-    let end = (end != u64::MAX).then_some(end);
-    if let Some(end) = end {
-        builder = builder.header(header::CONTENT_LENGTH, end - start);
-    }
-    if let (Some((s, e)), Some(size)) = (range, meta.size) {
-        builder = builder
-            .status(StatusCode::PARTIAL_CONTENT)
-            .header(header::CONTENT_RANGE, format!("bytes {s}-{}/{size}", e - 1));
-    } else {
-        builder = builder.status(StatusCode::OK);
-    }
     match reader.stream(start, end).await {
         Ok(stream) => builder
             .body(Body::from_stream(crate::metrics::count_served(
