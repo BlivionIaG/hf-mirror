@@ -512,6 +512,19 @@ async fn remove_segment(path: &Path) {
     }
 }
 
+/// Remove a cached range under its `.lock` lease, the one its download and eviction take, so
+/// a copy another request or node publishes meanwhile isn't deleted by path. With
+/// `only_expired`, only if it is still unverified past `UNVERIFIED_TTL` once the lease is held.
+/// Does nothing while the lease is busy (a download of it is running).
+async fn remove_range_locked(state: &SharedState, path: &Path, only_expired: bool) {
+    let Ok(Some(_lease)) = state.store.try_lease(&sibling(path, ".lock")).await else {
+        return;
+    };
+    if !only_expired || segment_state(path).await == Some(SegmentState::Expired) {
+        remove_segment(path).await;
+    }
+}
+
 /// Whether `name` is a cached range file (`<start>-<end>`).
 pub(crate) fn is_range_name(name: &str) -> bool {
     parse_range_name(name).is_some()
@@ -1389,7 +1402,7 @@ async fn fetch(
     };
     let path = xet.segment_path(&xorb, chunks);
     if segment_state(&path).await == Some(SegmentState::Expired) {
-        remove_segment(&path).await;
+        remove_range_locked(&state, &path, true).await;
     }
     let meta = FileMeta {
         commit: String::new(),
@@ -1628,8 +1641,26 @@ impl FileSource {
     }
 
     /// Cached ranges holding `term`'s chunks, downloading the range upstream serves them in if
-    /// needed (or joining the download of it already running, here or on another node).
+    /// needed (or joining the download of it already running, here or on another node). Their
+    /// indexed sizes must add up to the term's length: offsets into the file are computed from
+    /// those lengths, and the file hash alone doesn't vouch for them.
     async fn ensure_term(&self, term: &Term) -> Result<Vec<Piece>, String> {
+        let pieces = self.term_pieces(term).await?;
+        let size: u64 = pieces
+            .iter()
+            .flat_map(|p| p.entries())
+            .map(|e| e.size as u64)
+            .sum();
+        if size != term.unpacked_length as u64 {
+            return Err(format!(
+                "xorb {} chunks {}-{} hold {size} bytes, the reconstruction says {}",
+                term.hash, term.range.start, term.range.end, term.unpacked_length
+            ));
+        }
+        Ok(pieces)
+    }
+
+    async fn term_pieces(&self, term: &Term) -> Result<Vec<Piece>, String> {
         let xet = self.xet();
         if let Some(pieces) = xet.cover(&term.hash, term.range).await {
             return Ok(pieces);
@@ -1637,7 +1668,7 @@ impl FileSource {
         let info = self.fetch_info(&term.hash, term.range).await?;
         let path = xet.segment_path(&term.hash, info.range);
         if segment_state(&path).await == Some(SegmentState::Expired) {
-            remove_segment(&path).await;
+            remove_range_locked(&self.state, &path, true).await;
         }
         let bytes = info.url_range;
         let meta = FileMeta {
@@ -1933,6 +1964,21 @@ async fn send_term(
                     .map_err(|e| e.to_string())?
                     .map_err(|e| format!("{}: {e}", p.path.display()))?;
             if let Some(leaves) = leaves.as_deref_mut() {
+                // Data that doesn't match its own index went bad after it was cached: drop the
+                // range (markers and all) so the next request fetches a good copy.
+                if let Some(k) = hashes
+                    .iter()
+                    .zip(&entries[i..j])
+                    .position(|(h, e)| *h != e.hash)
+                {
+                    Metrics::inc(&state.metrics.xet_verify_failures);
+                    remove_range_locked(state, &p.path, false).await;
+                    return Err(format!(
+                        "chunk {} of {} does not match its index; range dropped",
+                        p.from as usize + i + k,
+                        p.path.display()
+                    ));
+                }
                 let sizes = entries[i..j].iter().map(|e| e.size as u64);
                 leaves.extend(hashes.into_iter().zip(sizes));
             }

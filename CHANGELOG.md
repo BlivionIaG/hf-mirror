@@ -2,8 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+- An unverified XET range found expired (older than 6 h) is deleted under its `.lock` lease, and only if it is still expired then. A copy just published by another request or node can no longer be deleted by path.
+
 ### Added
-- `xet_http_from_chunks` (`--xet-http-from-chunks`, `HF_MIRROR_XET_HTTP_FROM_CHUNKS`, default `false`): with `xet = true`, plain HTTP downloads of XET-backed files (llama.cpp, `curl`, `huggingface_hub` without `hf_xet`, `hf_transfer`…) are rebuilt from the chunk cache instead of downloaded a second time, whole, into `blobs/`. A file used by both `hf_xet` and plain clients is then stored and downloaded once. `Range` requests decode only the chunks they need. A response reaching the end of the file gets its last bytes only once the file's XET hash matches the chunks it actually sent (not range markers). The whole-file path is used when no reconstruction can be had, or when only the cached layout is available and needed chunks are missing. No new range fetch starts after the client disconnects. Enable it on every node sharing a cache. A copy already in `blobs/` is still served first. Prefetch and replication projects are unchanged. See [Plain HTTP from the chunk cache](docs/architecture.md#plain-http-from-the-chunk-cache-xet_http_from_chunks).
+- `xet_http_from_chunks` (`--xet-http-from-chunks`, `HF_MIRROR_XET_HTTP_FROM_CHUNKS`, default `false`): with `xet = true`, plain HTTP downloads of XET-backed files (llama.cpp, `curl`, `huggingface_hub` without `hf_xet`, `hf_transfer`…) are rebuilt from the chunk cache instead of downloaded a second time, whole, into `blobs/`. A file used by both `hf_xet` and plain clients is then stored and downloaded once. `Range` requests decode only the chunks they need. A response reaching the end of the file gets its last bytes only once the file's XET hash matches the chunks it actually sent (not range markers), and each term's chunk sizes must match its length in the reconstruction. A cached range whose data no longer matches its index is dropped so the next request refetches it. The whole-file path is used when no reconstruction can be had, or when only the cached layout is available and needed chunks are missing. No new range fetch starts after the client disconnects. Enable it on every node sharing a cache. A copy already in `blobs/` is still served first. Prefetch and replication projects are unchanged. See [Plain HTTP from the chunk cache](docs/architecture.md#plain-http-from-the-chunk-cache-xet_http_from_chunks).
 
 ## 0.4.0
 

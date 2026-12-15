@@ -27,9 +27,16 @@ struct Upstream {
     file_hash: String,
     down: AtomicBool,
     corrupt: AtomicBool,
+    /// Describe the file as two terms (chunks 0-1, then chunk 2) instead of one.
+    split: AtomicBool,
+    /// With `split`, declare term lengths that are wrong but add up to the right total.
+    misstate_lengths: AtomicBool,
     recon_calls: AtomicUsize,
     xorb_fetches: AtomicUsize,
 }
+
+/// Sizes of the file's three chunks.
+const CHUNK_SIZES: [usize; 3] = [1000, 5000, 700];
 
 /// One serialized chunk: 8-byte header + data (stored uncompressed, or as an LZ4 frame).
 fn serialize_chunk(data: &[u8], lz4: bool) -> Vec<u8> {
@@ -55,9 +62,23 @@ impl Upstream {
 
     fn recon(&self) -> serde_json::Value {
         let end = self.segment.len() - 1;
+        let terms = if self.split.load(Ordering::SeqCst) {
+            let first = CHUNK_SIZES[0] + CHUNK_SIZES[1];
+            let shift = if self.misstate_lengths.load(Ordering::SeqCst) {
+                500
+            } else {
+                0
+            };
+            serde_json::json!([
+                {"hash": XORB, "unpacked_length": first + shift, "range": {"start": 0, "end": 2}},
+                {"hash": XORB, "unpacked_length": CHUNK_SIZES[2] - shift, "range": {"start": 2, "end": 3}},
+            ])
+        } else {
+            serde_json::json!([{"hash": XORB, "unpacked_length": self.content.len(), "range": {"start": 0, "end": 3}}])
+        };
         serde_json::json!({
             "offset_into_first_range": 0,
-            "terms": [{"hash": XORB, "unpacked_length": self.content.len(), "range": {"start": 0, "end": 3}}],
+            "terms": terms,
             "fetch_info": {XORB: [{
                 "range": {"start": 0, "end": 3},
                 "url": format!("http://{}/xorbs/{XORB}?sig=presigned", self.addr()),
@@ -179,6 +200,8 @@ async fn upstream() -> Arc<Upstream> {
         file_hash: hash_hex(&file_hash(&leaves)),
         down: AtomicBool::new(false),
         corrupt: AtomicBool::new(false),
+        split: AtomicBool::new(false),
+        misstate_lengths: AtomicBool::new(false),
         recon_calls: AtomicUsize::new(0),
         xorb_fetches: AtomicUsize::new(0),
     });
@@ -593,13 +616,63 @@ async fn plain_http_from_chunks_checks_the_bytes_it_sends_not_range_markers() {
     let mut bytes = std::fs::read(&segment).unwrap();
     bytes[20] ^= 0xff;
     std::fs::write(&segment, bytes).unwrap();
-    let body = plain_get(&base, None).await.bytes().await;
-    let complete = matches!(&body, Ok(b) if b.len() == up.content.len());
-    assert!(!complete, "a corrupt file was sent in full");
     // A range that doesn't reach the end of the file isn't held back (as on the blob path).
     let resp = plain_get(&base, Some("bytes=2000-2999")).await;
     assert_eq!(resp.status(), 206);
     assert_eq!(resp.bytes().await.unwrap(), up.content[2000..3000]);
+    let body = plain_get(&base, None).await.bytes().await;
+    let complete = matches!(&body, Ok(b) if b.len() == up.content.len());
+    assert!(!complete, "a corrupt file was sent in full");
+
+    // The bad range is dropped, markers and all, so the next request gets a good copy.
+    wait_for(&segment, false).await;
+    assert!(!segment.with_extension("verified").exists());
+    assert_eq!(
+        plain_get(&base, None).await.bytes().await.unwrap(),
+        up.content
+    );
+    assert_eq!(up.xorb_fetches.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn plain_http_from_chunks_slices_ranges_at_checked_term_offsets() {
+    // Two terms, honest lengths: ranges spanning, inside and at the end of them are right,
+    // including a suffix range whose first term is only needed for the hash.
+    let up = upstream().await;
+    up.split.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&up, dir.path(), |c| c.xet_http_from_chunks = true).await;
+    let n = up.content.len();
+    let resp = plain_get(&base, Some("bytes=-500")).await;
+    assert_eq!(resp.status(), 206);
+    assert_eq!(resp.bytes().await.unwrap(), up.content[n - 500..]);
+    for (range, a, b) in [("bytes=5500-6499", 5500, 6500), ("bytes=0-99", 0, 100)] {
+        let resp = plain_get(&base, Some(range)).await;
+        assert_eq!(resp.bytes().await.unwrap(), up.content[a..b], "{range}");
+    }
+    assert_eq!(
+        plain_get(&base, None).await.bytes().await.unwrap(),
+        up.content
+    );
+
+    // Lengths that add up to the right total but put the term boundary 500 bytes late (the
+    // last term "starts" at 6500 instead of 6000). Without a size check per term, `bytes=-200`
+    // gets the right number of bytes from the wrong offset (chunk 2's first 200 bytes instead
+    // of its last 200), and the chunks still hash to the file.
+    let up = upstream().await;
+    up.split.store(true, Ordering::SeqCst);
+    up.misstate_lengths.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&up, dir.path(), |c| c.xet_http_from_chunks = true).await;
+    let body = plain_get(&base, Some("bytes=-200")).await.bytes().await;
+    assert!(
+        !matches!(&body, Ok(b) if b.len() == 200),
+        "bytes at unchecked offsets were sent in full: {:?}",
+        body.map(|b| b == up.content[n - 200..])
+    );
+    let body = plain_get(&base, None).await.bytes().await;
+    assert!(!matches!(&body, Ok(b) if b.len() == n));
+    assert!(!blobs_used(dir.path()));
 }
 
 #[tokio::test]
