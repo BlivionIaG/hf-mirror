@@ -30,6 +30,12 @@ revision_ttl_secs = 60
 # Unset = no limit. Env: HF_MIRROR_MAX_CACHE_SIZE.
 # max_cache_size = "2TB"
 
+# Delete cached files (full files and XET chunk ranges) nobody has used for
+# this long, even under max_cache_size: "30d", "12h", "2w" (at least "1h").
+# Files pinned by a replication project are kept. Unset = files only go when
+# max_cache_size needs the space. Env: HF_MIRROR_MAX_IDLE.
+# max_idle = "30d"
+
 # Parallel upstream downloads on this node.
 max_concurrent_downloads = 8
 
@@ -49,6 +55,12 @@ allowed_hosts = []
 # Files sharing chunks (new revisions, fine-tunes) only download what changed.
 # Enabled by default; set to false (or HF_MIRROR_XET=false) to serve whole files over plain HTTP.
 xet = true
+
+# With xet = true, also serve plain HTTP downloads of XET files (llama.cpp,
+# curl, huggingface_hub without hf_xet...) from the chunk cache, rebuilding the
+# file from its xorb ranges, instead of keeping a second, whole copy in blobs/.
+# Default: false (or HF_MIRROR_XET_HTTP_FROM_CHUNKS=true).
+# xet_http_from_chunks = true
 
 # URL clients use to reach the mirror, used to build the XET URLs handed to
 # them. Default: http:// + the Host header of the request. Set it when a TLS

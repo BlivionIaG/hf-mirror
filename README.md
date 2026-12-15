@@ -8,7 +8,7 @@ A small, single-binary cache for the Hugging Face Hub. Point every machine on yo
 </picture>
 
 - **Works with the official tools.** `huggingface_hub`, `hf download`, `transformers`, `diffusers`, vLLM, etc. You just set `HF_ENDPOINT`.
-- **XET-backed repos supported.** Most of the Hub is stored on XET now. The mirror acts as the XET storage server for `hf_xet` clients by default, caching deduplicated chunk ranges so a new revision or a fine-tune that shares most of its weights with something already cached only downloads the chunks that changed. Chunks are checked against the file's XET hash, and plain HTTP clients (or mirrors run with `xet = false` / `--no-xet` / `HF_MIRROR_XET=false`) still download whole verified files over HTTP so nothing bypasses the mirror.
+- **XET-backed repos supported.** Most of the Hub is stored on XET now. The mirror acts as the XET storage server for `hf_xet` clients by default, caching deduplicated chunk ranges so a new revision or a fine-tune that shares most of its weights with something already cached only downloads the chunks that changed. Chunks are checked against the file's XET hash, and plain HTTP clients (or mirrors run with `xet = false` / `--no-xet` / `HF_MIRROR_XET=false`) still download whole verified files over HTTP so nothing bypasses the mirror. With `xet_http_from_chunks` (`HF_MIRROR_XET_HTTP_FROM_CHUNKS=true`), those plain HTTP downloads are rebuilt from the chunk cache too, so a file pulled by both kinds of clients is stored and downloaded once.
 - **Integrity checked.** Each file is verified against the Hub's checksum before it's cached (sha256 for LFS/XET files, git sha1 for regular files). A corrupt download is thrown away and never served as complete.
 - **Streams while downloading.** The first client gets bytes as they arrive. Other clients asking for the same file at the same time join the same download, and range requests work too.
 - **Resumable.** Interrupted downloads continue from the partial file.
@@ -51,9 +51,11 @@ Everything works without a config file. Settings come from flags, environment va
 | `--hf-token` | `HF_TOKEN` | none | Used for gated/private repos when the client sends no token |
 | `--offline` | `HF_MIRROR_OFFLINE` | `false` | Serve from cache only |
 | `--max-cache-size` | `HF_MIRROR_MAX_CACHE_SIZE` | none | Size limit for cached files (`2TB`, `500GiB`); least recently used, unpinned files are evicted past it |
+| `--max-idle` | `HF_MIRROR_MAX_IDLE` | none | Delete cached files not used for this long (`30d`, `12h`, `2w`; at least `1h`), whatever the cache size; pinned files are kept |
 | `--admin-token` | `HF_MIRROR_ADMIN_TOKEN` | none | Enables the admin API and MCP endpoint (16+ chars) |
 | `--allowed-hosts` | `HF_MIRROR_ALLOWED_HOSTS` | none | Extra host names clients use in `HF_ENDPOINT` (comma-separated, `*.example.com` ok) |
 | `--xet` | `HF_MIRROR_XET` | `true` | Chunk-level XET cache for `hf_xet` clients (`--no-xet` or `HF_MIRROR_XET=false` disables) |
+| `--xet-http-from-chunks` | `HF_MIRROR_XET_HTTP_FROM_CHUNKS` | `false` | With XET on, serve plain HTTP downloads of XET files (llama.cpp, curl…) from the chunk cache instead of a second, whole copy in `blobs/` |
 | `--public-url` | `HF_MIRROR_PUBLIC_URL` | none | URL clients reach the mirror at, for XET URLs behind a TLS reverse proxy |
 | `--project-storage` | `HF_MIRROR_PROJECT_STORAGE` | `shared` | Where replication projects keep their files: `shared`, `directories` (`stores/<project>/`, any filesystem), `datasets` (one ZFS dataset per project, see [docs/zfs.md](docs/zfs.md#per-project-datasets)) |
 | `--config` | `HF_MIRROR_CONFIG` | none | TOML file: also `revision_ttl_secs`, `max_concurrent_downloads`, `[access]`, `[[projects]]` |
@@ -137,6 +139,8 @@ Set `HF_MIRROR_MAX_CACHE_SIZE=2TB` (or `max_cache_size` in the config file) and 
 
 - files pinned by a replication project (including what a running sync just fetched);
 - files used in the last 10 minutes, downloads in progress, and their partial files.
+
+To also drop files nobody uses any more, set `HF_MIRROR_MAX_IDLE=30d` (or `max_idle` in the config file). At least once an hour the mirror then deletes cached files (full files and XET chunk ranges) not used for that long, whether or not the cache is over its size limit, and abandoned partial downloads; it works with or without `max_cache_size`, under the same rules as above (pinned, in-use and locked files stay). "Used" means served, prefetched or synced: the mirror records it in the file's modification time, so it works with `atime=off`.
 
 An evicted file is simply downloaded again the next time someone asks for it. If pinned files alone exceed the limit, the mirror logs a warning and `GET /_mirror/stats` shows it; `POST /_mirror/evict` runs a pass immediately and reports what it freed.
 

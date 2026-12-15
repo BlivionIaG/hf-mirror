@@ -40,7 +40,7 @@ flowchart LR
 | `src/evict.rs` | Cache size limit: LRU eviction of unpinned blobs and XET chunk ranges |
 | `src/localtime.rs` | Local calendar time (date + minute) for project schedules, via the C library's `localtime_r` |
 | `src/projects.rs` | Replication projects: definitions, quota, daily schedule, bandwidth limit, sync runs and pins |
-| `src/xet.rs` | XET chunk cache: token route, CAS endpoints (reconstructions, xorb ranges), sealed tokens, chunk parsing, XET hashing and verification |
+| `src/xet.rs` | XET chunk cache: token route, CAS endpoints (reconstructions, xorb ranges), sealed tokens, chunk parsing, XET hashing and verification, whole files rebuilt from chunks for plain HTTP clients (`xet_http_from_chunks`) |
 
 ## Cache layout
 
@@ -189,6 +189,7 @@ Most Hub repos now store large files in XET: files are cut into content-defined 
 The mirror never relays upstream's XET headers or tokens, from resolve or from `/api` (a token would be made from the mirror's `HF_TOKEN`, and the client would then bypass the mirror). What happens instead depends on `xet`:
 
 - **`xet = true` (default): chunk-level XET cache.** The mirror plays the XET CAS server for `hf_xet` clients, below.
+- **`xet = true` with `xet_http_from_chunks = true`:** plain HTTP clients are served from that chunk cache too, rebuilding the file from its xorb ranges (see [Plain HTTP from the chunk cache](#plain-http-from-the-chunk-cache-xet_http_from_chunks)).
 - **`xet = false`: whole files.** `huggingface_hub` treats the file as a normal HTTP download and GETs it from the mirror. `xetHash` is removed from every JSON API answer too (listings, `paths-info`, cached or not), because recent `huggingface_hub` versions use them to skip the HEAD. Upstream, the mirror downloads the file through the Hub's XET bridge (the resolve URL redirects there and serves the reassembled file over plain HTTP). The etag is still the file's sha256, so verification works as for LFS.
 
 ## XET chunk cache
@@ -223,7 +224,46 @@ sequenceDiagram
 - **Protocol coverage.** Read-only: reconstructions (`v1` and `v2`, with `Range`) and range fetches. Uploads, shard and global-dedup queries are not served, and `xet-write-token` is refused like every other write. The mirror asks upstream for `v1` reconstructions.
 - **Eviction.** A range with its `.hashes`/`.verified` siblings is the unit: deleting one only means the next request downloads it again. `xet/recon/` and `xet/bind/` are small and can be kept.
 
-Plain HTTP clients (no `hf_xet`) keep using the whole-file path, and the two caches are separate: a file in `blobs/` isn't reused for XET clients, and cached chunks aren't used to rebuild a file for HTTP clients.
+By default, plain HTTP clients (no `hf_xet`) keep using the whole-file path, and the two caches are separate: a file in `blobs/` isn't reused for XET clients, and cached chunks aren't used to rebuild a file for HTTP clients. With `xet_http_from_chunks`, they are, see below.
+
+### Plain HTTP from the chunk cache (`xet_http_from_chunks`)
+
+With `xet = true` and `xet_http_from_chunks = true`, a plain `GET` on a resolve URL for a file that has an XET hash is answered from the chunk cache, so a file used by both kinds of clients is stored (and downloaded) once:
+
+```mermaid
+sequenceDiagram
+    participant C as HTTP client (llama.cpp, curl…)
+    participant M as hf-mirror
+    participant H as Hub + XET CAS
+    C->>M: GET resolve (maybe Range)
+    M->>M: metadata, as for any file
+    alt blobs/<etag> exists
+        M-->>C: from blobs/ (as before)
+    else
+        M->>H: xet-read-token + reconstruction (or xet/recon/ when offline / upstream down)
+        loop terms covering the requested bytes, 4 ahead
+            M->>M: cover() the term from xet/xorbs/
+            opt missing
+                M->>H: fetch the xorb range (open_object, shared with hf_xet clients and nodes)
+            end
+            M-->>C: chunks decompressed in order, cut to the requested bytes
+        end
+    end
+```
+
+- **Same machinery as for `hf_xet` clients.** The reconstruction is asked for with the client's own token, or the mirror's (`upstream_token`, as the token route does). It is stored in `xet/recon/` and the repo bound to the file. Missing ranges are downloaded with `open_object` + `Check::XetChunks` into `xet/xorbs/`, under the same `.lock` lease that `hf_xet` clients and other nodes use, so a range is fetched once whoever asks. Fetch URLs older than the reconstruction TTL are refreshed before a range is downloaded, so long files outlive presigned URLs.
+- **Streaming.** Ranges are made available in reconstruction order, up to 4 ahead of the one being sent. Serialized chunks are read from the cached range files, decompressed on a blocking thread in batches of at most 2 MiB serialized and 4 MiB decoded (or one chunk), size-checked against `.hashes`, and cut to the requested bytes. For a slow client, up to 4 decoded batches wait in the queue, plus the one waiting to enter it (or held back at the end of the file) and the one being decoded: about 24 MiB, more only for a single oversized chunk. A range download isn't started for a client known to have left, even for a term it had already picked up (checked just before `open_object`). One that has started runs to completion and stays cached, like any other. A `Range` request only reads and decodes the chunks that overlap it, using the chunk sizes in `.hashes`.
+- **Integrity.** Same rules as the blob path. Every chunk must decompress to its indexed size.
+  - **Offsets.** Each term's indexed chunk sizes must add up to the length the reconstruction gives it, since offsets into the file are computed from those lengths. The file hash covers the chunks and their order, not where a term starts. Every term a response reads is checked, and a response reaching the end of the file reads (or checks) all of them. A response that ends before the end of the file positions itself with the lengths of the terms before it, uncached ones included, as an `hf_xet` client would.
+  - **End of file.** A response reaching the end of the file hashes each chunk as it decodes it, and holds back its last bytes until the file's XET hash matches the chunks it actually sent, followed by the stored hashes (`.hashes`) of the chunks before its first byte. This doesn't rely on `.verified` markers, which cover a whole range while only the chunks of the file that verified it were hashed. It also doesn't rely on the cache's state at the end: a range replaced mid-response can't vouch for bytes already sent, and neither can a layout listing the right chunks in the wrong order.
+  - **Failures.** A decoded chunk that doesn't match its own `.hashes` entry means the range went bad after it was cached. That range is deleted, markers and all, under its `.lock` lease, and the response fails, so the next request fetches a good copy. Any other mismatch fails the response and `verify_file` drops the unverified ranges involved. Either way no client receives a complete-looking corrupt file.
+  - **Mid-file ranges.** A response that ends before the end of the file is sent from parse-checked chunks, like a mid-file range of an in-progress `.part` on the blob path.
+- **Expired ranges** (unverified past 6 h) are deleted under their `.lock` lease and only if still expired once it is held, here and for `hf_xet` fetches, so a copy just published by another request or node isn't removed by path.
+- **Credentials.** As on the token route, the reconstruction is asked for with the caller's token (or the mirror's), and reused for 10 minutes per file, repo and token scope. Within that window, chunks already cached are served without asking upstream again, as cached blobs are (allow/deny rules are still checked on every request).
+- **Fallback.** If no reconstruction can be had (upstream refuses the token or the reconstruction, or offline / upstream down without one cached for this repo), the request takes the whole-file path, which still works. The same happens when the only layout is the cached one (no fetch URLs) and a chunk the response needs is missing: the whole-file path answers 504 when offline instead of a response cut short. A copy already in `blobs/` is always preferred.
+- **Interrupted responses.** No new range fetch starts once the client is gone, including the fetches of the chunks before a suffix range's first byte (needed for its hash). Fetches already started finish, for whoever else reads them. Ranges already fetched stay cached, and the rest is fetched when the file is asked for again. Unlike the blob path, the download doesn't continue for the whole file after the client leaves.
+- **Mixed nodes.** A file served this way may only exist as chunks. A node sharing the cache without `xet_http_from_chunks` (an older version, or the setting off) downloads it whole from upstream on a plain HTTP request, and can't serve it while upstream is down. Enable the setting on every node behind the same VIP. When turning it off, expect plain HTTP clients to fill `blobs/` again.
+- **Not covered.** HEAD is unchanged. Prefetch and replication projects still store whole files in `blobs/`.
 
 ## Integrity
 
@@ -283,7 +323,7 @@ Both are enabled only when `admin_token` is set, and both check it on every requ
 | Delete project | `DELETE /_mirror/projects/{name}` | (none) | Unpins; blobs stay in the cache |
 | Sync project | `POST /_mirror/projects/{name}/sync` | `sync_project` | Runs now, ignoring the window |
 | Disk usage | `GET /_mirror/usage[?limit=&repo=]` | `disk_usage` | Filesystem free space, cache used vs `max_cache_size` and room left, pinned vs evictable, quota left per project, bytes per repo (largest first). A blob shared by two repos counts for each; `cache.blob_bytes` is the real total. The XET chunk cache (`cache.xet_ranges`, `cache.xet_bytes`) is shared by all repos and counted in `used_bytes` |
-| Evict | `POST /_mirror/evict` | (none) | One eviction pass now; needs `max_cache_size` |
+| Evict | `POST /_mirror/evict` | (none) | One eviction pass now; needs `max_cache_size` or `max_idle` |
 
 **Prefetch** resolves the revision to a commit (`/api/{type}s/{repo}/revision/{rev}`) and lists files with the paginated `/tree/{commit}?recursive=true` endpoint (following `Link: rel="next"`). It filters by `include` patterns (fnmatch, like `allow_patterns` in `huggingface_hub`) and then runs the same `ensure_cached` path a client download would: access check, metadata, lock, download, verify, publish. Up to `max_concurrent_downloads` files run at once. Prefetching a repo that's already cached costs only metadata calls. An identical prefetch that is still running is returned instead of started twice, and files being downloaded by a client (or another node) are joined, not repeated.
 
@@ -313,12 +353,13 @@ While a sync runs, every fetched file is also appended to `pins.json`'s `pending
 
 ## Eviction
 
-With `max_cache_size` set, `src/evict.rs` runs a pass every minute on each node. A pass takes `meta/evict.lock` (lease), so only one node evicts at a time, then:
+With `max_cache_size` or `max_idle` set, `src/evict.rs` runs a pass every minute on each node (skipped as described below). A pass takes `meta/evict.lock` (lease), so only one node evicts at a time, then:
 
 1. scans `blobs/` and `xet/xorbs/<xx>/<xorb>/`: complete blobs, XET ranges and their `.part` files. Usage counts all of them; an XET range counts with its `.hashes` and `.verified` siblings, and is deleted with them as one unit. `xet/recon`, `xet/bind` and `xet/secret` are small metadata and never deleted;
-2. if usage is over the limit: deletes `.part` files with no live lock that nobody has written for 24 h, then sorts unpinned blobs and XET ranges together by mtime and deletes the oldest until usage is under 90% of the limit. Each one is deleted while holding its `.lock` lease (a live lock skips it; a stale one left by a crash is taken over), with its mtime checked again first, and blobs used in the last 10 minutes are kept (the check allows for the 5-minute touch interval).
+2. with `max_idle`: deletes `.part` files with no live lock that nobody has written for 24 h, then every unpinned blob and XET range whose mtime is older than `max_idle`, under its `.lock` lease with the mtime checked again first, whatever the usage;
+3. if usage is (still) over the limit: deletes `.part` files with no live lock that nobody has written for 24 h, then sorts unpinned blobs and XET ranges together by mtime and deletes the oldest until usage is under 90% of the limit. Each one is deleted while holding its `.lock` lease (a live lock skips it; a stale one left by a crash is taken over), with its mtime checked again first, and blobs used in the last 10 minutes are kept (the check allows for the 5-minute touch interval).
 
-**Skipped scans.** Scanning stats every cached file, which is slow on NFS once there are many XET ranges. After a pass, a node estimates usage as "what the pass left + bytes this node has written into downloads since, finished or not" and skips the next passes while that stays under 90% of the limit, for at most 10 minutes (other nodes' downloads aren't in its estimate). `POST /_mirror/evict` always runs a full pass.
+**Skipped scans.** Scanning stats every cached file, which is slow on NFS once there are many XET ranges. After a pass, a node estimates usage as "what the pass left + bytes this node has written into downloads since, finished or not" and skips the next passes while that stays under 90% of the limit, for at most 10 minutes (other nodes' downloads aren't in its estimate). With `max_idle` and no size limit, a node scans once an hour (idle files can't appear faster than that matters). `POST /_mirror/evict` always runs a full pass.
 
 **Last used = mtime.** `atime` is usually off (and is off in the recommended ZFS setup), so the mirror bumps a blob's (or XET range's) mtime itself when it serves it or a prefetch finds it cached, at most every 5 minutes per blob, and again every 5 minutes during a long transfer. When the mtime is old, the bump happens under the blob's `.lock` lease, the one eviction takes, so a node never starts reading (or pins) a blob another node is deleting at that moment. A freshly downloaded blob's mtime is its download time. Nothing else depends on blob mtimes (integrity is the content hash, and readers compare inode numbers).
 

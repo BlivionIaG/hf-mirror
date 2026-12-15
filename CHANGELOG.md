@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- An unverified XET range found expired (older than 6 h) is deleted under its `.lock` lease, and only if it is still expired then. A copy just published by another request or node can no longer be deleted by path.
+
+### Added
+- `max_idle` (`--max-idle`, `HF_MIRROR_MAX_IDLE`, e.g. `30d`; at least `1h`): delete cached files (blobs and XET chunk ranges) not used for that long, whatever the cache size, plus abandoned partial downloads. Works alone or with `max_cache_size` (idle files go first, then least recently used ones while still over the limit). Same safety rules as size eviction: files pinned by a replication project, held by a live lock or used since the scan are kept, and the mtime is re-checked under the file's lock before deleting. With `max_idle` alone the cache is scanned at most once an hour. `POST /_mirror/evict` reports `max_idle_secs`, `expired_idle_blobs` and `expired_idle_bytes`, and `GET /_mirror/stats` shows `max_idle_secs`.
+- `xet_http_from_chunks` (`--xet-http-from-chunks`, `HF_MIRROR_XET_HTTP_FROM_CHUNKS`, default `false`): with `xet = true`, plain HTTP downloads of XET-backed files (llama.cpp, `curl`, `huggingface_hub` without `hf_xet`, `hf_transfer`…) are rebuilt from the chunk cache instead of downloaded a second time, whole, into `blobs/`. A file used by both `hf_xet` and plain clients is then stored and downloaded once. `Range` requests decode only the chunks they need. A response reaching the end of the file gets its last bytes only once the file's XET hash matches the chunks it actually sent (not range markers), and each term's chunk sizes must match its length in the reconstruction. A cached range whose data no longer matches its index is dropped so the next request refetches it. The whole-file path is used when no reconstruction can be had, or when only the cached layout is available and needed chunks are missing. No new range fetch starts after the client disconnects. Enable it on every node sharing a cache. A copy already in `blobs/` is still served first. Prefetch and replication projects are unchanged. See [Plain HTTP from the chunk cache](docs/architecture.md#plain-http-from-the-chunk-cache-xet_http_from_chunks).
+
 ## 0.4.0
 
 0.3.0 was never tagged, so this is the first release since 0.2.0 and includes the 0.3.0 changes below. Upgrading from 0.2.0 needs no config change: `project_storage` defaults to `shared`, which keeps today's layout, and the cache directory format is unchanged.

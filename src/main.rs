@@ -36,6 +36,9 @@ struct Cli {
     /// Evict least recently used, unpinned files past this size (e.g. `2TB`).
     #[arg(long, env = "HF_MIRROR_MAX_CACHE_SIZE", value_parser = hf_mirror::projects::ByteSize::parse)]
     max_cache_size: Option<hf_mirror::projects::ByteSize>,
+    /// Delete unpinned cached files not used for this long (e.g. `30d`), whatever the size.
+    #[arg(long, env = "HF_MIRROR_MAX_IDLE", value_parser = hf_mirror::config::Age::parse)]
+    max_idle: Option<hf_mirror::config::Age>,
     /// Serve XET files chunk by chunk to hf_xet clients, caching deduplicated chunks
     /// (enabled by default; pass `--xet=false`, `--no-xet`, or `HF_MIRROR_XET=false` to disable).
     #[arg(
@@ -49,6 +52,15 @@ struct Cli {
     /// Disable the chunk-level XET cache and serve all files whole over HTTP.
     #[arg(long, overrides_with = "xet")]
     no_xet: bool,
+    /// With XET on, serve plain HTTP downloads of XET files from the chunk cache instead of
+    /// keeping a second, whole copy in blobs/.
+    #[arg(
+        long,
+        env = "HF_MIRROR_XET_HTTP_FROM_CHUNKS",
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    xet_http_from_chunks: Option<bool>,
     /// URL clients use to reach the mirror (for XET URLs), e.g. https://hf.example.com.
     #[arg(long, env = "HF_MIRROR_PUBLIC_URL")]
     public_url: Option<String>,
@@ -116,22 +128,39 @@ async fn main() -> anyhow::Result<()> {
     if cli.max_cache_size.is_some() {
         config.max_cache_size = cli.max_cache_size;
     }
+    if cli.max_idle.is_some() {
+        config.max_idle = cli.max_idle;
+    }
+    if let Some(idle) = config.max_idle {
+        if idle.0 < hf_mirror::evict::MIN_IDLE {
+            anyhow::bail!(
+                "max_idle must be at least {} minutes",
+                hf_mirror::evict::MIN_IDLE.as_secs() / 60
+            );
+        }
+    }
     if cli.no_xet {
         config.xet = false;
     } else if let Some(xet) = cli.xet {
         config.xet = xet;
+    }
+    if let Some(v) = cli.xet_http_from_chunks {
+        config.xet_http_from_chunks = v;
     }
     if cli.public_url.is_some() {
         config.public_url = cli.public_url;
     }
     info!(
         "xet chunk cache: {}",
-        if config.xet {
-            "enabled"
-        } else {
-            "disabled (whole files over HTTP)"
+        match (config.xet, config.xet_http_from_chunks) {
+            (true, true) => "enabled, also for plain HTTP downloads",
+            (true, false) => "enabled",
+            (false, _) => "disabled (whole files over HTTP)",
         }
     );
+    if config.xet_http_from_chunks && !config.xet {
+        tracing::warn!("xet_http_from_chunks has no effect with xet disabled");
+    }
     if cli.admin_token.is_some() {
         config.admin_token = cli.admin_token;
     }
@@ -165,6 +194,12 @@ async fn main() -> anyhow::Result<()> {
             max.0
         ),
         None => info!("no cache size limit (set HF_MIRROR_MAX_CACHE_SIZE to enable eviction)"),
+    }
+    if let Some(idle) = config.max_idle {
+        info!(
+            "idle expiry: unpinned files not used for {} are deleted",
+            fmt_age(idle.0)
+        );
     }
     info!("project storage: {}", config.project_storage.name());
     if config.access.allow.is_empty() && config.access.deny.is_empty() {
@@ -264,6 +299,17 @@ async fn serve(
     }
 }
 
+/// `30d`, `12h`, `90m` or `45s`: the largest unit that divides the duration exactly.
+fn fmt_age(d: Duration) -> String {
+    let s = d.as_secs();
+    for (unit, n) in [("d", 86400), ("h", 3600), ("m", 60)] {
+        if s.is_multiple_of(n) {
+            return format!("{}{unit}", s / n);
+        }
+    }
+    format!("{s}s")
+}
+
 /// Ctrl-C, or SIGTERM (what `docker stop` and systemd send; as PID 1 in a container the
 /// process would otherwise ignore it and be killed 10 s later).
 async fn shutdown_signal() {
@@ -305,6 +351,28 @@ mod tests {
 
         let cli = Cli::try_parse_from(["hf-mirror", "--no-xet"]).unwrap();
         assert!(cli.no_xet);
+    }
+
+    #[test]
+    fn cli_xet_http_from_chunks() {
+        let cli = Cli::try_parse_from(["hf-mirror"]).unwrap();
+        assert_eq!(cli.xet_http_from_chunks, None);
+        let cli = Cli::try_parse_from(["hf-mirror", "--xet-http-from-chunks"]).unwrap();
+        assert_eq!(cli.xet_http_from_chunks, Some(true));
+        let cli = Cli::try_parse_from(["hf-mirror", "--xet-http-from-chunks=false"]).unwrap();
+        assert_eq!(cli.xet_http_from_chunks, Some(false));
+    }
+
+    #[test]
+    fn cli_max_idle() {
+        let cli = Cli::try_parse_from(["hf-mirror"]).unwrap();
+        assert_eq!(cli.max_idle, None);
+        let cli = Cli::try_parse_from(["hf-mirror", "--max-idle", "30d"]).unwrap();
+        assert_eq!(cli.max_idle.map(|a| a.0.as_secs()), Some(30 * 86400));
+        assert!(Cli::try_parse_from(["hf-mirror", "--max-idle", "30"]).is_err());
+        assert_eq!(fmt_age(Duration::from_secs(30 * 86400)), "30d");
+        assert_eq!(fmt_age(Duration::from_secs(36 * 3600)), "36h");
+        assert_eq!(fmt_age(Duration::from_secs(90)), "90s");
     }
 
     #[test]
