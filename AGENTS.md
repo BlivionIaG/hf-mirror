@@ -4,7 +4,7 @@ hf-mirror is a single Rust binary (axum + reqwest) that caches the Hugging Face 
 
 - `src/hub.rs`: Hub URL parsing (`resolve` paths, `/api/{models,datasets,spaces}/…`). Validates every path segment, so nothing user-controlled reaches the filesystem unchecked.
 - `src/store.rs`: on-disk layout, metadata cache, blob download coordination (lock file + lease), checksum verification, and tailing readers.
-- `src/xet.rs`: chunk-level XET cache (`xet = true`): token route, the mirror's CAS endpoints (reconstructions, xorb ranges), sealed tokens/URLs, chunk parsing and XET hashing, file-level verification.
+- `src/xet.rs`: chunk-level XET cache (`xet = true`): token route, the mirror's CAS endpoints (reconstructions, xorb ranges), sealed tokens/URLs, chunk parsing and XET hashing, file-level verification, and rebuilding whole files from cached chunks for plain HTTP clients (`xet_http_from_chunks`).
 - `src/server.rs`: HTTP handlers. Resolve metadata (upstream HEAD, or cache when offline), background download task, `/api` proxy + cache.
 - `src/access.rs` + `src/glob.rs`: allow/deny rules (case-insensitive globs); `src/hosts.rs`: `Host` allowlist.
 - `src/admin.rs` + `src/mcp.rs`: admin API (`/_mirror/*`) and the MCP tools over it. `src/projects.rs`: replication projects (pins, quota, schedule via `src/localtime.rs`). `src/evict.rs`: LRU eviction. `src/usage.rs`: disk usage.

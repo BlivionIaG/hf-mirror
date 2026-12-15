@@ -630,27 +630,7 @@ fn index_segment(mut r: impl Read, total: u64, chunks: u32) -> Result<Vec<u8>, S
     let mut consumed = 0u64;
     let mut compressed = Vec::new();
     for i in 0..chunks {
-        let mut header = [0u8; 8];
-        r.read_exact(&mut header)
-            .map_err(|e| format!("chunk {i}: truncated header: {e}"))?;
-        let version = header[0];
-        let clen = u32::from_le_bytes([header[1], header[2], header[3], 0]);
-        let scheme = header[4];
-        let ulen = u32::from_le_bytes([header[5], header[6], header[7], 0]);
-        if version != 0 {
-            return Err(format!("chunk {i}: unknown chunk version {version}"));
-        }
-        compressed.clear();
-        compressed.resize(clen as usize, 0);
-        r.read_exact(&mut compressed)
-            .map_err(|e| format!("chunk {i}: truncated data: {e}"))?;
-        let data = decompress(scheme, &compressed, ulen).map_err(|e| format!("chunk {i}: {e}"))?;
-        if data.len() != ulen as usize {
-            return Err(format!(
-                "chunk {i}: decompressed to {} bytes, header says {ulen}",
-                data.len()
-            ));
-        }
+        let (data, clen, ulen) = read_chunk(&mut r, &mut compressed, i)?;
         index.extend_from_slice(&chunk_hash(&data));
         index.extend_from_slice(&ulen.to_le_bytes());
         index.extend_from_slice(&(clen + 8).to_le_bytes());
@@ -663,6 +643,54 @@ fn index_segment(mut r: impl Read, total: u64, chunks: u32) -> Result<Vec<u8>, S
         ));
     }
     Ok(index)
+}
+
+/// Read serialized chunk number `i`: its data (decompressed to exactly its declared size),
+/// compressed length and size. `compressed` is a scratch buffer.
+fn read_chunk(
+    r: &mut impl Read,
+    compressed: &mut Vec<u8>,
+    i: u32,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let mut header = [0u8; 8];
+    r.read_exact(&mut header)
+        .map_err(|e| format!("chunk {i}: truncated header: {e}"))?;
+    let version = header[0];
+    let clen = u32::from_le_bytes([header[1], header[2], header[3], 0]);
+    let scheme = header[4];
+    let ulen = u32::from_le_bytes([header[5], header[6], header[7], 0]);
+    if version != 0 {
+        return Err(format!("chunk {i}: unknown chunk version {version}"));
+    }
+    compressed.clear();
+    compressed.resize(clen as usize, 0);
+    r.read_exact(compressed)
+        .map_err(|e| format!("chunk {i}: truncated data: {e}"))?;
+    let data = decompress(scheme, compressed, ulen).map_err(|e| format!("chunk {i}: {e}"))?;
+    if data.len() != ulen as usize {
+        return Err(format!(
+            "chunk {i}: decompressed to {} bytes, header says {ulen}",
+            data.len()
+        ));
+    }
+    Ok((data, clen, ulen))
+}
+
+/// The data of serialized chunks whose sizes (from their `.hashes`) are `sizes`, concatenated.
+fn decode_chunks(mut serialized: &[u8], sizes: &[u32]) -> Result<bytes::Bytes, String> {
+    let mut out = Vec::with_capacity(sizes.iter().map(|&s| s as usize).sum());
+    let mut compressed = Vec::new();
+    for (i, &size) in sizes.iter().enumerate() {
+        let (data, _, ulen) = read_chunk(&mut serialized, &mut compressed, i as u32)?;
+        if ulen != size {
+            return Err(format!("chunk {i}: {ulen} bytes, its index says {size}"));
+        }
+        out.extend_from_slice(&data);
+    }
+    if !serialized.is_empty() {
+        return Err(format!("{} trailing bytes after chunks", serialized.len()));
+    }
+    Ok(out.into())
 }
 
 fn decompress(scheme: u8, data: &[u8], ulen: u32) -> Result<Vec<u8>, String> {
@@ -765,60 +793,10 @@ pub async fn token(
         );
     };
     let scope = state.auth_scope(&headers);
-    let mut upstream: Option<(String, String, u64)> = None;
-    if !state.config.offline {
-        let url = format!(
-            "{}/api/{}/{repo}/xet-read-token/{rev}",
-            state.config.upstream,
-            t.plural()
-        );
-        let mut req = state.api_client.get(&url);
-        if let Some(auth) = state.upstream_auth(&headers, true) {
-            req = req.header(header::AUTHORIZATION, auth);
-        }
-        match state.metrics.upstream(req).await {
-            Ok(resp) if resp.status().is_success() => {
-                let h = resp.headers().clone();
-                let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
-                let body: serde_json::Value = match resp.json().await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        state.metrics.body_error(&e);
-                        serde_json::Value::default()
-                    }
-                };
-                let cas = body["casUrl"]
-                    .as_str()
-                    .map(str::to_string)
-                    .or_else(|| get("x-xet-cas-url"));
-                let tok = body["accessToken"]
-                    .as_str()
-                    .map(str::to_string)
-                    .or_else(|| get("x-xet-access-token"));
-                let exp = body["exp"]
-                    .as_u64()
-                    .or_else(|| get("x-xet-token-expiration")?.parse().ok());
-                match (cas, tok, exp) {
-                    (Some(cas), Some(tok), Some(exp)) => {
-                        upstream = Some((cas.trim_end_matches('/').to_string(), tok, exp))
-                    }
-                    _ => warn!("upstream xet token response for {repo} is missing fields"),
-                }
-            }
-            Ok(resp) if resp.status().is_client_error() => {
-                debug!(
-                    "relaying upstream {} for xet token of {repo}",
-                    resp.status()
-                );
-                return relay_error(resp);
-            }
-            Ok(resp) => warn!(
-                "upstream returned {} for xet token of {repo}",
-                resp.status()
-            ),
-            Err(e) => warn!("upstream unreachable for xet token of {repo}: {e}"),
-        }
-    }
+    let upstream = match upstream_token(&state, &headers, t, &repo, &rev).await {
+        Ok(upstream) => upstream,
+        Err(resp) => return resp,
+    };
     let (cas, tok, exp) = match upstream {
         Some((cas, tok, exp)) => (Some(cas), Some(tok), exp),
         None => (None, None, now_secs() + OFFLINE_TOKEN_TTL.as_secs()),
@@ -843,6 +821,81 @@ pub async fn token(
     h.insert("x-xet-access-token", hv(&token));
     h.insert("x-xet-token-expiration", hv(&exp.to_string()));
     resp
+}
+
+/// Upstream's XET read token for `repo` at `rev`, asked with the client's or the mirror's
+/// credentials: `(cas_url, token, exp)`. `Ok(None)` when offline or upstream can't be reached
+/// (or answers oddly); `Err` with upstream's answer to relay when it refuses (4xx).
+async fn upstream_token(
+    state: &SharedState,
+    headers: &HeaderMap,
+    t: RepoType,
+    repo: &str,
+    rev: &str,
+) -> Result<Option<(String, String, u64)>, Response> {
+    if state.config.offline {
+        return Ok(None);
+    }
+    let url = format!(
+        "{}/api/{}/{repo}/xet-read-token/{rev}",
+        state.config.upstream,
+        t.plural()
+    );
+    let mut req = state.api_client.get(&url);
+    if let Some(auth) = state.upstream_auth(headers, true) {
+        req = req.header(header::AUTHORIZATION, auth);
+    }
+    match state.metrics.upstream(req).await {
+        Ok(resp) if resp.status().is_success() => {
+            let h = resp.headers().clone();
+            let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
+            let body: serde_json::Value = match resp.json().await {
+                Ok(v) => v,
+                Err(e) => {
+                    state.metrics.body_error(&e);
+                    serde_json::Value::default()
+                }
+            };
+            let cas = body["casUrl"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| get("x-xet-cas-url"));
+            let tok = body["accessToken"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| get("x-xet-access-token"));
+            let exp = body["exp"]
+                .as_u64()
+                .or_else(|| get("x-xet-token-expiration")?.parse().ok());
+            match (cas, tok, exp) {
+                (Some(cas), Some(tok), Some(exp)) => {
+                    Ok(Some((cas.trim_end_matches('/').to_string(), tok, exp)))
+                }
+                _ => {
+                    warn!("upstream xet token response for {repo} is missing fields");
+                    Ok(None)
+                }
+            }
+        }
+        Ok(resp) if resp.status().is_client_error() => {
+            debug!(
+                "relaying upstream {} for xet token of {repo}",
+                resp.status()
+            );
+            Err(relay_error(resp))
+        }
+        Ok(resp) => {
+            warn!(
+                "upstream returned {} for xet token of {repo}",
+                resp.status()
+            );
+            Ok(None)
+        }
+        Err(e) => {
+            warn!("upstream unreachable for xet token of {repo}: {e}");
+            Ok(None)
+        }
+    }
 }
 
 fn relay_error(resp: reqwest::Response) -> Response {
@@ -1432,6 +1485,402 @@ async fn download_range(
     } else {
         dl.abandon();
     }
+}
+
+// ---- whole files for plain HTTP clients (`xet_http_from_chunks`) ----------------------------
+
+/// Xorb ranges fetched ahead of the one being streamed, per response.
+const FILE_LOOKAHEAD: usize = 4;
+/// Serialized chunk bytes decompressed per batch (on a blocking thread).
+const DECODE_BATCH: u64 = 2 << 20;
+/// Decompressed batches buffered between the decoder and a slow client.
+const FILE_CHANNEL: usize = 4;
+/// Error string for a client that went away (not worth a warning).
+const CLIENT_GONE: &str = "client went away";
+
+type FileTx = tokio::sync::mpsc::Sender<std::io::Result<bytes::Bytes>>;
+
+/// Why a reconstruction couldn't be had from upstream.
+enum SourceErr {
+    /// Upstream answered, but no (e.g. a token or reconstruction request refused).
+    Refused,
+    Unreachable,
+}
+
+/// Where a whole-file response gets the file's reconstruction, and fresh fetch URLs for the
+/// ranges it has to download, from. Asks upstream with the client's own token if it sent one
+/// (else the mirror's), like `hf_xet` going through the token route would.
+struct FileSource {
+    state: SharedState,
+    headers: HeaderMap,
+    t: RepoType,
+    repo: String,
+    rev: String,
+    scope: Option<String>,
+    file: String,
+    cred_key: String,
+    /// Upstream CAS URL, token and expiry, once asked for.
+    token: tokio::sync::Mutex<Option<(String, String, u64)>>,
+    /// Reconstruction with upstream URLs, and when it was fetched.
+    recon: tokio::sync::Mutex<Option<(Recon, Instant)>>,
+}
+
+impl FileSource {
+    fn xet(&self) -> &Xet {
+        self.state.xet.as_ref().expect("checked by file_stream")
+    }
+
+    /// Make `held` a reconstruction with URLs fetched less than `RECON_TTL` ago.
+    async fn refresh(&self, held: &mut Option<(Recon, Instant)>) -> Result<(), SourceErr> {
+        if held
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() < RECON_TTL)
+        {
+            return Ok(());
+        }
+        let xet = self.xet();
+        if let Some(found) = cached_recon(xet, &self.file, &self.cred_key, RECON_TTL) {
+            *held = Some(found);
+            return Ok(());
+        }
+        let (cas, tok) = {
+            let mut token = self.token.lock().await;
+            if token
+                .as_ref()
+                .is_none_or(|(_, _, exp)| *exp <= now_secs() + 60)
+            {
+                *token =
+                    match upstream_token(&self.state, &self.headers, self.t, &self.repo, &self.rev)
+                        .await
+                    {
+                        Ok(Some(t)) => Some(t),
+                        Ok(None) => return Err(SourceErr::Unreachable),
+                        Err(_) => return Err(SourceErr::Refused),
+                    };
+            }
+            let (cas, tok, _) = token.as_ref().expect("just set");
+            (cas.clone(), tok.clone())
+        };
+        let recon = match upstream_recon(&self.state, &cas, &tok, &self.file, None).await {
+            Ok(recon) => recon,
+            Err(UpstreamErr::Status(_)) => return Err(SourceErr::Refused),
+            Err(UpstreamErr::Unreachable) => return Err(SourceErr::Unreachable),
+        };
+        xet.bind(self.t, &self.repo, self.scope.as_deref(), &self.file)
+            .await;
+        xet.write_recon(&self.file, &recon).await;
+        remember(xet, &self.file, &self.cred_key, &recon);
+        *held = Some((recon, Instant::now()));
+        Ok(())
+    }
+
+    /// The file's reconstruction: from upstream when it can be reached, else (offline, or
+    /// upstream down) the cached layout, if this repo is known to hold the file. `None` if
+    /// there is none to be had.
+    async fn initial_recon(&self) -> Option<Recon> {
+        if !self.state.config.offline {
+            let mut held = self.recon.lock().await;
+            match self.refresh(&mut held).await {
+                Ok(()) => return held.as_ref().map(|(r, _)| r.clone()),
+                Err(SourceErr::Refused) => return None,
+                Err(SourceErr::Unreachable) => {}
+            }
+        }
+        let xet = self.xet();
+        if !xet
+            .is_bound(self.t, &self.repo, self.scope.as_deref(), &self.file)
+            .await
+        {
+            return None;
+        }
+        Metrics::inc(&self.state.metrics.offline_fallbacks);
+        xet.read_recon(&self.file).await
+    }
+
+    /// Upstream's fetch entry (with a fresh URL) for the range of `xorb` holding chunks `range`.
+    async fn fetch_info(&self, xorb: &str, range: ChunkRange) -> Result<FetchInfo, String> {
+        if self.state.config.offline {
+            return Err(format!(
+                "xorb {xorb} chunks {}-{} not cached and mirror is offline",
+                range.start, range.end
+            ));
+        }
+        let mut held = self.recon.lock().await;
+        if self.refresh(&mut held).await.is_err() {
+            return Err(format!(
+                "xorb {xorb} not cached and no reconstruction from upstream"
+            ));
+        }
+        held.as_ref()
+            .and_then(|(recon, _)| recon.fetch_for(xorb, range))
+            .filter(|info| !info.url.is_empty())
+            .cloned()
+            .ok_or_else(|| format!("upstream gave no URL for xorb {xorb}"))
+    }
+
+    /// Cached ranges holding `term`'s chunks, downloading the range upstream serves them in if
+    /// needed (or joining the download of it already running, here or on another node).
+    async fn ensure_term(&self, term: &Term) -> Result<Vec<Piece>, String> {
+        let xet = self.xet();
+        if let Some(pieces) = xet.cover(&term.hash, term.range).await {
+            return Ok(pieces);
+        }
+        let info = self.fetch_info(&term.hash, term.range).await?;
+        let path = xet.segment_path(&term.hash, info.range);
+        if segment_state(&path).await == Some(SegmentState::Expired) {
+            remove_segment(&path).await;
+        }
+        let bytes = info.url_range;
+        let meta = FileMeta {
+            commit: String::new(),
+            etag: term.hash.clone(),
+            size: Some(bytes.end - bytes.start + 1),
+            file: format!(
+                "xorb {} chunks {}-{}",
+                term.hash, info.range.start, info.range.end
+            ),
+            scope: None,
+            xet_hash: None,
+        };
+        let (state, url, file) = (self.state.clone(), info.url, self.file.clone());
+        let reader = self
+            .state
+            .store
+            .open_object(
+                path,
+                &meta,
+                Check::XetChunks {
+                    chunks: info.range.end - info.range.start,
+                },
+                move |dl| download_range(state, url, bytes, file, dl),
+            )
+            .await
+            .map_err(|e| format!("cannot open xorb range {}: {e}", meta.file))?;
+        reader
+            .wait_complete()
+            .await
+            .map_err(|e| format!("{}: {e}", meta.file))?;
+        xet.cover(&term.hash, term.range)
+            .await
+            .ok_or_else(|| format!("{} is gone right after its download", meta.file))
+    }
+
+    /// Make sure every chunk of the file is cached and that together they hash to the file's
+    /// XET hash, the condition for releasing the last bytes of the file to a client.
+    async fn complete_and_verify(&self, recon: &Recon) -> Result<(), String> {
+        let xet = self.xet();
+        if xet.verified_recently(&self.file) {
+            return Ok(());
+        }
+        // Every term, not only the ones the response needs: the hash covers the whole file.
+        // Owned terms: a future borrowing the stream's item isn't `Send` in a spawned task.
+        let mut terms = futures_util::stream::iter(recon.terms.iter().cloned())
+            .map(|term| async move { self.ensure_term(&term).await })
+            .buffered(FILE_LOOKAHEAD);
+        while let Some(done) = terms.next().await {
+            done?;
+        }
+        loop {
+            verify_file(&self.state, &self.file).await;
+            if xet.verified_recently(&self.file) {
+                return Ok(());
+            }
+            // A pass run by another request may still be going: wait for its outcome.
+            if !xet.verifying.lock().unwrap().contains_key(&self.file) {
+                return Err(format!(
+                    "xet file {}: its chunks do not hash to it",
+                    self.file
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// Bytes `[start, end)` of the XET file described by `meta`, rebuilt from the chunk cache for
+/// a plain HTTP client, with missing xorb ranges downloaded (once, shared with `hf_xet`
+/// clients and other nodes) as the stream gets to them. `None` when the file can't be served
+/// this way (no reconstruction to be had): the caller then uses the whole-file path. The
+/// source is `Cache` when every chunk of the file was already here.
+///
+/// Integrity is the blob path's: every chunk decompresses to its indexed size, and a response
+/// reaching the end of the file gets its last bytes only once all of the file's chunks are
+/// in and match its XET hash. An interrupted response leaves the ranges it fetched cached.
+pub async fn file_stream(
+    state: &SharedState,
+    headers: &HeaderMap,
+    t: RepoType,
+    repo: &str,
+    meta: &FileMeta,
+    (start, end): (u64, u64),
+) -> Option<(
+    Source,
+    impl futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static,
+)> {
+    let xet = state.xet.as_ref()?;
+    let file = meta.xet_hash.clone().filter(|f| is_hash(f))?;
+    let size = meta.size?;
+    let scope = state.auth_scope(headers);
+    let src = std::sync::Arc::new(FileSource {
+        state: state.clone(),
+        headers: headers.clone(),
+        t,
+        repo: repo.to_string(),
+        rev: meta.commit.clone(),
+        cred_key: format!("{} {repo} {scope:?}", t.plural()),
+        scope,
+        file: file.clone(),
+        token: Default::default(),
+        recon: Default::default(),
+    });
+    let recon = src.initial_recon().await?;
+    let total: u64 = recon.terms.iter().map(|t| t.unpacked_length as u64).sum();
+    if recon.offset_into_first_range != 0 || total != size {
+        warn!("xet file {file}: its reconstruction does not describe a {size}-byte file");
+        return None;
+    }
+
+    // The terms holding [start, end), with the offset each starts at in the file.
+    let mut wanted = Vec::new();
+    let mut pos = 0u64;
+    for (i, term) in recon.terms.iter().enumerate() {
+        let len = term.unpacked_length as u64;
+        if pos < end && pos + len > start {
+            wanted.push((i, pos));
+        }
+        pos += len;
+    }
+    let mut cached = true;
+    for &(i, _) in &wanted {
+        let term = &recon.terms[i];
+        if xet.cover(&term.hash, term.range).await.is_none() {
+            cached = false;
+            break;
+        }
+    }
+    let source = if cached {
+        Source::Cache
+    } else {
+        Source::Upstream
+    };
+
+    let (tx, rx) = tokio::sync::mpsc::channel(FILE_CHANNEL);
+    let state = state.clone();
+    tokio::spawn(async move {
+        let recon = std::sync::Arc::new(recon);
+        let last = wanted.last().map(|&(i, _)| i);
+        let mut terms = futures_util::stream::iter(wanted)
+            .map(|(i, at)| {
+                let (src, recon) = (src.clone(), recon.clone());
+                async move { (i, at, src.ensure_term(&recon.terms[i]).await) }
+            })
+            .buffered(FILE_LOOKAHEAD);
+        while let Some((i, at, pieces)) = terms.next().await {
+            let sent: Result<(), String> = async {
+                let pieces = pieces?;
+                if end == size && Some(i) == last {
+                    src.complete_and_verify(&recon).await?;
+                }
+                send_term(&state, &pieces, at, (start, end), &tx).await
+            }
+            .await;
+            if let Err(e) = sent {
+                if e != CLIENT_GONE && !tx.is_closed() {
+                    warn!("xet file {}: {e}", src.file);
+                    let _ = tx.send(Err(std::io::Error::other(e))).await;
+                }
+                return;
+            }
+        }
+    });
+    let body = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    Some((source, body))
+}
+
+/// Decompress `pieces`, the chunks of one term starting at byte `at` of the file, and send
+/// the part of them inside `[start, end)`. Chunks outside it are neither read nor decoded.
+async fn send_term(
+    state: &SharedState,
+    pieces: &[Piece],
+    mut pos: u64,
+    (start, end): (u64, u64),
+    tx: &FileTx,
+) -> Result<(), String> {
+    for p in pieces {
+        let entries: Vec<IndexEntry> = p.entries().collect();
+        let (mut skip, _) = p.bytes();
+        let mut first = 0;
+        while first < entries.len() && pos + entries[first].size as u64 <= start {
+            pos += entries[first].size as u64;
+            skip += entries[first].serialized as u64;
+            first += 1;
+        }
+        if first == entries.len() {
+            continue;
+        }
+        if pos >= end {
+            return Ok(());
+        }
+        let mut last = first;
+        let mut reach = pos;
+        while last < entries.len() && reach < end {
+            reach += entries[last].size as u64;
+            last += 1;
+        }
+        let take: u64 = entries[first..last]
+            .iter()
+            .map(|e| e.serialized as u64)
+            .sum();
+        let reader = state
+            .store
+            .open_complete(&p.path)
+            .await
+            .ok_or_else(|| format!("cached range {} is gone", p.path.display()))?;
+        let mut stream = Box::pin(
+            reader
+                .stream(skip, Some(skip + take))
+                .await
+                .map_err(|e| e.to_string())?,
+        );
+        let mut buf = bytes::BytesMut::new();
+        let mut i = first;
+        while i < last {
+            // A batch of whole chunks, about `DECODE_BATCH` bytes serialized.
+            let mut j = i;
+            let mut need = 0u64;
+            while j < last && (j == i || need + entries[j].serialized as u64 <= DECODE_BATCH) {
+                need += entries[j].serialized as u64;
+                j += 1;
+            }
+            while (buf.len() as u64) < need {
+                match stream.next().await {
+                    Some(Ok(b)) => buf.extend_from_slice(&b),
+                    Some(Err(e)) => return Err(format!("reading {}: {e}", p.path.display())),
+                    None => return Err(format!("{} is shorter than its index", p.path.display())),
+                }
+            }
+            let batch = buf.split_to(need as usize).freeze();
+            let sizes: Vec<u32> = entries[i..j].iter().map(|e| e.size).collect();
+            let data = tokio::task::spawn_blocking(move || decode_chunks(&batch, &sizes))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("{}: {e}", p.path.display()))?;
+            let len = data.len() as u64;
+            let a = start.saturating_sub(pos).min(len) as usize;
+            let b = end.saturating_sub(pos).min(len) as usize;
+            pos += len;
+            if a < b && tx.send(Ok(data.slice(a..b))).await.is_err() {
+                return Err(CLIENT_GONE.into());
+            }
+            i = j;
+        }
+        if last < entries.len() {
+            return Ok(()); // reached `end` inside this piece
+        }
+    }
+    Ok(())
 }
 
 // ---- verification ----------------------------------------------------------------------------

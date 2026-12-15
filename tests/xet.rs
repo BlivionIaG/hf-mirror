@@ -491,6 +491,104 @@ async fn corrupt_xet_chunks_are_dropped() {
     assert_eq!(up.xorb_fetches.load(Ordering::SeqCst), 2);
 }
 
+/// A plain HTTP GET (no `hf_xet`) of the XET file, optionally with a `Range`.
+async fn plain_get(base: &str, range: Option<&str>) -> reqwest::Response {
+    let mut req = client().get(format!("{base}/org/model/resolve/main/w.bin"));
+    if let Some(r) = range {
+        req = req.header(header::RANGE, r);
+    }
+    req.send().await.unwrap()
+}
+
+/// Whether anything (finished or partial) was written to `blobs/`.
+fn blobs_used(cache: &std::path::Path) -> bool {
+    std::fs::read_dir(cache.join("blobs"))
+        .map(|mut d| d.next().is_some())
+        .unwrap_or(false)
+}
+
+#[tokio::test]
+async fn plain_http_downloads_are_rebuilt_from_the_chunk_cache() {
+    let up = upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&up, dir.path(), |c| c.xet_http_from_chunks = true).await;
+    let content = up.content.clone();
+
+    // Cold, a range cut inside chunks (chunk 0 is bytes 0-999, chunk 1 is 1000-5999).
+    let resp = plain_get(&base, Some("bytes=500-1499")).await;
+    assert_eq!(resp.status(), 206);
+    assert_eq!(
+        resp.headers()[header::CONTENT_RANGE],
+        format!("bytes 500-1499/{}", content.len()).as_str()
+    );
+    assert_eq!(resp.bytes().await.unwrap(), content[500..1500]);
+    assert_eq!(up.xorb_fetches.load(Ordering::SeqCst), 1);
+    wait_for(&segment_path(dir.path()).with_extension("verified"), true).await;
+
+    // The whole file and a suffix range: from the cached chunks, nothing new upstream.
+    let resp = plain_get(&base, None).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()[header::CONTENT_LENGTH],
+        content.len().to_string().as_str()
+    );
+    assert_eq!(resp.bytes().await.unwrap(), content);
+    let resp = plain_get(&base, Some("bytes=-100")).await;
+    assert_eq!(resp.status(), 206);
+    assert_eq!(resp.bytes().await.unwrap(), content[content.len() - 100..]);
+    assert_eq!(up.xorb_fetches.load(Ordering::SeqCst), 1);
+
+    // One copy for both kinds of clients: nothing in blobs/, and hf_xet reads the same ranges.
+    assert!(!blobs_used(dir.path()), "a whole copy went to blobs/");
+    let (_, recon) = xet_start(&base).await;
+    let (url, range) = fetch_url(&recon);
+    assert_eq!(fetch(&url, &range).await.1, up.segment);
+    assert_eq!(up.xorb_fetches.load(Ordering::SeqCst), 1);
+
+    // Upstream down: still served, from the cached reconstruction and chunks.
+    up.down.store(true, Ordering::SeqCst);
+    assert_eq!(plain_get(&base, None).await.bytes().await.unwrap(), content);
+    assert!(!blobs_used(dir.path()));
+}
+
+#[tokio::test]
+async fn plain_http_from_chunks_never_completes_a_corrupt_file() {
+    let up = upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&up, dir.path(), |c| c.xet_http_from_chunks = true).await;
+    up.corrupt.store(true, Ordering::SeqCst);
+    // Well-formed chunks with the wrong content: they don't hash to the file, so the last
+    // bytes are never sent and the ranges are dropped.
+    let body = plain_get(&base, None).await.bytes().await;
+    let complete = matches!(&body, Ok(b) if b.len() == up.content.len());
+    assert!(!complete, "a corrupt file was sent in full");
+    wait_for(&segment_path(dir.path()), false).await;
+    let corrupt_fetches = up.xorb_fetches.load(Ordering::SeqCst);
+    assert!(corrupt_fetches >= 1);
+
+    // The next request downloads a good copy.
+    up.corrupt.store(false, Ordering::SeqCst);
+    assert_eq!(
+        plain_get(&base, None).await.bytes().await.unwrap(),
+        up.content
+    );
+    assert_eq!(up.xorb_fetches.load(Ordering::SeqCst), corrupt_fetches + 1);
+    assert!(!blobs_used(dir.path()));
+}
+
+#[tokio::test]
+async fn without_xet_http_from_chunks_plain_downloads_use_blobs() {
+    let up = upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = mirror(&up, dir.path(), |_| {}).await;
+    assert_eq!(
+        plain_get(&base, None).await.bytes().await.unwrap(),
+        up.content
+    );
+    assert!(blobs_used(dir.path()));
+    assert_eq!(up.xorb_fetches.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn without_xet_files_are_served_whole_and_listings_hide_xet() {
     let up = upstream().await;

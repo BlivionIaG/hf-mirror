@@ -40,7 +40,7 @@ flowchart LR
 | `src/evict.rs` | Cache size limit: LRU eviction of unpinned blobs and XET chunk ranges |
 | `src/localtime.rs` | Local calendar time (date + minute) for project schedules, via the C library's `localtime_r` |
 | `src/projects.rs` | Replication projects: definitions, quota, daily schedule, bandwidth limit, sync runs and pins |
-| `src/xet.rs` | XET chunk cache: token route, CAS endpoints (reconstructions, xorb ranges), sealed tokens, chunk parsing, XET hashing and verification |
+| `src/xet.rs` | XET chunk cache: token route, CAS endpoints (reconstructions, xorb ranges), sealed tokens, chunk parsing, XET hashing and verification, whole files rebuilt from chunks for plain HTTP clients (`xet_http_from_chunks`) |
 
 ## Cache layout
 
@@ -189,6 +189,7 @@ Most Hub repos now store large files in XET: files are cut into content-defined 
 The mirror never relays upstream's XET headers or tokens, from resolve or from `/api` (a token would be made from the mirror's `HF_TOKEN`, and the client would then bypass the mirror). What happens instead depends on `xet`:
 
 - **`xet = true` (default): chunk-level XET cache.** The mirror plays the XET CAS server for `hf_xet` clients, below.
+- **`xet = true` with `xet_http_from_chunks = true`:** plain HTTP clients are served from that chunk cache too, rebuilding the file from its xorb ranges (see [Plain HTTP from the chunk cache](#plain-http-from-the-chunk-cache-xet_http_from_chunks)).
 - **`xet = false`: whole files.** `huggingface_hub` treats the file as a normal HTTP download and GETs it from the mirror. `xetHash` is removed from every JSON API answer too (listings, `paths-info`, cached or not), because recent `huggingface_hub` versions use them to skip the HEAD. Upstream, the mirror downloads the file through the Hub's XET bridge (the resolve URL redirects there and serves the reassembled file over plain HTTP). The etag is still the file's sha256, so verification works as for LFS.
 
 ## XET chunk cache
@@ -223,7 +224,39 @@ sequenceDiagram
 - **Protocol coverage.** Read-only: reconstructions (`v1` and `v2`, with `Range`) and range fetches. Uploads, shard and global-dedup queries are not served, and `xet-write-token` is refused like every other write. The mirror asks upstream for `v1` reconstructions.
 - **Eviction.** A range with its `.hashes`/`.verified` siblings is the unit: deleting one only means the next request downloads it again. `xet/recon/` and `xet/bind/` are small and can be kept.
 
-Plain HTTP clients (no `hf_xet`) keep using the whole-file path, and the two caches are separate: a file in `blobs/` isn't reused for XET clients, and cached chunks aren't used to rebuild a file for HTTP clients.
+By default, plain HTTP clients (no `hf_xet`) keep using the whole-file path, and the two caches are separate: a file in `blobs/` isn't reused for XET clients, and cached chunks aren't used to rebuild a file for HTTP clients. With `xet_http_from_chunks`, they are, see below.
+
+### Plain HTTP from the chunk cache (`xet_http_from_chunks`)
+
+With `xet = true` and `xet_http_from_chunks = true`, a plain `GET` on a resolve URL for a file that has an XET hash is answered from the chunk cache, so a file used by both kinds of clients is stored (and downloaded) once:
+
+```mermaid
+sequenceDiagram
+    participant C as HTTP client (llama.cpp, curl…)
+    participant M as hf-mirror
+    participant H as Hub + XET CAS
+    C->>M: GET resolve (maybe Range)
+    M->>M: metadata, as for any file
+    alt blobs/<etag> exists
+        M-->>C: from blobs/ (as before)
+    else
+        M->>H: xet-read-token + reconstruction (or xet/recon/ when offline / upstream down)
+        loop terms covering the requested bytes, 4 ahead
+            M->>M: cover() the term from xet/xorbs/
+            opt missing
+                M->>H: fetch the xorb range (open_object, shared with hf_xet clients and nodes)
+            end
+            M-->>C: chunks decompressed in order, cut to the requested bytes
+        end
+    end
+```
+
+- **Same machinery as for `hf_xet` clients.** The reconstruction is asked for with the client's own token, or the mirror's (`upstream_token`, as the token route does). It is stored in `xet/recon/` and the repo bound to the file. Missing ranges are downloaded with `open_object` + `Check::XetChunks` into `xet/xorbs/`, under the same `.lock` lease that `hf_xet` clients and other nodes use, so a range is fetched once whoever asks. Fetch URLs older than the reconstruction TTL are refreshed before a range is downloaded, so long files outlive presigned URLs.
+- **Streaming.** Ranges are made available in reconstruction order, up to 4 ahead of the one being sent. Serialized chunks are read from the cached range files, decompressed in ~2 MiB batches on a blocking thread, size-checked against `.hashes`, and cut to the requested bytes. A `Range` request only reads and decodes the chunks that overlap it, using the chunk sizes in `.hashes`.
+- **Integrity.** Same rules as the blob path. Every chunk must decompress to its indexed size. A response reaching the end of the file holds back its last bytes until every chunk of the file is cached and the file's XET hash verifies (`verify_file`). On a mismatch the unverified ranges are deleted and the response fails, so no client receives a complete-looking corrupt file. A response that ends before the end of the file is sent from parse-checked chunks, like a mid-file range of an in-progress `.part` on the blob path.
+- **Fallback.** If no reconstruction can be had (upstream refuses the token or the reconstruction, or offline / upstream down without one cached for this repo), the request takes the whole-file path, which still works. A copy already in `blobs/` is always preferred.
+- **Interrupted responses.** Ranges already fetched stay cached; the rest is fetched when the file is asked for again. Unlike the blob path, the download doesn't continue for the whole file after the client leaves.
+- **Not covered.** HEAD is unchanged. Prefetch and replication projects still store whole files in `blobs/`.
 
 ## Integrity
 
