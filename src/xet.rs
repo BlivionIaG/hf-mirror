@@ -1515,6 +1515,8 @@ async fn download_range(
 const FILE_LOOKAHEAD: usize = 4;
 /// Serialized chunk bytes decompressed per batch (on a blocking thread).
 const DECODE_BATCH: u64 = 2 << 20;
+/// Decoded bytes per batch: what a batch holds in memory, queued or held back.
+const DECODED_BATCH: u64 = 4 << 20;
 /// Decompressed batches buffered between the decoder and a slow client.
 const FILE_CHANNEL: usize = 4;
 /// Error string for a client that went away (not worth a warning).
@@ -1644,8 +1646,8 @@ impl FileSource {
     /// needed (or joining the download of it already running, here or on another node). Their
     /// indexed sizes must add up to the term's length: offsets into the file are computed from
     /// those lengths, and the file hash alone doesn't vouch for them.
-    async fn ensure_term(&self, term: &Term) -> Result<Vec<Piece>, String> {
-        let pieces = self.term_pieces(term).await?;
+    async fn ensure_term(&self, term: &Term, tx: &FileTx) -> Result<Vec<Piece>, String> {
+        let pieces = self.term_pieces(term, tx).await?;
         let size: u64 = pieces
             .iter()
             .flat_map(|p| p.entries())
@@ -1660,7 +1662,9 @@ impl FileSource {
         Ok(pieces)
     }
 
-    async fn term_pieces(&self, term: &Term) -> Result<Vec<Piece>, String> {
+    /// A download is only started while the client (`tx`) is still there; one already running
+    /// is joined either way.
+    async fn term_pieces(&self, term: &Term, tx: &FileTx) -> Result<Vec<Piece>, String> {
         let xet = self.xet();
         if let Some(pieces) = xet.cover(&term.hash, term.range).await {
             return Ok(pieces);
@@ -1682,6 +1686,11 @@ impl FileSource {
             scope: None,
             xet_hash: None,
         };
+        // The last await points before the decision are behind us (`cover`, `fetch_info`): a
+        // client that left meanwhile doesn't get a download started for it.
+        if tx.is_closed() {
+            return Err(CLIENT_GONE.into());
+        }
         let (state, url, file) = (self.state.clone(), info.url, self.file.clone());
         let reader = self
             .state
@@ -1716,7 +1725,7 @@ impl FileSource {
         // Owned terms: a future borrowing the stream's item isn't `Send` in a spawned task.
         let mut pieces = futures_util::stream::iter(terms.iter().cloned())
             .take_while(|_| std::future::ready(!tx.is_closed()))
-            .map(|term| async move { self.ensure_term(&term).await })
+            .map(|term| async move { self.ensure_term(&term, tx).await })
             .buffered(FILE_LOOKAHEAD);
         let mut leaves = Vec::new();
         while let Some(term_pieces) = pieces.next().await {
@@ -1825,8 +1834,8 @@ pub async fn file_stream(
         let mut terms = futures_util::stream::iter(wanted)
             .take_while(|_| std::future::ready(!tx.is_closed()))
             .map(|(i, at)| {
-                let (src, recon) = (src.clone(), recon.clone());
-                async move { (i, at, src.ensure_term(&recon.terms[i]).await) }
+                let (src, recon, tx) = (src.clone(), recon.clone(), tx.clone());
+                async move { (i, at, src.ensure_term(&recon.terms[i], &tx).await) }
             })
             .buffered(FILE_LOOKAHEAD);
         // With `eof`: (hash, size) of every chunk from the first one sent on, in order.
@@ -1882,6 +1891,23 @@ pub async fn file_stream(
         rx.recv().await.map(|item| (item, rx))
     });
     Some((source, body))
+}
+
+/// End (exclusive) of the batch of chunks decoded together, starting at `entries[i]` and
+/// before `last`: at most `DECODE_BATCH` bytes serialized and `DECODED_BATCH` decoded
+/// (compressible chunks are much smaller serialized), or one chunk, so it always progresses.
+fn batch_end(entries: &[IndexEntry], i: usize, last: usize) -> usize {
+    let (mut j, mut serialized, mut decoded) = (i, 0u64, 0u64);
+    while j < last {
+        let (s, d) = (entries[j].serialized as u64, entries[j].size as u64);
+        if j > i && (serialized + s > DECODE_BATCH || decoded + d > DECODED_BATCH) {
+            break;
+        }
+        serialized += s;
+        decoded += d;
+        j += 1;
+    }
+    j
 }
 
 /// Decompress `pieces`, the chunks of one term starting at byte `at` of the file, and send
@@ -1941,13 +1967,8 @@ async fn send_term(
         let mut buf = bytes::BytesMut::new();
         let mut i = first;
         while i < last {
-            // A batch of whole chunks, about `DECODE_BATCH` bytes serialized.
-            let mut j = i;
-            let mut need = 0u64;
-            while j < last && (j == i || need + entries[j].serialized as u64 <= DECODE_BATCH) {
-                need += entries[j].serialized as u64;
-                j += 1;
-            }
+            let j = batch_end(&entries, i, last);
+            let need: u64 = entries[i..j].iter().map(|e| e.serialized as u64).sum();
             while (buf.len() as u64) < need {
                 match stream.next().await {
                     Some(Ok(b)) => buf.extend_from_slice(&b),
@@ -2235,6 +2256,27 @@ mod tests {
         let mut bad = seg.clone();
         bad[5] ^= 1; // uncompressed length of the first chunk
         assert!(index_segment(&bad[..], bad.len() as u64, 2).is_err());
+    }
+
+    #[test]
+    fn decode_batches_are_bounded_by_decoded_size_too() {
+        let entry = |size: u32, serialized: u32| IndexEntry {
+            hash: [0; 32],
+            size,
+            serialized,
+        };
+        // Highly compressible: 64 KiB chunks serialized to 256 bytes. The serialized budget
+        // alone would take all 1024 (64 MiB decoded); the decoded one stops at 4 MiB.
+        let compressible: Vec<_> = (0..1024).map(|_| entry(64 << 10, 256)).collect();
+        assert_eq!(batch_end(&compressible, 0, 1024), 64);
+        assert_eq!(batch_end(&compressible, 1000, 1024), 1024);
+        // Incompressible: the serialized budget applies (2 MiB).
+        let raw: Vec<_> = (0..100).map(|_| entry(64 << 10, (64 << 10) + 8)).collect();
+        assert_eq!(batch_end(&raw, 0, 100), 31);
+        // One oversized chunk still makes a batch on its own.
+        let big = vec![entry(8 << 20, 8 << 20), entry(1, 9)];
+        assert_eq!(batch_end(&big, 0, 2), 1);
+        assert_eq!(batch_end(&big, 1, 2), 2);
     }
 
     #[test]
